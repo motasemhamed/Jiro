@@ -1445,6 +1445,10 @@ function renderSidebar(){
 }
 var CAT_IMG = {electronics:"headphones",fashion:"hoodie",computers:"laptop",home:"airfryer",kindle:"ereader",audible:"audioplayer",phones:"smartphone",office:"printer",tvs:"smarttv","women-fashion":"dress","men-fashion":"shoes","kids-fashion":"kidsjacket",beauty:"perfume",supermarket:"oliveoil",furniture:"sofa",kitchen:"washer2",toys:"rideon",sports:"dumbbells",books:"books",games:"controller",car:"carvacuum"};
 function listingImage(l){ if(l.imageUrl) return l.imageUrl; if(l.imageAsset && IMG[l.imageAsset]) return IMG[l.imageAsset]; var ck=CAT_IMG[l.category]; if(ck && IMG[ck]) return IMG[ck]; return IMG.headphones; }
+/* No listing may ever appear without its own photo (grid, recommendations,
+   product page): a shared bulk-upload photo counts (it displays); a generic
+   category fallback is NOT the product’s photo, so it does not count. */
+function listingHasPhoto(l){ if(!l) return false; if(l.sharedPhoto) return true; return !!listingOwnPhoto(l); }
 function sortedListings(){ return listings.slice().sort(function(a,b){ return b.id-a.id; }); }
 
 /* ================= PI SDK + PI PAYMENTS (Pi payment docs flow) =================
@@ -2025,6 +2029,7 @@ function normalizeSearch(s){ return String(s||"").trim().toLowerCase().replace(/
 function filteredListings(){
   var now=Date.now();
   var list = sortedListings().filter(function(l){
+    if(!listingHasPhoto(l)) return false; /* no listing without its own photo may appear in the store */
     if(typeof blockedSellers!=="undefined" && blockedSellers.indexOf(l.sellerName)>=0) return false; /* blocked sellers are hidden */
     if(l.reviewStatus==="pending" || l.reviewStatus==="rejected") return false; /* pre-publication review */
     if(l.expiresAt && l.expiresAt<now) return false; /* expired listings drop out of results */
@@ -2051,7 +2056,7 @@ function listingCardHTML(l){
     : fmt(displayPriceOf(l))+" π";
   return "<div class=\"lcard\">"
     + "<button type=\"button\" class=\"lcard-main\" data-open=\""+l.id+"\">"
-    + (img ? "<img src=\""+esc(img)+"\" alt=\""+esc(l.title)+"\" loading=\"lazy\"/>" : "<div class=\"noimg\">"+esc(catName(l.category))+"</div>")
+    + (img ? "<img src=\""+esc(img)+"\" alt=\""+esc(l.title)+"\"/>" : "<div class=\"noimg\">"+esc(catName(l.category))+"</div>")
     + "<div class=\"bd\"><p class=\"tt\">"+esc(l.title)+"</p>"
     + ((badges||listingIsDemo(l)) ? "<div class=\"badgerow\">"+(listingIsDemo(l) ? "<span class=\"pill\" style=\"background:var(--sand);color:var(--navy)\">"+esc(t("zDemoLbl"))+"</span>" : "")+badges+"</div>" : "")
     + "<p class=\"pr\">"+priceLine+"</p>"
@@ -2097,7 +2102,7 @@ function renderHome(m){
 function renderProduct(m, id){
   settleAuctions(); /* M16: an auction that ended settles the moment the page opens — the winner flow appears without a detour through Orders */
   var l=listingById(id);
-  if(!l){ m.innerHTML="<p class=\"emptybox\">"+esc(t("noListings"))+"</p>"; return; }
+  if(!l || !listingHasPhoto(l)){ m.innerHTML="<p class=\"emptybox\">"+esc(t("noListings"))+"</p>"; return; }
   recordHistory(id);
   var img=listingImage(l);
   var b=breakdown(l.pricePi, prodState.shipping, prodState.tax);
@@ -4823,6 +4828,7 @@ var filteredListings = function(){
     listings.forEach(function(l){ byId[l.id]=l; });
     return homeState.imgMatchIds.map(function(id){ return byId[id]; }).filter(function(l){
       return !!l
+        && listingHasPhoto(l)
         && !(typeof blockedSellers!=="undefined" && blockedSellers.indexOf(l.sellerName)>=0)
         && l.reviewStatus!=="pending" && l.reviewStatus!=="rejected"
         && !(l.expiresAt && l.expiresAt<now);
@@ -5727,7 +5733,7 @@ function affinityMap(){
 }
 function recommendations(excludeIds, limit, baseListing){
   var aff=affinityMap();
-  var scored=listings.filter(visibleForFeed).filter(function(l){ return excludeIds.indexOf(l.id)<0; }).map(function(l){
+  var scored=listings.filter(visibleForFeed).filter(function(l){ return listingHasPhoto(l); }).filter(function(l){ return excludeIds.indexOf(l.id)<0; }).map(function(l){
     var s=(aff[l.category]||0)*10 + (listingViewsOf(l)%5);
     if(profile && l.governorate===profile.governorate) s+=3;
     if(baseListing){
@@ -5791,7 +5797,7 @@ var renderHome = function(m){
 var _renderProductY = renderProduct;
 var renderProduct = function(m, id){
   _renderProductY(m, id);
-  var l=listingById(id); if(!l) return;
+  var l=listingById(id); if(!l || !listingHasPhoto(l)) return;
   if(l.specs && (l.specs.brand||l.specs.model||l.specs.capacity||l.specs.color)){
     var rows="";
     [["yBrand",l.specs.brand],["yModel",l.specs.model],["yCapacity",l.specs.capacity],["yColor",l.specs.color ? (t("yCol"+l.specs.color)||l.specs.color) : ""]].forEach(function(rw){
