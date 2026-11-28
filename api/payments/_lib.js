@@ -22,10 +22,61 @@
 // - Boost: a flat 2.5 Pi service fee — the order must say boost:true and
 //   the amount must match exactly.
 // - A2U: recipient uids must be full 36-char UUIDs (see release.js).
+// F2 (reviewer report 2026-11-27, #2): release.js now wires confirm-receipt,
+// the 5-day auto-release sweep and dispute decisions to real A2U payouts
+// (kind "release" / "refund" / "partial_*"); a partial_buyer payout with no
+// caller uid takes its recipient from Pi's own record of the original
+// payment, exactly like a refund.
+// F3:
+// - #13: CORS — applyCors() (origins below) answers OPTIONS preflights.
+// - #12: per-seller total sales (recordSellerSale) backstop for the 200 Pi
+//   unverified-seller cap; sign.js enforces it for kind "listing".
+// - #18: expectedOrderTotal now honours a single-order coupon code (same
+//   COUPONS table as the cart).
+// F4 (code audit 2026-11-27, C1/C2/C3/H7/H4/H6 + mediums):
+// - KV (Vercel KV / Upstash Redis, store "jiro-kv") is now the durable
+//   store for the registries below (env KV_REST_API_URL /
+//   KV_REST_API_TOKEN, auto-injected when the store is linked to the
+//   project). Without those vars the code falls back to the in-memory
+//   Maps (local dev only) and logs it once.
+// - Payout ledger per origPaymentId (C1), server order records (C1),
+//   listing-ownership registry (C2), approved-payment records for the
+//   incomplete resume path (C3), server-generated order ids (H4),
+//   server-enforced 200 Pi cap (H6), single-use coupons + bundle by
+//   signed sellerUid, PRICE_SIGN_SECRET (M-key), exact amount
+//   comparison (M-tolerance).
 
+// F5 (code audit 2026-11-27, leftovers):
+// - Rate limiting (M-limit/CSP): per-endpoint sliding window per
+//   client IP (checkRateLimit, best-effort per warm instance).
+// - CORS: localhost:3000 is allowed only outside Production
+//   (VERCEL_ENV; a missing value means a local run).
+// - CSP is enforced by the meta tag in index.html + vercel.json.
+//
+// F7 (instinct audit 2026-11-28, verified 2026-11-28):
+// - M4: ADMIN_PI_USERNAMES from env (isAdminUsername), fallback owner.
+// - H8-shipping: expectedOrderTotal enforces method vs shipping charge.
+// - M1/L4: request ids (newRequestId, genericError reqId + X-Request-Id).
+// - M7: matchIncompletePayment / incompletePaymentKey for the stuck
+//   A2U resume (see release.js). No payout-flow or cap-logic change.
+//
+// F8 (2026-11-28):
+// - resumeIncompletePayment moved here from release.js (shared by the
+//   single-call path and the stepped POST /api/payments/a2u endpoint).
+// - RATE_LIMITS gains 'a2u' (60/min): one A2U row costs 3 calls
+//   (create/submit/complete), a 5-row batch 15, plus step retries.
 const crypto = require('crypto');
 const PI_API_BASE = 'https://api.minepi.com/v2';
-const ADMIN_PI_USERNAMES = ['motasemhamed'];
+// F7 (M4): the admin list comes from the env var ADMIN_PI_USERNAMES
+// (comma-separated, e.g. "motasemhamed,other-admin") and falls back to
+// the owner when the var is absent, so nothing breaks. The frontend
+// keeps its own copy as the UI gate only — this server list is
+// authoritative for every money-moving admin check.
+const ADMIN_PI_USERNAMES = (process.env.ADMIN_PI_USERNAMES || 'motasemhamed').split(',').map(function (s) { return s.trim().toLowerCase(); }).filter(function (s) { return !!s; });
+function isAdminUsername(username) {
+  if (!username) return false;
+  return ADMIN_PI_USERNAMES.indexOf(String(username).trim().toLowerCase()) >= 0;
+}
 const APP_SLUG = 'jiro-gzyr';
 
 // Seeded (demo) listing catalog: id -> [pricePi, sellerName]. Extracted from
@@ -33,7 +84,6 @@ const APP_SLUG = 'jiro-gzyr';
 // demo listings — they are not for sale (F1 #7). User-created listings are
 // verified by price signature instead (see signListingPrice/verifyPriceSig).
 const SEED_CATALOG = {1:[14.5,"Nile Tech Store"],2:[6.5,"Youssef K."],3:[7.8,"Style Hub"],4:[4.2,"Dina W."],5:[185,"Nile Tech Store"],6:[79,"Ahmed T."],7:[34.5,"Home Plus"],8:[23,"Mahmoud E."],9:[62,"Book Corner"],10:[42,"Mona R."],11:[18,"Book Corner"],12:[9.5,"Salma H."],13:[98.5,"Nile Phones"],14:[65,"Karim S."],15:[56,"Office Mart"],16:[28.5,"Tarek N."],17:[139,"Nile Tech Store"],18:[89,"Omar F."],19:[11.5,"Style Hub"],20:[6.8,"Nour E."],21:[21,"Sport Zone"],22:[9.5,"Peter G."],23:[6.2,"Kids Land"],24:[3.4,"Heba S."],25:[9.5,"Sara M."],26:[4.8,"Rania K."],27:[7.4,"Delta Market"],28:[3.9,"Delta Market"],29:[68,"Damietta Woodworks"],30:[49,"Wael D."],31:[169,"Home Plus"],32:[115,"Hassan A."],33:[39,"Kids Land"],34:[14.5,"Fady M."],35:[64,"Sport Zone"],36:[11.5,"Gym Outlet"],37:[7.2,"Book Corner"],38:[3.8,"Mostafa A."],39:[17.5,"Pixel Store"],40:[11,"Pixel Store"],41:[12.9,"Auto Care"],42:[8.7,"Samy R."]};
-entries: 42
 
 const COUPONS = { JIRO10: 10, WELCOME5: 5 };
 const COMMISSION_RATE = 0.05; // flat 5% per side
@@ -59,28 +109,70 @@ function displayPriceOf(pricePi) { return round2(pricePi * (1 + COMMISSION_RATE)
 // equals the payer's uid, so a buyer cannot re-sign a lower price as
 // themselves — only the seller's own signature verifies for their listing.
 const listingPriceRegistry = new Map(); // kind:listingId -> {kind, listingId, price, uid, sig, at}
-function priceSigMessage(kind, listingId, price, uid) {
-  return kind + ':' + Number(listingId) + ':' + String(round2(Number(price))) + ':' + String(uid);
+// F10 (P8): listing ids are UUIDs at publish (the frontend mints one per
+// listing) but older listings carry numeric per-device ids, which the
+// backend still accepts for backward compatibility. A listing id is
+// valid when it is a positive integer OR a UUID string; the canonical
+// form is the UUID itself, or String(Number(id)) for numeric ids, so
+// 7 and "7" map to the same registry key.
+function isValidListingId(v) {
+  if (typeof v === 'number') return Number.isInteger(v) && v > 0;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
+    const n = Number(s);
+    return s !== '' && Number.isInteger(n) && n > 0;
+  }
+  return false;
 }
+function listingIdNorm(v) {
+  if (typeof v === 'number') return String(v);
+  const s = String(v).trim();
+  const n = Number(s);
+  if (s !== '' && Number.isInteger(n) && n > 0) return String(n);
+  return s;
+}
+function priceSigMessage(kind, listingId, price, uid) {
+  return kind + ':' + listingIdNorm(listingId) + ':' + String(round2(Number(price))) + ':' + String(uid);
+}
+// F4 (M-key): prefer a dedicated signing secret. PRICE_SIGN_SECRET is a
+// random 32+ char string set in Vercel (project jiro-site). Until the
+// owner adds it, PI_API_KEY is the fallback (the old behaviour).
+function priceSignKey(apiKey) {
+  return process.env.PRICE_SIGN_SECRET || apiKey;
+}
+// F9 (P1): a same-owner re-sign UPDATES the registry price (in-memory +
+// KV via persistListingRecord in sign.js) — the newest signature is the
+// price of record. checkOrderSellers enforces price vs the registry, so
+// an order carrying an old price is rejected after a re-sign.
 function signListingPrice(apiKey, kind, listingId, price, uid) {
   const msg = priceSigMessage(kind, listingId, price, uid);
-  const sig = crypto.createHmac('sha256', apiKey).update(msg).digest('hex');
-  listingPriceRegistry.set(kind + ':' + Number(listingId), { kind, listingId: Number(listingId), price: round2(Number(price)), uid: String(uid), sig, at: Date.now() });
+  const sig = crypto.createHmac('sha256', priceSignKey(apiKey)).update(msg).digest('hex');
+  listingPriceRegistry.set(kind + ':' + listingIdNorm(listingId), { kind, listingId: listingIdNorm(listingId), price: round2(Number(price)), uid: String(uid), sig, at: Date.now() });
   return sig;
 }
 function verifyPriceSig(apiKey, kind, listingId, price, uid, sig) {
   if (!sig || typeof sig !== 'string' || !apiKey) return false;
   const msg = priceSigMessage(kind, listingId, price, uid);
-  const expect = crypto.createHmac('sha256', apiKey).update(msg).digest('hex');
-  if (sig.length !== expect.length) return false;
+  // F9 (P4): when PRICE_SIGN_SECRET is set (non-empty), ONLY it verifies.
+  // Signatures keyed by PI_API_KEY from before the secret existed NO LONGER
+  // verify once the secret is set — listings signed with the old key must
+  // be re-signed (see api/README.md). Without the secret, PI_API_KEY is
+  // the fallback (the old behaviour).
+  const secret = process.env.PRICE_SIGN_SECRET;
+  const keys = (secret && secret.length > 0) ? [secret] : [apiKey];
   let ok = false;
-  try { ok = crypto.timingSafeEqual(Buffer.from(sig, 'utf8'), Buffer.from(expect, 'utf8')); } catch (_) { ok = false; }
+  for (const k of keys) {
+    const expect = crypto.createHmac('sha256', k).update(msg).digest('hex');
+    if (sig.length !== expect.length) continue;
+    try { if (crypto.timingSafeEqual(Buffer.from(sig, 'utf8'), Buffer.from(expect, 'utf8'))) { ok = true; break; } } catch (_) {}
+  }
   if (!ok) return false;
   // Registry consistency (advisory, per-isolate): a recorded entry with the
   // SAME signature but a different price would mean the price was swapped
   // after signing — reject. A stale entry (different signature) is ignored.
-  const entry = listingPriceRegistry.get(kind + ':' + Number(listingId));
-  if (entry && entry.sig === sig && entry.price !== round2(Number(price))) return false;
+  const entry = listingPriceRegistry.get(kind + ':' + listingIdNorm(listingId));
+  if (entry && entry.sig === sig && Math.abs(entry.price - round2(Number(price))) > 0.001) return false;
   return true;
 }
 
@@ -89,7 +181,8 @@ function verifyPriceSig(apiKey, kind, listingId, price, uid, sig) {
 // Seeded (demo) listings are NOT purchasable: any catalog id rejects the
 // whole cart. A user listing must carry the server price signature for its
 // display price, signed by a uid other than the payer's. The bundle
-// discount groups by seller NAME, exactly like the frontend. Returns
+// discount groups by the SIGNED sellerUid (F4); the frontend's
+// name-based grouping is display-only. Returns
 // {grand, itemsTotal, buyerFee, shipping, bundleDisc, couponDisc},
 // {invalid:true} when an item breaks the rules, or null when there is
 // nothing to verify.
@@ -97,8 +190,8 @@ function expectedCartTotal(items, couponCode, payerUid, apiKey) {
   let itemsTotal = 0;
   const bySeller = {};
   for (const it of items) {
-    const id = Number(it.id);
-    if (!Number.isFinite(id) || id <= 0) return { invalid: true };
+    const id = it.id;
+    if (!isValidListingId(id)) return { invalid: true };
     if (SEED_CATALOG[id]) return { invalid: true }; // demo listing: not for sale
     const dp = round2(Number(it.displayPrice));
     if (!(dp > 0) || !it.priceSig || !it.sellerUid) return { invalid: true };
@@ -107,7 +200,10 @@ function expectedCartTotal(items, couponCode, payerUid, apiKey) {
     const qty = Math.max(1, Math.floor(Number(it.qty) || 1));
     const line = round2(dp * qty);
     itemsTotal = round2(itemsTotal + line);
-    const s = it.sellerName ? String(it.sellerName) : String(it.sellerUid);
+    // F4 (M-bundle): group by the signed sellerUid, never by the
+    // client-supplied sellerName — a buyer could otherwise claim the 5%
+    // bundle discount across different sellers with one shared name.
+    const s = String(it.sellerUid);
     if (!bySeller[s]) bySeller[s] = { qty: 0, sum: 0 };
     bySeller[s].qty += qty;
     bySeller[s].sum = round2(bySeller[s].sum + dp * qty);
@@ -118,6 +214,11 @@ function expectedCartTotal(items, couponCode, payerUid, apiKey) {
   }
   const pct = couponCode && COUPONS[String(couponCode).toUpperCase()] ? COUPONS[String(couponCode).toUpperCase()] : 0;
   const couponDisc = pct ? round2((itemsTotal - bundleDisc) * pct / 100) : 0;
+  // F9 (C22): the combined bundle + coupon discount is capped at 10% of
+  // the display subtotal — above that the platform loses money on the sale
+  // (the seller is still paid price x 0.95). The frontend caps the same
+  // way, so a legitimate checkout never hits this rejection.
+  if (round2(bundleDisc + couponDisc) > round2(itemsTotal * 0.10) + 0.001) return { invalid: true, code: 'discount_exceeds_cap' };
   const buyerFee = 0; // F1 (#11): the 5% buyer commission is inside the display prices
   let grand = round2(itemsTotal - bundleDisc - couponDisc + SHIPPING_PI);
   if (grand < 0) grand = 0;
@@ -136,7 +237,8 @@ function expectedSingleTotal(pricePi) {
 //  - {listingId, displayPrice, priceSig, sellerUid, shipping?, tax?, insFee?}
 //    — a single listing or an agreed price (priceSigKind "agreed"); an
 //    auction win also carries bidSig/bidderUid/listingDisplayPrice.
-// shipping must be 0 (pickup) or 0.6, tax must be 0, the insurance premium
+// shipping must match the delivery method (pickup: 0, shipping: 0.6 — a
+// missing method means shipping), tax must be 0, the insurance premium
 // must be 0 or exactly 2% of the display price. A seeded (demo) listing is
 // rejected outright. Returns {expected, catalogChecked} or
 // {expected:null, invalid:true} when the payload breaks the app's rules or
@@ -146,23 +248,36 @@ function expectedSingleTotal(pricePi) {
 function expectedOrderTotal(order, payerUid, apiKey) {
   if (!order || typeof order !== 'object') return null;
   if (order.boost === true) {
-    if (!order.listingId || !(Number(order.listingId) > 0)) return { expected: null, invalid: true };
+    if (!isValidListingId(order.listingId)) return { expected: null, invalid: true };
     return { expected: BOOST_PRICE_PI, catalogChecked: false };
   }
   if (Array.isArray(order.items) && order.items.length > 0) {
     const t = expectedCartTotal(order.items, order.coupon, payerUid, apiKey);
     if (!t) return null;
-    if (t.invalid) return { expected: null, invalid: true };
+    if (t.invalid) return { expected: null, invalid: true, code: t.code };
     return { expected: t.grand, catalogChecked: true };
   }
   const ship = Number(order.shipping) || 0;
   const tax = Number(order.tax) || 0;
   const ins = Number(order.insFee) || 0;
-  if ((ship !== 0 && ship !== SHIPPING_PI) || tax !== 0) {
+  // F7 (H8-shipping): the delivery method must match the shipping charge —
+  // pickup ships for 0, shipping for 0.6. A missing method means shipping
+  // (the pre-F7 client never sent one); an unknown method is rejected.
+  // A tampered client can no longer send shipping 0 for a shipped order
+  // and underpay 0.6 Pi. Cart orders always charge 0.6 server-side
+  // (expectedCartTotal) and carry no method.
+  if (order.method !== undefined && order.method !== 'pickup' && order.method !== 'shipping') {
     return { expected: null, invalid: true };
   }
-  const listingId = Number(order.listingId);
-  if (!listingId || !(listingId > 0)) return { expected: null, invalid: true };
+  const method = order.method === 'pickup' ? 'pickup' : 'shipping';
+  if (method === 'pickup' ? Math.abs(ship) > 0.001 : Math.abs(ship - SHIPPING_PI) > 0.001) {
+    return { expected: null, invalid: true };
+  }
+  if (tax !== 0) {
+    return { expected: null, invalid: true };
+  }
+  const listingId = order.listingId;
+  if (!isValidListingId(listingId)) return { expected: null, invalid: true };
   if (SEED_CATALOG[listingId]) return { expected: null, invalid: true }; // demo listing: not for sale
   const dp = round2(Number(order.displayPrice));
   if (!(dp > 0)) return { expected: null, invalid: true };
@@ -192,10 +307,15 @@ function expectedOrderTotal(order, payerUid, apiKey) {
       return { expected: null, invalid: true };
     }
   }
-  if (ins !== 0 && ins !== round2(dp * 0.02)) {
+  if (ins !== 0 && Math.abs(ins - round2(dp * 0.02)) > 0.001) {
     return { expected: null, invalid: true };
   }
-  return { expected: round2(dp + ship + tax + ins), catalogChecked: true };
+  const pct = order.coupon && COUPONS[String(order.coupon).toUpperCase()] ? COUPONS[String(order.coupon).toUpperCase()] : 0;
+  const couponDisc = pct ? round2(dp * pct / 100) : 0;
+  // F9 (C22): a single order's coupon discount is capped at 10% of the
+  // display price, same as the cart.
+  if (couponDisc > round2(dp * 0.10) + 0.001) return { expected: null, invalid: true, code: 'discount_exceeds_cap' };
+  return { expected: round2(dp + ship + tax + ins - couponDisc), catalogChecked: true };
 }
 function keyHeaders(apiKey, json) {
   const h = { Authorization: 'Key ' + apiKey };
@@ -203,8 +323,170 @@ function keyHeaders(apiKey, json) {
   return h;
 }
 
+// ---- F3 (#13): CORS — the browser only calls these endpoints from the
+// Jiro origins (Testnet + Mainnet Vercel sites, PiNet, localhost Sandbox).
+// Any other Origin gets no Access-Control-Allow-Origin header, so the
+// browser blocks the call. OPTIONS (preflight) answers 204 with no body.
+// F5: localhost:3000 is allowed only outside Production. Vercel sets
+// VERCEL_ENV ('production' / 'preview' / 'development'); a missing value
+// means a local run, i.e. development. The audit flagged localhost
+// sitting in the production list.
+const VERCEL_ENV = process.env.VERCEL_ENV || '';
+const ALLOWED_ORIGINS = [
+  'https://jiro-site-eta.vercel.app',
+  'https://validation-key-sandy.vercel.app',
+  'https://jirogzyr7499.pinet.com',
+];
+if (VERCEL_ENV !== 'production') ALLOWED_ORIGINS.push('http://localhost:3000');
+function getAllowedOrigins() { return ALLOWED_ORIGINS.slice(); }
+// ---- F5: rate limiting; F10: KV-backed counters ----
+// Sliding window per (endpoint, client IP). F10 moved the counters to KV
+// (Upstash REST INCR + EXPIRE, one key per endpoint+IP+minute) so the
+// limit is shared across Vercel isolates instead of binding only the
+// warm instance serving the call. When KV is unavailable or its env vars
+// are absent the in-memory bucket below is the fallback (local dev), with
+// identical limits and the same 429 + Retry-After answer. Limits are
+// generous for ordinary use — a checkout is approve+complete (2 calls),
+// a sign-in is mine (1 call), a sign is 1 call, an admin A2U batch is 5
+// release calls. OPTIONS preflights are never limited (applyCors returns
+// before this runs). The function is async (KV round-trip) — handlers
+// MUST await it.
+const RATE_LIMITS = {
+  a2u: { windowMs: 60000, max: 60 },
+  approve: { windowMs: 60000, max: 60 },
+  admin: { windowMs: 60000, max: 30 },
+  complete: { windowMs: 60000, max: 60 },
+  incomplete: { windowMs: 60000, max: 30 },
+  mine: { windowMs: 60000, max: 60 },
+  release: { windowMs: 60000, max: 20 },
+  sign: { windowMs: 60000, max: 30 },
+};
+const rateBuckets = new Map(); // key -> {count, resetAt}
+function clientIp(req) {
+  // F9 (P5): prefer x-real-ip (set by Vercel's edge); else the LAST
+  // x-forwarded-for entry — the first entry is client-controlled and
+  // the last is the one the edge appended. A single-IP header behaves
+  // exactly as before.
+  const h = (req && req.headers) || {};
+  const real = String(h['x-real-ip'] || '').trim();
+  if (real) return real;
+  const fwd = String(h['x-forwarded-for'] || '');
+  const parts = fwd.split(',').map(function (s) { return s.trim(); }).filter(function (s) { return !!s; });
+  if (parts.length) return parts[parts.length - 1];
+  if (req && req.socket && req.socket.remoteAddress) return String(req.socket.remoteAddress);
+  return 'unknown';
+}
+// F9 (P6): fail hard on Vercel without KV env — the payment handlers
+// must never run there with in-memory-only registries (a cold start
+// would lose the order/ledger state). Returns true when it answered.
+function kvRequired(res, reqId) {
+  if (process.env.VERCEL === '1' && (!process.env.KV_REST_API_URL || !process.env.KV_REST_API_TOKEN)) {
+    genericError(res, 500, 'server_not_configured', reqId);
+    return true;
+  }
+  return false;
+}
+// Returns true when the caller is over the limit (response already sent).
+// Async: with KV enabled the count is a shared INCR (one key per
+// endpoint+IP+minute, 120s expiry); the in-memory bucket is used when KV
+// is absent or the KV call fails, so a KV outage degrades to per-instance
+// limiting instead of failing the request.
+async function checkRateLimit(req, res, endpoint) {
+  const lim = RATE_LIMITS[endpoint] || RATE_LIMITS.approve;
+  const key = endpoint + ':' + clientIp(req);
+  const now = Date.now();
+  if (kvEnabled()) {
+    const bucket = Math.floor(now / lim.windowMs);
+    const kvKey = 'jiro:rl:' + key + ':' + bucket;
+    try {
+      const count = await kvCmd('INCR', kvKey);
+      if (Number(count) === 1) {
+        try { await kvCmd('EXPIRE', kvKey, 120); } catch (_) {}
+      }
+      if (Number(count) > lim.max) {
+        const retryAfter = Math.max(1, Math.ceil(((bucket + 1) * lim.windowMs - now) / 1000));
+        res.setHeader('Retry-After', String(retryAfter));
+        genericError(res, 429, 'rate_limited');
+        return true;
+      }
+      return false;
+    } catch (e) {
+      kvWarn(e); // fall through to the in-memory bucket below
+    }
+  }
+  let b = rateBuckets.get(key);
+  if (!b || now >= b.resetAt) {
+    b = { count: 0, resetAt: now + lim.windowMs };
+    rateBuckets.set(key, b);
+  }
+  b.count += 1;
+  if (rateBuckets.size > 5000) {
+    rateBuckets.forEach(function (v, k) { if (now >= v.resetAt) rateBuckets.delete(k); });
+  }
+  if (b.count > lim.max) {
+    const retryAfter = Math.max(1, Math.ceil((b.resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfter));
+    genericError(res, 429, 'rate_limited');
+    return true;
+  }
+  return false;
+}
+
+function applyCors(req, res) {
+  const origin = req.headers && req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.indexOf(origin) >= 0) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return true;
+  }
+  return false;
+}
+
+// F9 (C6): race a Pi call against a ~5s timer so a hung Pi answer can
+// never hold a Vercel Hobby invocation past its 10s cap. A timeout is
+// retryable — the client retries / resumes the same step (KV state), and
+// it never double-pays because no Pi payment is created before the call
+// returns. The error carries code 'pi_timeout' so handlers can map it
+// to 504.
+function withTimeout(promise, ms, label) {
+  const ms2 = (typeof ms === 'number' && ms > 0) ? ms : 5000;
+  let timer = null;
+  const timeout = new Promise(function (_, reject) {
+    timer = setTimeout(function () {
+      const e = new Error('timeout:' + (label || 'pi'));
+      e.code = 'pi_timeout';
+      reject(e);
+    }, ms2);
+  });
+  return Promise.race([Promise.resolve(promise), timeout]).then(
+    function (v) { clearTimeout(timer); return v; },
+    function (e) { clearTimeout(timer); throw e; });
+}
+// F9 (C26): robust txid extraction — Pi's "already has a linked txid"
+// error may carry the txid as a JSON body, as a "txid":"..." fragment
+// inside plain text, or as an axios-style response.data. Returns null
+// when no txid can be found.
+function extractTxid(err) {
+  if (!err) return null;
+  const m = String((err && err.message) || '');
+  try { const j = JSON.parse(m); if (j && j.txid) return String(j.txid); } catch (_) {}
+  const mm = m.match(/"txid"\s*:\s*"([^"]+)"/);
+  if (mm) return mm[1];
+  const d = err && err.response && err.response.data;
+  if (d && typeof d === 'object' && d.txid) return String(d.txid);
+  if (typeof d === 'string') {
+    const dm = d.match(/"txid"\s*:\s*"([^"]+)"/);
+    if (dm) return dm[1];
+  }
+  return null;
+}
 async function piGetMe(accessToken) {
-  const r = await fetch(PI_API_BASE + '/me', { headers: { Authorization: 'Bearer ' + accessToken } });
+  const r = await withTimeout(fetch(PI_API_BASE + '/me', { headers: { Authorization: 'Bearer ' + accessToken } }), 5000, 'pi-me');
   if (!r.ok) return null;
   const d = await r.json().catch(() => null);
   if (!d || !d.uid) return null;
@@ -212,13 +494,33 @@ async function piGetMe(accessToken) {
 }
 
 async function piGetPayment(apiKey, paymentId) {
-  const r = await fetch(PI_API_BASE + '/payments/' + encodeURIComponent(paymentId), { headers: keyHeaders(apiKey) });
+  const r = await withTimeout(fetch(PI_API_BASE + '/payments/' + encodeURIComponent(paymentId), { headers: keyHeaders(apiKey) }), 5000, 'pi-payment');
   if (!r.ok) return null;
   const d = await r.json().catch(() => null);
   if (!d || !d.identifier) return null;
   return d; // PaymentDTO
 }
 
+// F9 (P2): per-seller sale amounts for an order payload (list price /
+// 1.05, qty-aware for carts) — the same math recordSellerSale uses, so
+// the cap check at approve/complete matches what completion records.
+function orderSellerAmounts(order) {
+  const amounts = {};
+  if (!order || typeof order !== 'object' || order.boost === true) return amounts;
+  if (Array.isArray(order.items)) {
+    for (const it of order.items) {
+      const dp = round2(Number(it.displayPrice));
+      if (it.sellerUid && dp > 0) {
+        const k = String(it.sellerUid);
+        amounts[k] = round2((amounts[k] || 0) + round2(dp / 1.05) * Math.max(1, Math.floor(Number(it.qty) || 1)));
+      }
+    }
+  } else if (order.listingId && order.sellerUid) {
+    const dp = round2(Number(order.displayPrice));
+    if (dp > 0) amounts[String(order.sellerUid)] = round2(dp / 1.05);
+  }
+  return amounts;
+}
 // Verify a user_to_app payment belongs to the caller and is payable.
 // Returns {ok, payment} or {ok:false, code} where code is a short public string.
 async function verifyUserPayment(apiKey, me, paymentId, opts) {
@@ -239,10 +541,50 @@ async function verifyUserPayment(apiKey, me, paymentId, opts) {
   if (o.order) {
     const t = expectedOrderTotal(o.order, me.uid, apiKey);
     if (t && t.invalid) {
-      return { ok: false, code: 'payment_amount_mismatch' };
+      return { ok: false, code: t.code || 'payment_amount_mismatch' };
     }
-    if (t && t.expected !== null && Math.abs(payment.amount - t.expected) > 0.05) {
+    // F4 (M-tolerance): exact comparison after rounding — 0.05 let
+    // every order underpay by up to 0.05 Pi.
+    if (t && t.expected !== null && Math.abs(payment.amount - t.expected) > 0.001) {
       return { ok: false, code: 'payment_amount_mismatch', expected: t.expected, catalogChecked: t.catalogChecked };
+    }
+    // F9 (C4): a boost is paid by the listing's OWNER only — any payer
+    // could otherwise boost any listing (even a demo one). The listing
+    // record (KV, written at sign time) is the authority.
+    if (o.order.boost === true) {
+      const bid = o.order.listingId;
+      if (!isValidListingId(bid) || SEED_CATALOG[bid]) return { ok: false, code: 'boost_not_owned' };
+      const brec = await getListingRecord('listing', bid);
+      if (!brec || !brec.uid || String(brec.uid) !== String(me.uid)) return { ok: false, code: 'boost_not_owned' };
+    }
+    // F4 (C2): the sellerUid in the order must be the listing's recorded
+    // owner (KV registry, written at sign time). A signature alone no
+    // longer proves ownership — anyone could sign any listing before F4.
+    const sellerBad = await checkOrderSellers(o.order);
+    if (sellerBad) return { ok: false, code: sellerBad };
+    // F4 (M-coupon): a coupon code is single-use per user. A reused code
+    // is rejected here (before any money moves) — retry without it.
+    // F9 (P3): reservation-aware — a reservation owned by THIS paymentId
+    // (made at approve) does not count as used.
+    const coupon = orderCouponOf(o.order);
+    if (coupon && (await couponUsed(coupon, me.uid, paymentId))) {
+      return { ok: false, code: 'coupon_already_used' };
+    }
+    // F9 (P2): the 200 Pi total-sales cap is enforced at approve/complete
+    // for EVERY kind (single / agreed / bid / cart), not just at sign
+    // time. A seller who signs many cheap listings in parallel can no
+    // longer sell past 200 Pi. Exempt: verified sellers (KV set). The
+    // admin seller is covered by adding his own uid to that set via
+    // /api/payments/admin — the server cannot map a seller uid to an
+    // admin username at payment time (sign.js exempts the admin signer
+    // by username, which is known there); see api/README.md.
+    if (!o.order.boost) {
+      const amounts = orderSellerAmounts(o.order);
+      for (const suid of Object.keys(amounts)) {
+        if (await isVerifiedSeller(suid)) continue;
+        const total = await sellerTotalSales(suid);
+        if (round2(total + amounts[suid]) > 200) return { ok: false, code: 'cap_exceeded' };
+      }
     }
   }
   return { ok: true, payment };
@@ -268,10 +610,435 @@ function verifiedView(p) {
   };
 }
 
+// ---- F4: Vercel KV (Upstash Redis) — durable store for the registries ----
+// The KV store "jiro-kv" is linked to the Vercel project (Production +
+// Preview); Vercel auto-injects KV_REST_API_URL / KV_REST_API_TOKEN.
+// Every helper below reads KV first when the vars are present (KV is the
+// source of truth across Vercel isolates and cold starts) and falls back
+// to the in-memory Maps when they are absent (local dev only) or when a
+// KV call fails (logged once). No KV credentials are ever in code — the
+// token comes from process.env only.
+// Key space (all prefixed "jiro:"):
+//   order:<paymentId>         server order record (buyer, sellers by listing, amount)
+//   approved:<paymentId>      verified approval record (order payload included)
+//   completed:<paymentId>     verified completed record (+ serverOrderId)
+//   mine:<uid>                SET of completed paymentIds for one user
+//   listing:<kind>:<id>       listing sign record {uid, price, sig, at}
+//   ledger:<origPaymentId>    cumulative Pi paid out of that original payment
+//   release:<key>             payout idempotency entry {state, paymentId, txid, result}
+//   sales:<sellerUid>         total Pi sold (for the 200 Pi cap)
+//   sales:counted:<paymentId> NX marker — a payment counted once
+//   coupon:<CODE>:<uid>       paymentId that consumed the coupon (single-use)
+//   verified:sellers          SET of admin-verified seller uids
+const KV_URL = (process.env.KV_REST_API_URL || '').replace(/\/$/, '');
+const KV_TOKEN = process.env.KV_REST_API_TOKEN || '';
+let kvWarned = false;
+function kvEnabled() { return !!(KV_URL && KV_TOKEN); }
+function kvWarn(e) {
+  if (kvWarned) return;
+  kvWarned = true;
+  try { console.error('KV unavailable, using in-memory registries (local dev mode):', String((e && e.message) || e)); } catch (_) {}
+}
+async function kvCmd(cmd) {
+  const args = Array.prototype.slice.call(arguments, 1);
+  const r = await fetch(KV_URL, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + KV_TOKEN, 'Content-Type': 'application/json' },
+    body: JSON.stringify([cmd].concat(args)),
+  });
+  if (!r.ok) throw new Error('kv_http_' + r.status);
+  const d = await r.json().catch(() => null);
+  return d ? d.result : null;
+}
+async function kvJsonGet(key) {
+  let raw;
+  try { raw = await kvCmd('GET', key); } catch (e) { kvWarn(e); return undefined; }
+  if (raw === null) return null;
+  try { return JSON.parse(raw); } catch (_) { return null; }
+}
+async function kvJsonSet(key, obj) {
+  try { await kvCmd('SET', key, JSON.stringify(obj)); return true; }
+  catch (e) { kvWarn(e); return false; }
+}
+// Durable get/set for one JSON record. KV is the source of truth when
+// enabled (the Map is a write-through cache, used as fallback only when a
+// KV call fails); without KV the Map is the store (local dev only).
+// Values must be JSON-safe.
+async function storeGet(map, mapKey, kvKey) {
+  if (kvEnabled()) {
+    const v = await kvJsonGet(kvKey);
+    if (v === undefined) return map.get(mapKey); // KV error -> memory fallback
+    if (v !== null) map.set(mapKey, v);
+    return v;
+  }
+  return map.get(mapKey);
+}
+async function storeSet(map, mapKey, kvKey, value) {
+  map.set(mapKey, value);
+  if (kvEnabled()) await kvJsonSet(kvKey, value);
+  return true;
+}
+
+const approvedPayments = new Map(); // paymentId -> approved record
+const orderRecords = new Map(); // paymentId -> server order record
+const payoutLedger = new Map(); // origPaymentId -> cumulative paid (fallback only)
+const couponUsage = new Map(); // CODE:uid -> paymentId (fallback only)
+
+function orderRecordFrom(paymentId, buyerUid, order, amount) {
+  const sellersByListing = {};
+  // F9 (C3): per-seller display-price subtotal (display price x qty) —
+  // the release cap is computed from this, server-side, so a caller can
+  // no longer drain the whole pot to one seller.
+  const sellerAmounts = {};
+  let sellerUid = null;
+  if (order && typeof order === 'object') {
+    if (Array.isArray(order.items)) {
+      for (const it of order.items) {
+        if (it && it.id && it.sellerUid) sellersByListing[String(it.id)] = String(it.sellerUid);
+        const dp = round2(Number(it && it.displayPrice));
+        if (it && it.sellerUid && dp > 0) {
+          const k = String(it.sellerUid);
+          sellerAmounts[k] = round2((sellerAmounts[k] || 0) + round2(dp * Math.max(1, Math.floor(Number(it.qty) || 1))));
+        }
+      }
+      const vals = Object.keys(sellersByListing).map(function (k) { return sellersByListing[k]; });
+      if (vals.length === 1) sellerUid = vals[0];
+    } else if (order.listingId && order.sellerUid) {
+      sellersByListing[String(order.listingId)] = String(order.sellerUid);
+      sellerUid = String(order.sellerUid);
+      const dp = round2(Number(order.displayPrice));
+      if (dp > 0) sellerAmounts[sellerUid] = dp;
+    }
+  }
+  return { paymentId, buyerUid: buyerUid || null, sellerUid, sellersByListing, sellerAmounts, amount: round2(Number(amount) || 0), createdAt: Date.now() };
+}
+async function storeOrderRecord(paymentId, rec) { return storeSet(orderRecords, paymentId, 'jiro:order:' + paymentId, rec); }
+async function getOrderRecord(paymentId) {
+  const v = await storeGet(orderRecords, paymentId, 'jiro:order:' + paymentId);
+  return v === undefined ? null : v;
+}
+// F10 (C2 partial gate): patch the server order record's escrow-state
+// flags (confirmed / confirmedListings / refundedListings / refundedFull).
+// Returns false when there is no record (pre-F4 order) — the caller
+// then skips the gate instead of inventing state.
+async function markOrderState(paymentId, patch) {
+  const rec = await getOrderRecord(paymentId);
+  if (!rec) return false;
+  await storeOrderRecord(paymentId, Object.assign({}, rec, patch));
+  return true;
+}
+async function storeApprovedRecord(paymentId, rec) { return storeSet(approvedPayments, paymentId, 'jiro:approved:' + paymentId, rec); }
+async function getApprovedRecord(paymentId) {
+  const v = await storeGet(approvedPayments, paymentId, 'jiro:approved:' + paymentId);
+  return v === undefined ? null : v;
+}
+async function storeCompletedRecord(paymentId, verified) {
+  await storeSet(completedPayments, paymentId, 'jiro:completed:' + paymentId, verified);
+  if (kvEnabled() && verified && verified.user_uid) {
+    try { await kvCmd('SADD', 'jiro:mine:' + verified.user_uid, paymentId); } catch (e) { kvWarn(e); }
+  }
+  return true;
+}
+async function getCompletedRecord(paymentId) {
+  const v = await storeGet(completedPayments, paymentId, 'jiro:completed:' + paymentId);
+  return v === undefined ? null : v;
+}
+async function listMyCompletedPaymentIds(uid) {
+  if (kvEnabled()) {
+    try {
+      const members = await kvCmd('SMEMBERS', 'jiro:mine:' + uid);
+      if (Array.isArray(members)) return members;
+    } catch (e) { kvWarn(e); }
+  }
+  const ids = [];
+  completedPayments.forEach(function (v, k) { if (v && v.user_uid === uid) ids.push(k); });
+  return ids;
+}
+async function getReleaseEntry(key) {
+  const v = await storeGet(releaseRegistry, key, 'jiro:release:' + key);
+  return v === undefined ? null : v;
+}
+async function setReleaseEntry(key, entry) { return storeSet(releaseRegistry, key, 'jiro:release:' + key, entry); }
+async function persistListingRecord(kind, listingId) {
+  const mapKey = kind + ':' + listingIdNorm(listingId);
+  const entry = listingPriceRegistry.get(mapKey);
+  if (!entry) return false;
+  await storeSet(listingPriceRegistry, mapKey, 'jiro:listing:' + mapKey, entry);
+  return true;
+}
+async function getListingRecord(kind, listingId) {
+  const mapKey = kind + ':' + listingIdNorm(listingId);
+  const v = await storeGet(listingPriceRegistry, mapKey, 'jiro:listing:' + mapKey);
+  return v === undefined ? null : v;
+}
+// F4 (C1): payout ledger per original payment. KV INCRBYFLOAT is atomic
+// across isolates; the Map is the fallback when KV is absent. The
+// reservation stands once a Pi payment exists for the key (the money will
+// move when the payment is resumed); it is released only when no payment
+// was created at all. Never decide from the Map when KV is enabled —
+// another isolate may have debited the ledger since this one cached it.
+async function ledgerAdd(origPaymentId, delta) {
+  const key = 'jiro:ledger:' + origPaymentId;
+  if (kvEnabled()) {
+    try {
+      const v = await kvCmd('INCRBYFLOAT', key, String(delta));
+      const n = Number(v);
+      if (Number.isFinite(n)) return round2(n);
+    } catch (e) { kvWarn(e); }
+  }
+  const cur = payoutLedger.get(origPaymentId) || 0;
+  const next = round2(cur + delta);
+  payoutLedger.set(origPaymentId, next);
+  return next;
+}
+async function ledgerReserve(origPaymentId, amount) {
+  return { total: await ledgerAdd(origPaymentId, amount) };
+}
+async function ledgerRelease(origPaymentId, amount) {
+  return ledgerAdd(origPaymentId, -amount);
+}
+async function ledgerTotal(origPaymentId) {
+  const key = 'jiro:ledger:' + origPaymentId;
+  if (kvEnabled()) {
+    try { const v = await kvCmd('GET', key); const n = Number(v); if (Number.isFinite(n)) return n; } catch (e) { kvWarn(e); }
+  }
+  return payoutLedger.get(origPaymentId) || 0;
+}
+// F4 (C1): the release recipient comes from the server order record
+// ONLY, never the body and never a caller-chosen listing lookup: the
+// record (written at approve/complete time) knows the seller per
+// listing. Null = no server record — the payout is refused and support
+// pays via the admin A2U tab. (A listing-registry fallback was
+// considered and rejected: with no order record the server cannot tell
+// WHICH listing the payment was for, so a caller could name a listing
+// they own and redirect a pre-F4 escrow to themselves.)
+async function getOrderSellerUid(origPaymentId, listingId) {
+  const rec = await getOrderRecord(origPaymentId);
+  if (rec) {
+    if (listingId && rec.sellersByListing && rec.sellersByListing[String(listingId)]) return rec.sellersByListing[String(listingId)];
+    if (rec.sellerUid) return rec.sellerUid;
+  }
+  return null;
+}
+// F4 (C2): every (listingId, sellerUid) pair in the order must match the
+// listing's recorded owner (when a record exists — pre-F4 listings have
+// none and rely on the HMAC alone). For kind "listing" the recorded price
+// must match too; an agreed price is checked by its own signature.
+async function checkOrderSellers(order) {
+  const pairs = [];
+  if (order && Array.isArray(order.items)) {
+    for (const it of order.items) {
+      if (it && it.id && it.sellerUid) pairs.push({ listingId: it.id, sellerUid: it.sellerUid, price: Number(it.displayPrice), kind: 'listing' });
+    }
+  } else if (order && order.listingId && order.sellerUid) {
+    const kind = order.priceSigKind === 'agreed' ? 'agreed' : 'listing';
+    pairs.push({ listingId: order.listingId, sellerUid: order.sellerUid, price: Number(order.bidSig ? order.listingDisplayPrice : order.displayPrice), kind: kind });
+  }
+  for (const p of pairs) {
+    const rec = await getListingRecord('listing', p.listingId);
+    if (!rec || !rec.uid) continue; // no record (pre-F4 listing): HMAC still applies
+    if (String(rec.uid) !== String(p.sellerUid)) return 'payment_seller_mismatch';
+    if (p.kind === 'listing' && rec.price && Math.abs(round2(Number(rec.price)) - round2(p.price)) > 0.001) return 'payment_seller_mismatch';
+  }
+  return null;
+}
+function orderCouponOf(order) {
+  if (!order || typeof order !== 'object') return null;
+  const c = order.coupon;
+  if (typeof c === 'string' && c.trim()) return c.trim().toUpperCase();
+  return null;
+}
+// F4 (M-coupon): a coupon code is single-use per user (uid + code).
+// F9 (P3): reservation-aware — a reservation owned by THIS paymentId
+// (made at approve, SET NX EX 3600) does not count as used, so the
+// approve -> complete flow does not reject its own coupon.
+async function couponUsed(code, uid, ownPaymentId) {
+  if (!code || !uid) return false;
+  const mapKey = String(code).toUpperCase() + ':' + String(uid);
+  if (kvEnabled()) {
+    try {
+      const v = await kvCmd('GET', 'jiro:coupon:' + mapKey);
+      return v !== null && v !== undefined && String(v) !== String(ownPaymentId || '');
+    }
+    catch (e) { kvWarn(e); }
+  }
+  const v = couponUsage.get(mapKey);
+  return v !== undefined && String(v) !== String(ownPaymentId || '');
+}
+// F9 (P3): reserve the coupon at approve time (SET NX EX 3600, value =
+// paymentId) so two concurrent completions cannot both spend it.
+// Returns true when THIS paymentId holds the reservation (fresh or
+// already-held), false when another paymentId holds it.
+async function couponReserve(code, uid, paymentId) {
+  if (!code || !uid || !paymentId) return false;
+  const mapKey = String(code).toUpperCase() + ':' + String(uid);
+  if (kvEnabled()) {
+    try {
+      const existing = await kvCmd('GET', 'jiro:coupon:' + mapKey);
+      if (existing !== null && existing !== undefined) return String(existing) === String(paymentId);
+      const v = await kvCmd('SET', 'jiro:coupon:' + mapKey, paymentId, 'NX', 'EX', '3600');
+      if (v === 'OK') { couponUsage.set(mapKey, paymentId); return true; }
+      return false;
+    } catch (e) { kvWarn(e); }
+  }
+  const ex = couponUsage.get(mapKey);
+  if (ex !== undefined) return String(ex) === String(paymentId);
+  couponUsage.set(mapKey, paymentId);
+  return true;
+}
+async function markCouponUsed(code, uid, paymentId) {
+  if (!code || !uid) return false;
+  const mapKey = String(code).toUpperCase() + ':' + String(uid);
+  if (kvEnabled()) {
+    try {
+      const existing = await kvCmd('GET', 'jiro:coupon:' + mapKey);
+      if (existing !== null && existing !== undefined) {
+        // F9 (P3): our own approve-time reservation — persist it (drop
+        // the 3600s TTL). Another paymentId's reservation: refuse.
+        if (String(existing) !== String(paymentId)) return false;
+        const v = await kvCmd('SET', 'jiro:coupon:' + mapKey, paymentId);
+        if (v === 'OK') { couponUsage.set(mapKey, paymentId); return true; }
+        return false;
+      }
+      const v = await kvCmd('SET', 'jiro:coupon:' + mapKey, paymentId, 'NX');
+      if (v === 'OK') { couponUsage.set(mapKey, paymentId); return true; }
+      return false;
+    } catch (e) { kvWarn(e); }
+  }
+  const ex = couponUsage.get(mapKey);
+  if (ex !== undefined) return String(ex) === String(paymentId);
+  couponUsage.set(mapKey, paymentId);
+  return true;
+}
+function newServerOrderId() { return crypto.randomUUID(); }
+// F7 (M7): match a stuck A2U payment to the call that is resuming it.
+// Pi's getIncompleteServerPayments returns payments created with the
+// metadata this server attaches at create time (kind/serverOrderId/
+// origPaymentId/listingId). A stuck payment is returned as THIS call's
+// result only when its metadata matches this call; otherwise it is
+// resumed (it blocks every later create) and recorded under ITS OWN
+// key, and the caller creates a fresh payment. For kind "a2u" the
+// match is uid + amount + memo (the a2u key scheme).
+function incompletePaymentMeta(p) {
+  var m = (p && p.metadata) || {};
+  if (typeof m === 'string') { try { m = JSON.parse(m); } catch (_) { m = {}; } }
+  return (m && typeof m === 'object') ? m : {};
+}
+function matchIncompletePayment(p, ctx) {
+  if (!p || !ctx) return false;
+  var m = incompletePaymentMeta(p);
+  if (ctx.kind === 'a2u') {
+    // F9 (C5): when BOTH sides carry an attemptId it must match — a
+    // second press (new attemptId) is a different payout. When either
+    // side lacks it (pre-F9 stuck payment), fall back to uid+amount+memo.
+    if (ctx.attemptId && m.attemptId && String(m.attemptId) !== String(ctx.attemptId)) return false;
+    return m.kind === 'a2u' && String(p.user_uid) === String(ctx.uid) && Math.abs(Number(p.amount) - Number(ctx.amount)) < 0.001 && String(p.memo || '') === String(ctx.memo || '');
+  }
+  if (!m.kind || m.kind !== ctx.kind) return false;
+  if (String(p.user_uid) !== String(ctx.uid)) return false;
+  if (ctx.serverOrderId && m.serverOrderId) return String(m.serverOrderId) === String(ctx.serverOrderId);
+  if (ctx.origPaymentId && m.origPaymentId) return String(m.origPaymentId) === String(ctx.origPaymentId);
+  return false;
+}
+function incompletePaymentKey(p) {
+  var m = incompletePaymentMeta(p);
+  if (m.kind === 'a2u') return 'a2u:' + p.user_uid + ':' + String(p.amount) + ':' + String(p.memo || '') + (m.attemptId ? ':' + String(m.attemptId) : '');
+  if (m.kind && m.serverOrderId) return m.kind + ':' + m.serverOrderId + ':' + (m.listingId ? String(m.listingId) : '');
+  if (m.kind && m.origPaymentId) return m.kind + ':' + m.origPaymentId + ':' + (m.listingId ? String(m.listingId) : (m.orderId ? String(m.orderId) : ''));
+  return 'resumed:' + p.user_uid + ':' + String(p.amount) + ':' + String(p.memo || '');
+}
+async function isVerifiedSeller(uid) {
+  if (!uid) return false;
+  if (kvEnabled()) {
+    try { const v = await kvCmd('SISMEMBER', 'jiro:verified:sellers', String(uid)); return v === 1 || v === '1'; }
+    catch (e) { kvWarn(e); return false; }
+  }
+  return false;
+}
+async function setVerifiedSeller(uid, on) {
+  if (!uid || !kvEnabled()) return false;
+  try { await kvCmd(on === false ? 'SREM' : 'SADD', 'jiro:verified:sellers', String(uid)); return true; }
+  catch (e) { kvWarn(e); return false; }
+}
+
 // ---- Idempotency registries (in-memory, per warm instance) ----
 // complete: paymentId -> verified record. release: key -> {state, paymentId, txid, result}.
+// F4: these Maps are now the same-instance cache in front of KV (see above);
+// KV is the source of truth whenever KV_REST_API_URL / KV_REST_API_TOKEN
+// are set, so the registries survive cold starts and cross isolates.
 const completedPayments = new Map();
 const releaseRegistry = new Map();
+
+// F8 (2026-11-28): moved here from release.js so the stepped A2U endpoint
+// (api/payments/a2u.js) and the single-call path share one resume.
+// Pi allows only ONE ongoing payment per app: if an earlier press created a
+// payment but never completed it (e.g. submit failed), every later
+// createPayment fails with ongoing_payment_found. This resumes that stuck
+// payment (submit + complete) so it pays its rightful recipient, instead of
+// failing forever. Throws a detailed error (with the stuck payment's
+// identifier, from_address, recipient uid and the resume failure) when it
+// cannot resume — e.g. "You should use a private seed of your app wallet!"
+// proves the seed belongs to a different wallet than the app's.
+// F7 (M7): resume a stuck A2U payment, matched to THIS call by its Pi
+// metadata (matchIncompletePayment) — never blindly arr[0].
+// A stuck payment is resumed (submit + complete) because it blocks every
+// later createPayment, but it is returned as THIS call's result only
+// when its metadata matches this call (matched:true). A non-matching
+// stuck payment is recorded under ITS OWN idempotency key (from its
+// metadata, same scheme as the caller) and labelled with ITS kind/order.
+async function resumeIncompletePayment(pi, ctx) {
+  const list = await withTimeout(pi.getIncompleteServerPayments(), 5000, 'pi-incomplete');
+  const arr = Array.isArray(list) ? list : ((list && (list.incomplete_server_payments || list.payments)) || []);
+  if (!arr.length) throw new Error('ongoing_payment_found but Pi lists no incomplete payments');
+  let p = null;
+  for (let i = 0; i < arr.length; i++) {
+    if (matchIncompletePayment(arr[i], ctx)) { p = arr[i]; break; }
+  }
+  const matched = !!p;
+  if (!p) p = arr[0];
+  let txid = null;
+  try {
+    txid = await withTimeout(pi.submitPayment(p.identifier), 5000, 'pi-submit');
+  } catch (e) {
+    const m = String((e && e.message) || '');
+    // F9 (C26): robust txid extraction — the message may be plain text,
+    // JSON, or an axios-style response body.
+    if (m.indexOf('already has a linked txid') !== -1) txid = extractTxid(e);
+    if (!txid) {
+      throw new Error('cannot resume stuck payment ' + p.identifier + ' from ' + p.from_address + ' to uid ' + p.user_uid + ' amount ' + p.amount + ' created ' + p.created_at + ': ' + m);
+    }
+  }
+  const completed = await withTimeout(pi.completePayment(p.identifier, txid), 5000, 'pi-complete');
+  const st = (completed && completed.status) || {};
+  if (!st.transaction_verified || !st.developer_completed) throw new Error('stuck payment ' + p.identifier + ' completed but not verified');
+  // Record the resumed payment under ITS OWN key, labelled with ITS
+  // metadata — so a later retry with the right key replays it.
+  const rm = incompletePaymentMeta(p);
+  const rKey = incompletePaymentKey(p);
+  const rResult = {
+    kind: rm.kind || (ctx && ctx.kind) || 'release',
+    orderId: (rm.orderId !== undefined && rm.orderId !== null) ? rm.orderId : ((ctx && ctx.orderId) || null),
+    serverOrderId: rm.serverOrderId || null,
+    paymentId: p.identifier,
+    txid: txid,
+    amount: p.amount,
+    uid: p.user_uid,
+    memo: p.memo || '',
+  };
+  // F9 (C28): a resumed payment that was NOT this call's payment moved
+  // money out of its own original escrow — debit that original's ledger
+  // by the resumed amount, so the cumulative cap still holds. Skipped
+  // when a release entry already existed for the resumed key (the amount
+  // was already reserved when the payment was created) and for a2u
+  // payments (no original escrow). A matched resume is debited by the
+  // caller (release.js swaps its own reservation).
+  const priorEntry = await getReleaseEntry(rKey);
+  await setReleaseEntry(rKey, { state: 'done', paymentId: p.identifier, txid: txid, result: rResult });
+  if (!matched && rm.kind && rm.kind !== 'a2u' && rm.origPaymentId && !priorEntry) {
+    await ledgerAdd(rm.origPaymentId, round2(Number(p.amount) || 0));
+  }
+  return { payment: p, txid: txid, matched: matched, key: rKey, result: rResult };
+}
 
 // Serialize A2U calls: Pi requires one A2U payment at a time (sequence number).
 let a2uChain = Promise.resolve();
@@ -281,8 +1048,73 @@ function runA2UExclusive(fn) {
   return run;
 }
 
-function genericError(res, status, code) {
-  return res.status(status).json({ error: code });
+// ---- F3 (#12) + F4 (H6): per-seller total sales (server-side backstop
+// for the 200 Pi unverified-seller cap). Recorded at payment completion,
+// keyed by the seller's Pi uid, on the seller's list price (display /
+// 1.05). F4: KV-backed — INCRBYFLOAT is atomic across isolates and a
+// per-payment NX marker keeps the count idempotent. The Maps are the
+// fallback when KV is absent (local dev only). Boost orders are not sales.
+const sellerSales = new Map(); // sellerUid -> total Pi sold (fallback/cache)
+const recordedSales = new Set(); // paymentIds already counted (fallback)
+async function recordSellerSale(paymentId, order) {
+  if (!paymentId || !order || typeof order !== 'object' || order.boost === true) return;
+  const rows = [];
+  if (Array.isArray(order.items) && order.items.length > 0) {
+    for (const it of order.items) {
+      const dp = round2(Number(it.displayPrice));
+      if (it.sellerUid && dp > 0) rows.push([String(it.sellerUid), round2(dp / 1.05) * Math.max(1, Math.floor(Number(it.qty) || 1))]);
+    }
+  } else {
+    const dp = round2(Number(order.displayPrice));
+    if (order.sellerUid && dp > 0) rows.push([String(order.sellerUid), round2(dp / 1.05)]);
+  }
+  if (!rows.length) return;
+  // Idempotent per payment: first caller wins (KV SET NX / in-memory Set).
+  let first = false;
+  if (kvEnabled()) {
+    try { first = (await kvCmd('SET', 'jiro:sales:counted:' + paymentId, '1', 'NX')) === 'OK'; }
+    catch (e) { kvWarn(e); first = !recordedSales.has(paymentId); if (first) recordedSales.add(paymentId); }
+  } else {
+    first = !recordedSales.has(paymentId);
+    if (first) recordedSales.add(paymentId);
+  }
+  if (!first) return;
+  for (const [uid, amt] of rows) {
+    if (kvEnabled()) {
+      try {
+        const v = await kvCmd('INCRBYFLOAT', 'jiro:sales:' + uid, String(amt));
+        const n = Number(v);
+        if (Number.isFinite(n)) sellerSales.set(uid, n);
+      } catch (e) { kvWarn(e); sellerSales.set(uid, round2((sellerSales.get(uid) || 0) + amt)); }
+    } else {
+      sellerSales.set(uid, round2((sellerSales.get(uid) || 0) + amt));
+    }
+  }
+}
+async function sellerTotalSales(uid) {
+  if (!uid) return 0;
+  if (kvEnabled()) {
+    try {
+      const raw = await kvCmd('GET', 'jiro:sales:' + String(uid));
+      const n = Number(raw);
+      if (Number.isFinite(n)) { sellerSales.set(String(uid), n); return n; }
+    } catch (e) { kvWarn(e); }
+  }
+  return sellerSales.get(String(uid)) || 0;
+}
+function sellerTotalSalesFromRegistry(uid) {
+  if (!uid) return 0;
+  return sellerSales.get(String(uid)) || 0;
+}
+
+// F7 (M1/L4): every backend error carries a request id (body + header)
+// so a client-reported error can be found in the server logs. Callers
+// pass their per-request id; when omitted one is generated here.
+function newRequestId() { return crypto.randomUUID(); }
+function genericError(res, status, code, reqId) {
+  const id = reqId || newRequestId();
+  try { res.setHeader('X-Request-Id', id); } catch (e) {}
+  return res.status(status).json({ error: code, requestId: id });
 }
 
 module.exports = {
@@ -295,8 +1127,17 @@ module.exports = {
   SHIPPING_PI,
   BOOST_PRICE_PI,
   isValidPiUid,
+  withTimeout,
+  extractTxid,
+  kvRequired,
+  clientIp,
+  couponReserve,
+  orderSellerAmounts,
   listingPriceRegistry,
   priceSigMessage,
+  isValidListingId,
+  listingIdNorm,
+  markOrderState,
   signListingPrice,
   verifyPriceSig,
   round2,
@@ -312,5 +1153,49 @@ module.exports = {
   completedPayments,
   releaseRegistry,
   runA2UExclusive,
+  resumeIncompletePayment,
   genericError,
+  newRequestId,
+  isAdminUsername,
+  incompletePaymentMeta,
+  matchIncompletePayment,
+  incompletePaymentKey,
+  applyCors,
+  getAllowedOrigins,
+  checkRateLimit,
+  RATE_LIMITS,
+  rateBuckets,
+  recordSellerSale,
+  sellerTotalSalesFromRegistry,
+  kvEnabled,
+  priceSignKey,
+  storeOrderRecord,
+  getOrderRecord,
+  orderRecordFrom,
+  storeApprovedRecord,
+  getApprovedRecord,
+  storeCompletedRecord,
+  getCompletedRecord,
+  listMyCompletedPaymentIds,
+  getReleaseEntry,
+  setReleaseEntry,
+  persistListingRecord,
+  getListingRecord,
+  ledgerAdd,
+  ledgerReserve,
+  ledgerRelease,
+  ledgerTotal,
+  getOrderSellerUid,
+  checkOrderSellers,
+  orderCouponOf,
+  couponUsed,
+  markCouponUsed,
+  newServerOrderId,
+  sellerTotalSales,
+  isVerifiedSeller,
+  setVerifiedSeller,
+  approvedPayments,
+  orderRecords,
+  payoutLedger,
+  couponUsage,
 };

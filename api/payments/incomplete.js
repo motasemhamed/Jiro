@@ -23,68 +23,128 @@
 const lib = require('./_lib.js');
 
 module.exports = async (req, res) => {
+  if (lib.applyCors(req, res)) return;
+  // F7 (M1/L4): one id per request, carried by every error response.
+  const reqId = lib.newRequestId();
   if (req.method !== 'POST') {
-    return lib.genericError(res, 405, 'method_not_allowed');
+    return lib.genericError(res, 405, 'method_not_allowed', reqId);
   }
+  // F9 (P6): fail hard on Vercel without KV env.
+  if (lib.kvRequired(res, reqId)) return;
+  // F5: rate limiting (per endpoint + client IP; 429 + Retry-After).
+  if (await lib.checkRateLimit(req, res, 'incomplete')) return;
   try {
     const apiKey = process.env.PI_API_KEY;
     if (!apiKey) {
-      return lib.genericError(res, 500, 'server_not_configured');
+      return lib.genericError(res, 500, 'server_not_configured', reqId);
     }
     const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
     if (!accessToken) {
-      return lib.genericError(res, 401, 'missing_access_token');
+      return lib.genericError(res, 401, 'missing_access_token', reqId);
     }
     const body = req.body || {};
     // B3: accept both field names (frontend fix in Group 3 sends `identifier`).
     const identifier = body.identifier || body.paymentId;
     const txid = body.txid || null;
     if (!identifier || typeof identifier !== 'string') {
-      return lib.genericError(res, 400, 'missing_payment_id');
+      return lib.genericError(res, 400, 'missing_payment_id', reqId);
     }
 
     // 1) Who is calling?
     const me = await lib.piGetMe(accessToken);
     if (!me) {
-      return lib.genericError(res, 401, 'invalid_access_token');
+      return lib.genericError(res, 401, 'invalid_access_token', reqId);
     }
 
     // 2) The interrupted payment must belong to the caller.
     const payment = await lib.piGetPayment(apiKey, identifier);
     if (!payment) {
-      return lib.genericError(res, 404, 'payment_not_found');
+      return lib.genericError(res, 404, 'payment_not_found', reqId);
     }
     if (payment.user_uid !== me.uid) {
-      return lib.genericError(res, 422, 'payment_user_mismatch');
+      return lib.genericError(res, 422, 'payment_user_mismatch', reqId);
     }
     if (payment.direction && payment.direction !== 'user_to_app') {
-      return lib.genericError(res, 422, 'payment_wrong_direction');
+      return lib.genericError(res, 422, 'payment_wrong_direction', reqId);
+    }
+    // F4 (C3): a cancelled payment is never resumed.
+    const pst = payment.status || {};
+    if (pst.cancelled || pst.user_cancelled) {
+      return lib.genericError(res, 422, 'payment_cancelled', reqId);
     }
 
     // 3) Resume: complete when a txid exists, approve when it does not.
-    const path = txid ? 'complete' : 'approve';
-    const upstream = await fetch(
-      lib.PI_API_BASE + '/payments/' + encodeURIComponent(identifier) + '/' + path,
-      {
-        method: 'POST',
-        headers: lib.keyHeaders(apiKey, true),
-        body: JSON.stringify(txid ? { txid } : {}),
+    // F4 (C3): the complete path runs ONLY for a payment approve.js
+    // already verified (its order is stored in KV). Without that record
+    // the amount cannot be checked — the old code completed any txid and
+    // two incomplete calls bypassed complete.js's amount check entirely.
+    // The approve path (no txid yet) only lets the user sign; the money
+    // still moves through /complete, which verifies the amount.
+    if (!txid) {
+      if (pst.developer_approved) {
+        const fresh0 = await lib.piGetPayment(apiKey, identifier);
+        return res.status(200).json({ ok: true, resumed: 'approved', verified: fresh0 ? lib.verifiedView(fresh0) : lib.verifiedView(payment) });
       }
-    );
+      const upstream = await lib.withTimeout(fetch(
+        lib.PI_API_BASE + '/payments/' + encodeURIComponent(identifier) + '/approve',
+        { method: 'POST', headers: lib.keyHeaders(apiKey, true), body: JSON.stringify({}) }
+      ), 5000, 'pi-approve');
+      if (!upstream.ok) {
+        return lib.genericError(res, 502, 'pi_resume_failed', reqId);
+      }
+      // Record the approval WITHOUT an order (amount unverified): a later
+      // complete via this endpoint is refused — the order must go through
+      // /complete, which verifies it. (approve.js stores the order.)
+      await lib.storeApprovedRecord(identifier, { paymentId: identifier, amount: payment.amount, order: null, buyerUid: me.uid, approvedAt: Date.now(), viaIncomplete: true });
+      const freshA = await lib.piGetPayment(apiKey, identifier);
+      return res.status(200).json({ ok: true, resumed: 'approve', verified: freshA ? lib.verifiedView(freshA) : lib.verifiedView(payment) });
+    }
+    const apprRec = await lib.getApprovedRecord(identifier);
+    if (!apprRec || !apprRec.order) {
+      return lib.genericError(res, 422, 'payment_not_verified_for_resume', reqId);
+    }
+    const v = await lib.verifyUserPayment(apiKey, me, identifier, {
+      requireApproved: true,
+      requireNotCompleted: true,
+      order: apprRec.order,
+    });
+    if (!v.ok) {
+      const status = v.code === 'payment_not_found' ? 404 : 422;
+      return lib.genericError(res, status, v.code, reqId);
+    }
+    if (v.payment.transaction && v.payment.transaction.txid && v.payment.transaction.txid !== txid) {
+      return lib.genericError(res, 422, 'payment_txid_mismatch', reqId);
+    }
+    // F9 (P3): persist the coupon BEFORE the Pi complete call (same
+    // reason as complete.js — a rejection after the payment completes
+    // would leave money moved with an error answer).
+    const _couponPre = lib.orderCouponOf(apprRec.order);
+    if (_couponPre && !(await lib.markCouponUsed(_couponPre, me.uid, identifier))) {
+      return lib.genericError(res, 422, 'coupon_already_used', reqId);
+    }
+    const upstream = await lib.withTimeout(fetch(
+      lib.PI_API_BASE + '/payments/' + encodeURIComponent(identifier) + '/complete',
+      { method: 'POST', headers: lib.keyHeaders(apiKey, true), body: JSON.stringify({ txid }) }
+    ), 5000, 'pi-complete');
     if (!upstream.ok) {
-      return lib.genericError(res, 502, 'pi_resume_failed');
+      return lib.genericError(res, 502, 'pi_resume_failed', reqId);
     }
     const fresh = await lib.piGetPayment(apiKey, identifier);
-    const verified = fresh ? lib.verifiedView(fresh) : lib.verifiedView(payment);
-    // A resumed completion is a completed payment: record it so the
-    // frontend's /api/payments/mine recovery can rebuild the order (B2/B3).
-    if (path === 'complete') lib.completedPayments.set(identifier, verified);
-    return res.status(200).json({
-      ok: true,
-      resumed: path,
-      verified,
-    });
+    const verified = lib.verifiedView(fresh || v.payment);
+    const serverOrderId = lib.newServerOrderId();
+    verified.serverOrderId = serverOrderId;
+    await lib.storeCompletedRecord(identifier, verified);
+    const orderRec = lib.orderRecordFrom(identifier, me.uid, apprRec.order, verified.amount);
+    await lib.storeOrderRecord(identifier, Object.assign({}, orderRec, { status: 'completed', serverOrderId, completedAt: Date.now() }));
+    await lib.recordSellerSale(identifier, apprRec.order);
+    // F9 (P3): the coupon was already persisted (checked) before the Pi
+    // complete call above — no post-complete mark here.
+    return res.status(200).json({ ok: true, resumed: 'complete', verified, serverOrderId });
   } catch (err) {
-    return lib.genericError(res, 500, 'server_error');
+    try { console.error('incomplete error [' + reqId + ']:', String((err && err.message) || err)); } catch (e) {}
+    // F9 (C6): a Pi timeout is retryable — answer 504 so the client
+    // retries / resumes instead of treating it as a hard failure.
+    if (err && err.code === 'pi_timeout') return lib.genericError(res, 504, 'pi_timeout', reqId);
+    return lib.genericError(res, 500, 'server_error', reqId);
   }
 };

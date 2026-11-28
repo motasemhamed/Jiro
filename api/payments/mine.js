@@ -13,24 +13,38 @@
 const lib = require('./_lib.js');
 
 module.exports = async (req, res) => {
+  if (lib.applyCors(req, res)) return;
+  // F7 (M1/L4): one id per request, carried by every error response.
+  const reqId = lib.newRequestId();
   if (req.method !== 'POST') {
-    return lib.genericError(res, 405, 'method_not_allowed');
+    return lib.genericError(res, 405, 'method_not_allowed', reqId);
   }
+  // F9 (P6): fail hard on Vercel without KV env.
+  if (lib.kvRequired(res, reqId)) return;
+  // F5: rate limiting (per endpoint + client IP; 429 + Retry-After).
+  if (await lib.checkRateLimit(req, res, 'mine')) return;
   try {
     const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
     if (!accessToken) {
-      return lib.genericError(res, 401, 'missing_access_token');
+      return lib.genericError(res, 401, 'missing_access_token', reqId);
     }
     const me = await lib.piGetMe(accessToken);
     if (!me) {
-      return lib.genericError(res, 401, 'invalid_access_token');
+      return lib.genericError(res, 401, 'invalid_access_token', reqId);
     }
+    // F4: completed payments live in KV (per-user index), not only in
+    // the warm instance's memory — a cold start used to lose them.
+    // F9 (C8): cap the recovery list at 200 payments — an unbounded
+    // list is a slow, heavy response for a long-lived account.
+    const ids = (await lib.listMyCompletedPaymentIds(me.uid)).slice(0, 200);
     const list = [];
-    lib.completedPayments.forEach(function (v) {
-      if (v.user_uid === me.uid) list.push(v);
-    });
-    return res.status(200).json({ ok: true, payments: list });
+    for (const id of ids) {
+      const v = await lib.getCompletedRecord(id);
+      if (v && v.user_uid === me.uid) list.push(v);
+    }
+    return res.status(200).json({ ok: true, payments: list.slice(0, 200) });
   } catch (err) {
-    return lib.genericError(res, 500, 'server_error');
+    try { console.error('mine error [' + reqId + ']:', String((err && err.message) || err)); } catch (e) {}
+    return lib.genericError(res, 500, 'server_error', reqId);
   }
 };
