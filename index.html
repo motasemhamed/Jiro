@@ -8,7 +8,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://sdk.minepi.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' https://*.minepi.com https://api.bigdatacloud.net https://jiro-site-eta.vercel.app https://validation-key-sandy.vercel.app; frame-src https://*.minepi.com; object-src 'none'; base-uri 'self'; form-action 'self'"/>
 <link rel="icon" type="image/jpeg" href="assets/Jirologo1024x1024-72dpi.jpg"/>
 <title>Jiro — Deal with Confidence</title>
-<script src="https://sdk.minepi.com/pi-sdk.js" onerror="window.__piSdkFailed=true"></script>
+<script defer src="https://sdk.minepi.com/pi-sdk.js" onerror="window.__piSdkFailed=true"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
 <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&display=swap" rel="stylesheet"/>
@@ -3833,6 +3833,15 @@ function showPiBanner(key){ var b=piBannerEl(); if(!b) return; b.textContent=t(k
 function hidePiBanner(){ var b=document.getElementById("piBootBanner"); if(b) b.style.display="none"; _piBootFailed=false; var btn=document.getElementById("btnPiSignIn"); if(btn && !signingIn) btn.disabled=false; }
 function showPiBrowserOnlyMsg(){ var m=document.getElementById("piSignInMsg"); if(!m) return; m.textContent=t("zPiBrowserOnly"); m.style.display="block"; }
 function hidePiBrowserOnlyMsg(){ var m=document.getElementById("piSignInMsg"); if(m) m.style.display="none"; }
+/* F10.5: the Pi SDK script is deferred (it no longer blocks first paint),
+   so at boot it may not have arrived yet — wait for it before judging. */
+function waitForPiSdk(cb){
+  var n=0;
+  (function tick(){
+    if(window.Pi || window.__piSdkFailed || n>=75){ cb(); return; }
+    n++; setTimeout(tick, 200);
+  })();
+}
 function checkPiBootStatus(){
   /* F9 (C21): upfront Pi Browser detection at boot — the message + a
      disabled sign-in button appear at once, not after a 30 s wait.
@@ -3840,6 +3849,7 @@ function checkPiBootStatus(){
      later script block, so the message text is only safe after every
      block has executed.) */
   if(!isPiBrowser()){ setTimeout(function(){ showPiBrowserOnlyMsg(); var _bb=document.getElementById("btnPiSignIn"); if(_bb) _bb.disabled=true; }, 0); return; }
+  waitForPiSdk(function(){
   piInit().then(function(ok){
     /* setTimeout(0): the Z merge runs in a later script block — the message
        text is only safe to read after every block has executed. */
@@ -3849,6 +3859,7 @@ function checkPiBootStatus(){
       if(!piAvailable()){ showPiBrowserOnlyMsg(); return; }
       showPiBanner("zPiSdkFailed");
     }, 0);
+  });
   });
 }
 window.addEventListener("offline", function(){ showPiBanner("zOffline"); });
