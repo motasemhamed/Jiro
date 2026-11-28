@@ -1622,7 +1622,7 @@ function piAuthenticate(){
   if(!piAvailable()) return Promise.reject(new Error("PI_BROWSER_REQUIRED"));
   return piInit().then(function(ok){
     if(!ok) throw new Error("PI_SDK_INIT_FAILED");
-    return window.Pi.authenticate(["username","payments"], onIncompletePaymentFound);
+    return window.Pi.authenticate(["username","payments","wallet_address"], onIncompletePaymentFound);
   }).then(function(auth){
     if(!auth || !auth.user || !auth.user.username) throw new Error("PI_NO_USER");
     piAccessToken = auth.accessToken || null;
