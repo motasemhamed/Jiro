@@ -1449,7 +1449,7 @@ function sortedListings(){ return listings.slice().sort(function(a,b){ return b.
    1) The SDK script (https://sdk.minepi.com/pi-sdk.js) is loaded in <head>
       and Pi.init({version:"2.0", sandbox:PI_SANDBOX}) runs before any other
       SDK method.
-   2) Pi.authenticate(["username","payments"],
+   2) Pi.authenticate(["username","payments","wallet_address"],
       onIncompletePaymentFound) signs the user in. The returned
       accessToken is kept in memory only (never stored in this page's
       saved state) and is sent as the Bearer token to Jiro's own payment
@@ -1826,7 +1826,8 @@ function signInErrorText(e){
   if(m==="PI_BROWSER_REQUIRED") return t("zPiBrowserOnly");
   if(m==="PI_SDK_INIT_FAILED") return t("zPiSdkInitFailed");
   if(/cancel/i.test(m)) return t("zPiSignInCancelled");
-  return t("zPiSignInFailed");
+  /* F10.4 (diagnostic): show the SDK's real error so the exact failure is visible. */
+  return t("zPiSignInFailed") + (m ? " [Pi: " + m.slice(0, 180) + "]" : "");
 }
 function signInWithPi(){
   /* F9 (C21): outside Pi Browser the sign-in can never work — show the
