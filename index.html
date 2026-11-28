@@ -375,8 +375,10 @@ table.cmp th{color:var(--dim);font-size:.75rem;white-space:nowrap}
 .segwrap .inp{padding:.4rem .55rem;border-radius:.55rem;font-size:.85rem;width:auto}
 .logfilter{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.6rem}
 /* ── Gap features (verification, offers, auctions, shop, notifications…) ── */
-.vbadge{display:inline-flex;align-items:center;gap:.2rem;color:#1d9bf0;font-weight:900;font-size:.78rem;white-space:nowrap}
-.vbadge svg{width:.95rem;height:.95rem;flex:none}
+.vbadge{display:inline-flex;align-items:center;gap:.3rem;color:#1d9bf0;background:#e3f2fd;border:1px solid #90caf9;border-radius:999px;padding:.15rem .55rem;font-weight:900;font-size:.85rem;line-height:1.25rem;white-space:nowrap}
+.vbadge svg{width:1rem;height:1rem;flex:none}
+html[data-theme="dark"] .vbadge{background:#12324d;color:#7cc3f5;border-color:#1e5a8a}
+@media (prefers-color-scheme: dark){.vbadge{background:#12324d;color:#7cc3f5;border-color:#1e5a8a}}
 .pill{display:inline-flex;align-items:center;gap:.3rem;border-radius:999px;padding:.14rem .55rem;font-size:.7rem;font-weight:900;line-height:1.1rem}
 .pill-grade{background:var(--sand);color:var(--text);border:1px solid var(--border)}
 .pill-boost{background:var(--accent);color:#fff}
@@ -1331,6 +1333,7 @@ function renderSidebar(){
 
   var h="<div class=\"side-head\"><div class=\"av\">"+esc(initial)+"</div><div class=\"who\">"
     + "<p class=\"n\">"+esc(profile.name||profile.piUsername)+"</p>"
+    + (verifiedBadgeHTML((piAuth&&piAuth.uid)||null) ? '<div style="margin:.25rem 0 0">'+verifiedBadgeHTML((piAuth&&piAuth.uid)||null)+'</div>' : "")
     + "<p class=\"s\">"+esc(t(roleKey))+" · π @"+esc(profile.piUsername)+"<br/>"+esc(profile.governorate)+", "+esc(profile.country)+"</p>"
     + ((piAuth && piAuth.uid) ? '<div style="display:flex;align-items:flex-start;gap:6px;margin-top:2px"><span style="font-size:.75rem;color:var(--dim);white-space:normal;overflow:visible;word-break:break-all;line-height:1.35;user-select:all" dir="ltr">'+esc(t("piUidLbl"))+': '+esc(piAuth.uid)+'</span><button type="button" id="copyPiUid" style="flex:none;font-size:.7rem;padding:2px 8px;border:1px solid #888;border-radius:8px;background:transparent;color:inherit">'+esc(t("xCopyUid"))+'</button></div>' : "")
     + "</div>"
