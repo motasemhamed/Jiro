@@ -1,8 +1,10 @@
 // Jiro — App-to-User payout: escrow release / refund (Vercel Serverless Function)
 // POST /api/payments/release
-//   { "orderId": "...", "kind": "release"|"refund"|"partial_seller"|"partial_buyer"|"a2u",
-//     "amount": <Pi>, "uid": "<recipient Pi uid>", "memo": "...",
-//     "origPaymentId": "<original buyer U2A payment id>", "buyerUid": "..." }
+//   { "orderId": "...", "serverOrderId": "...", "listingId": "...",
+//     "kind": "release"|"refund"|"partial_seller"|"partial_buyer"|"a2u"|"insurance",
+//     "amount": <Pi>, "memo": "...",
+//     "origPaymentId": "<original buyer U2A payment id>",
+//     "uid": "<a2u recipient Pi uid — admin only>" }
 //   + Authorization: Bearer <Pi accessToken of the admin, or of the buyer>
 //
 // This is the fix for review 2026-11-26 B4: until now "release" only flipped a
@@ -12,29 +14,69 @@
 //   completePayment. The seed comes from the Vercel env var APP_WALLET_SEED
 // (the user adds it himself in Vercel; it is NEVER in code, chat or files).
 //
-// Authorisation:
+// Authorisation (F4):
 //   - kind "a2u" (direct payout, e.g. the 5 Testnet wallets): admin only.
 //   - release/refund/partial_*: the admin (Pi username motasemhamed), OR the
 //     buyer of the original completed U2A payment (verified against Pi's own
-//     record). The payout amount can never exceed that original payment.
-//   - A seller can never release their own escrow (they are neither admin
-//     nor the buyer of the original payment).
+//     record). A seller can never release their own escrow (they are neither
+//     admin nor the buyer of the original payment).
+//   - Refunds are admin- or dispute-only in practice: a non-admin buyer may
+//     trigger a refund only to themselves (the original payer, taken from
+//     Pi's record) — e.g. cancelling their own order.
+//   - The recipient of release/partial_seller NEVER comes from the request
+//     body: it is read from the server order record (written at approve /
+//     complete time). Orders with no server record (paid before F4) are
+//     refused here — support pays them via the admin A2U tab instead.
 //
-// Safety:
+// Safety (F4 — code audit C1/H4):
+//   - Payout ledger per origPaymentId (KV, atomic INCRBYFLOAT): every
+//     release/refund/partial_* debits the ledger; the cumulative payout can
+//     never exceed the original payment. A buyer who paid once can no
+//     longer drain the wallet by replaying with fresh orderIds.
 //   - One A2U payment at a time (Pi sequence-number requirement) — calls are
 //     serialised with a module-level promise chain.
-//   - Idempotent per kind+orderId: a retry resumes the stored paymentId
-//     (submit + complete) instead of creating a second payment. If the
-//     function times out mid-payout (Vercel Hobby limit), retrying with the
-//     same key resumes it — never send a new key for the same payout.
-//   - Residual risks (no database): the registries are in-memory per warm
-//     instance; a cold start loses them, and a stuck Pi-side payment can only
-//     be resumed if its metadata matches. A real DB/KV is needed for
-//     production. See the fix log.
+//   - Idempotent per kind + server order id (or kind + origPaymentId +
+//     listingId for legacy orders): a retry resumes the stored paymentId
+//     (submit + complete) instead of creating a second payment. The
+//     client-supplied orderId is a reference only, never the key.
+//   - The ledger reservation stands once a Pi payment exists for the key
+//     (it will move when resumed); it is released only when no payment was
+//     created. The registries live in KV (jiro-kv) with in-memory fallback.
+//
+// F7 (instinct audit 2026-11-28, M7): resumeIncompletePayment matches the
+// stuck payment to THIS call by its Pi metadata (lib.matchIncompletePayment)
+// and records a non-matching resumed payment under ITS OWN key — it is
+// returned as this call's result only when the metadata matches. The old
+// arr[0] + 'a2u:a2u:' dead key is gone. Admin check now uses
+// lib.isAdminUsername (env ADMIN_PI_USERNAMES). Errors carry requestId.
+//
+// F8 (2026-11-28): the stepped A2U endpoint (api/payments/a2u.js) is now
+// the primary A2U path — the frontend drives create -> submit -> complete
+// as separate invocations so no single 10s Hobby call must cover the
+// whole cycle. This single-call kind:"a2u" path is KEPT as a legacy
+// fallback; it shares the same KV registry key, so the two paths
+// interoperate. resumeIncompletePayment now lives in _lib.js (shared).
 
 const lib = require('./_lib.js');
 
-const KINDS = ['release', 'refund', 'partial_seller', 'partial_buyer', 'a2u'];
+const KINDS = ['release', 'refund', 'partial_seller', 'partial_buyer', 'a2u', 'insurance'];
+
+// F9 (C3): the server-computed seller share for a release — 95% of the
+// seller's list price (display / 1.05 x 0.95). From the order record's
+// sellerAmounts when present; else the listing registry price for a
+// single-listing order; null when neither is available (the payout is
+// then refused with seller_share_unknown).
+async function sellerShareFor(origPaymentId, sellerUid, listingId) {
+  const rec = await lib.getOrderRecord(origPaymentId);
+  if (rec && rec.sellerAmounts && Number.isFinite(Number(rec.sellerAmounts[sellerUid]))) {
+    return lib.round2(Number(rec.sellerAmounts[sellerUid]) * 0.95 / 1.05);
+  }
+  if (listingId) {
+    const lr = (await lib.getListingRecord('listing', listingId)) || (await lib.getListingRecord('agreed', listingId));
+    if (lr && Number(lr.price) > 0) return lib.round2(Number(lr.price) * 0.95 / 1.05);
+  }
+  return null;
+}
 
 function getPi() {
   const apiKey = process.env.PI_API_KEY;
@@ -53,185 +95,312 @@ function getPi() {
 // identifier, from_address, recipient uid and the resume failure) when it
 // cannot resume — e.g. "You should use a private seed of your app wallet!"
 // proves the seed belongs to a different wallet than the app's.
-async function resumeIncompletePayment(pi) {
-  const list = await pi.getIncompleteServerPayments();
-  const arr = Array.isArray(list) ? list : ((list && (list.incomplete_server_payments || list.payments)) || []);
-  if (!arr.length) throw new Error('ongoing_payment_found but Pi lists no incomplete payments');
-  const p = arr[0];
-  let txid = null;
-  try {
-    txid = await pi.submitPayment(p.identifier);
-  } catch (e) {
-    const m = String((e && e.message) || '');
-    if (m.indexOf('already has a linked txid') !== -1) {
-      try { txid = JSON.parse(m).txid; } catch (_) {}
-    }
-    if (!txid) {
-      throw new Error('cannot resume stuck payment ' + p.identifier + ' from ' + p.from_address + ' to uid ' + p.user_uid + ' amount ' + p.amount + ' created ' + p.created_at + ': ' + m);
-    }
-  }
-  const completed = await pi.completePayment(p.identifier, txid);
-  const st = (completed && completed.status) || {};
-  if (!st.transaction_verified || !st.developer_completed) throw new Error('stuck payment ' + p.identifier + ' completed but not verified');
-  return { payment: p, txid };
-}
+// F7 (M7): resume a stuck A2U payment, matched to THIS call by its Pi
+// metadata (see lib.matchIncompletePayment) — never blindly arr[0].
+// A stuck payment is resumed (submit + complete) because it blocks every
+// later createPayment, but it is returned as THIS call's result only
+// when its metadata matches this call (matched:true). A non-matching
+// stuck payment is recorded under ITS OWN idempotency key (from its
+// metadata, same scheme as section 3) and labelled with ITS kind/order
+// — the old code stored it under the dead key 'a2u:a2u:uid:amount:memo'
+// and labelled it with the current call's kind/orderId, so a stuck
+// release for another order to the same seller could be returned as
+// this order's payout.
 
 module.exports = async (req, res) => {
+  if (lib.applyCors(req, res)) return;
+  // F7 (M1/L4): one id per request, carried by every error response.
+  const reqId = lib.newRequestId();
   if (req.method !== 'POST') {
-    return lib.genericError(res, 405, 'method_not_allowed');
+    return lib.genericError(res, 405, 'method_not_allowed', reqId);
   }
+  // F9 (P6): fail hard on Vercel without KV env.
+  if (lib.kvRequired(res, reqId)) return;
+  // F5: rate limiting (per endpoint + client IP; 429 + Retry-After).
+  if (await lib.checkRateLimit(req, res, 'release')) return;
+  // F4: hoisted so the catch can gate Pi error detail to the admin only.
+  let isAdmin = false;
   try {
     const apiKey = process.env.PI_API_KEY;
     if (!apiKey) {
-      return lib.genericError(res, 500, 'server_not_configured');
+      return lib.genericError(res, 500, 'server_not_configured', reqId);
     }
     if (!process.env.APP_WALLET_SEED) {
-      return lib.genericError(res, 500, 'payout_not_configured');
+      return lib.genericError(res, 500, 'payout_not_configured', reqId);
     }
     const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
     if (!accessToken) {
-      return lib.genericError(res, 401, 'missing_access_token');
+      return lib.genericError(res, 401, 'missing_access_token', reqId);
     }
     const body = req.body || {};
     const kind = body.kind;
     const orderId = typeof body.orderId === 'string' ? body.orderId : '';
+    // F4 (H4): the client orderId is a reference only. The canonical id is
+    // the server order id minted at payment completion; legacy orders (paid
+    // before F4) have none and fall back to origPaymentId + listingId.
+    const serverOrderId = typeof body.serverOrderId === 'string' ? body.serverOrderId : '';
+    const listingId = (body.listingId !== undefined && body.listingId !== null) ? String(body.listingId) : '';
+    // F4 (C1): NO caller-supplied recipient uid is accepted for
+    // release/refund/partial_* — the recipient is resolved from the server
+    // order record / Pi's own record in section 2. body.uid is ignored.
+    // (kind "a2u" is the only exception: the admin types the uid by hand.)
     let uid = body.uid;
     const memo = typeof body.memo === 'string' ? body.memo.slice(0, 100) : '';
+    // F9 (C5): one attemptId per admin row-press — validated as a UUID;
+    // anything else falls back to the legacy key (pre-F9 clients).
+    const attemptId = lib.isValidPiUid(body.attemptId) ? String(body.attemptId).trim() : null;
+    // F10 (C2 partial gate): the release mode — "auto" for the 5-day
+    // sweep, "confirm" (or absent) for the buyer's confirm-receipt or an
+    // admin dispute decision. Only the sweep must wait out the window.
+    const mode = typeof body.mode === 'string' ? body.mode : '';
     let amount = Number(body.amount);
-    // A refund needs no caller-supplied uid: the recipient is taken from
-    // Pi's own record of the original payment (see section 2 below), so a
-    // caller can never redirect a refund to another wallet.
     if (!KINDS.includes(kind) || !memo) {
-      return lib.genericError(res, 400, 'bad_payout_request');
+      return lib.genericError(res, 400, 'bad_payout_request', reqId);
     }
-    if (kind !== 'refund' && (!uid || typeof uid !== 'string')) {
-      return lib.genericError(res, 400, 'bad_payout_request');
-    }
-    // F1 (skill): a recipient uid must be a full 36-char UUID. A short or
-    // mistyped uid used to reach Pi and fail there — reject it here. (A
-    // refund's uid comes from Pi's own record, not the caller, so it is
-    // exempt from this check.)
-    if (kind !== 'refund' && !lib.isValidPiUid(uid)) {
-      return lib.genericError(res, 400, 'bad_recipient_uid');
+    // F1 (skill): an a2u recipient uid must be a full 36-char UUID. A short
+    // or mistyped uid used to reach Pi and fail there — reject it here.
+    if (kind === 'a2u' && !lib.isValidPiUid(uid)) {
+      return lib.genericError(res, 400, 'bad_recipient_uid', reqId);
     }
     if (!Number.isFinite(amount) || amount <= 0 || amount > 10000) {
-      return lib.genericError(res, 400, 'bad_payout_amount');
+      return lib.genericError(res, 400, 'bad_payout_amount', reqId);
+    }
+    // F9 (C7): the legacy A2U branch is capped at 1000 Pi per call, like
+    // the stepped endpoint. Release/refund/partial keep the 10000 bound
+    // (a legitimate refund can be the whole original payment).
+    if (kind === 'a2u' && amount > 1000) {
+      return lib.genericError(res, 400, 'bad_payout_amount', reqId);
     }
     amount = lib.round2(amount);
 
     // 1) Who is calling?
     const me = await lib.piGetMe(accessToken);
     if (!me) {
-      return lib.genericError(res, 401, 'invalid_access_token');
+      return lib.genericError(res, 401, 'invalid_access_token', reqId);
     }
-    const isAdmin = me.username && lib.ADMIN_PI_USERNAMES.includes(me.username);
+    isAdmin = lib.isAdminUsername(me.username);
 
-    // 2) Authorisation + amount binding.
-    // A refund always goes back to the original payer: the recipient is
-    // taken from Pi's own record of the original payment, never from the
-    // caller's request body (a caller must not be able to redirect a
-    // refund to another wallet). The amount can never exceed the original.
+    // 2) Authorisation + amount binding + recipient resolution (F4).
+    // A refund / buyer-partial always goes back to the original payer: the
+    // recipient is taken from Pi's own record of the original payment,
+    // never from the caller's request body (a caller must not be able to
+    // redirect a refund to another wallet). A release / seller-partial
+    // goes to the seller recorded server-side (order record, else the
+    // listing-ownership registry) — never to a caller-supplied uid. The
+    // amount can never exceed the original payment (and the cumulative
+    // ledger in section 4 enforces it across repeated calls).
     let orig = null;
-    if (kind === 'refund') {
-      const origPaymentId = body.origPaymentId;
+    const origPaymentId = body.origPaymentId;
+    if (kind !== 'a2u') {
       if (!origPaymentId || typeof origPaymentId !== 'string') {
-        return lib.genericError(res, 400, 'missing_original_payment');
+        return lib.genericError(res, 400, 'missing_original_payment', reqId);
       }
       orig = await lib.piGetPayment(apiKey, origPaymentId);
       if (!orig || orig.direction !== 'user_to_app') {
-        return lib.genericError(res, 422, 'original_payment_not_found');
+        return lib.genericError(res, 422, 'original_payment_not_found', reqId);
       }
       if (!orig.status || !orig.status.developer_completed) {
-        return lib.genericError(res, 422, 'original_payment_not_completed');
+        return lib.genericError(res, 422, 'original_payment_not_completed', reqId);
       }
       if (amount > orig.amount + 0.001) {
-        return lib.genericError(res, 422, 'payout_exceeds_original');
+        return lib.genericError(res, 422, 'payout_exceeds_original', reqId);
       }
-      uid = orig.user_uid;
-    }
-    if (kind === 'a2u') {
-      if (!isAdmin) return lib.genericError(res, 403, 'admin_only');
-    } else {
-      if (!isAdmin) {
-        if (kind !== 'refund') {
-          const origPaymentId = body.origPaymentId;
-          if (!origPaymentId || typeof origPaymentId !== 'string') {
-            return lib.genericError(res, 403, 'not_authorised');
-          }
-          orig = await lib.piGetPayment(apiKey, origPaymentId);
-          if (!orig || orig.user_uid !== me.uid || orig.direction !== 'user_to_app') {
-            return lib.genericError(res, 403, 'not_authorised');
-          }
-          if (!orig.status || !orig.status.developer_completed) {
-            return lib.genericError(res, 422, 'original_payment_not_completed');
-          }
-          if (amount > orig.amount + 0.001) {
-            return lib.genericError(res, 422, 'payout_exceeds_original');
-          }
-        } else if (orig.user_uid !== me.uid) {
-          return lib.genericError(res, 403, 'not_authorised');
+      if (kind === 'insurance') {
+        // F9 (C13): an insurance payout goes ONLY to the buyer of the
+        // original payment, from the server order record — never to a
+        // caller-chosen uid. Amount ≤ 50 (the cover cap); the ledger in
+        // section 4 enforces the cumulative cap vs the original payment.
+        const irec = await lib.getOrderRecord(origPaymentId);
+        uid = irec ? irec.buyerUid : null;
+        if (!uid) {
+          return lib.genericError(res, 422, 'buyer_not_on_record', reqId);
+        }
+        if (amount > 50) {
+          return lib.genericError(res, 422, 'insurance_exceeds_cap', reqId);
+        }
+      } else if (kind === 'refund' || kind === 'partial_buyer') {
+        uid = orig.user_uid;
+      } else {
+        // release / partial_seller: resolve the seller server-side.
+        uid = await lib.getOrderSellerUid(origPaymentId, listingId);
+        if (!uid) {
+          return lib.genericError(res, 422, 'seller_not_on_record', reqId);
         }
       }
-      if (!orderId) return lib.genericError(res, 400, 'missing_order_id');
+      // A supplied serverOrderId must belong to this original payment.
+      if (serverOrderId) {
+        const rec = await lib.getOrderRecord(origPaymentId);
+        if (!rec || rec.serverOrderId !== serverOrderId) {
+          return lib.genericError(res, 422, 'server_order_mismatch', reqId);
+        }
+      }
+      // F9 (C3): the release amount is bound to the SERVER-computed
+      // seller share — 95% of the seller's list price (display / 1.05
+      // x 0.95). The caller can no longer drain the whole pot (shipping
+      // + buyer commission included) to one seller, or pay seller A the
+      // cart's total while seller B gets nothing.
+      if (kind === 'release' || kind === 'partial_seller') {
+        const share = await sellerShareFor(origPaymentId, uid, listingId);
+        if (share === null) {
+          return lib.genericError(res, 422, 'seller_share_unknown', reqId);
+        }
+        if (amount > share + 0.001) {
+          return lib.genericError(res, 422, 'amount_exceeds_seller_share', reqId);
+        }
+      }
+    }
+    if (kind === 'a2u' || kind === 'insurance') {
+      if (!isAdmin) return lib.genericError(res, 403, 'admin_only', reqId);
+    } else {
+      if (!isAdmin && (!orig || orig.user_uid !== me.uid)) {
+        return lib.genericError(res, 403, 'not_authorised', reqId);
+      }
+      if (!orderId && !serverOrderId && !listingId) {
+        return lib.genericError(res, 400, 'missing_order_id', reqId);
+      }
     }
 
-    // 3) Idempotency key: one payout per kind+order (or per a2u recipient).
-    const key = kind + ':' + (orderId || ('a2u:' + uid + ':' + String(amount) + ':' + memo));
-    const existing = lib.releaseRegistry.get(key);
+    // 3) Idempotency key (F4 H4): one payout per kind + server order id
+    // (or, for legacy orders, kind + original payment + listingId — the
+    // listing disambiguates cart units that share one payment). The
+    // client-supplied orderId is NEVER the key — it is a per-device
+    // counter and two users with order #5 used to collide on it.
+    const key = kind === 'a2u'
+      ? 'a2u:' + uid + ':' + String(amount) + ':' + memo + (attemptId ? ':' + attemptId : '')
+      : kind + ':' + (serverOrderId ? (serverOrderId + ':' + listingId) : (origPaymentId + ':' + (listingId || orderId)));
+    const existing = await lib.getReleaseEntry(key);
     if (existing && existing.state === 'done') {
       return res.status(200).json({ ok: true, replayed: true, payout: existing.result });
     }
 
+    // F10 (C2 partial gate): escrow state, from the KV order record —
+    // the only server-verified signals (caller identity from /v2/me,
+    // order + completion timestamp from approve/complete). A replay
+    // above already returned, so this gates NEW money movement only.
+    // Flags on the record: confirmedListings (per listing, set on a
+    // successful release), confirmed (order-level, set on a release of
+    // a single-listing order), refundedListings (per listing, set on a
+    // successful refund), refundedFull (set when a refund returned the
+    // whole original payment). Orders with no server record (paid
+    // before F4) skip the gate — the ledger still caps every payout.
+    // What this does NOT cover (still Plan B): a buyer refunding after
+    // delivery but before confirming and before 5 days — no carrier
+    // proof exists server-side to contradict them.
+    let gateRec = null;
+    if (kind !== 'a2u') {
+      gateRec = await lib.getOrderRecord(origPaymentId);
+    }
+    if (gateRec) {
+      const lid = listingId ? lib.listingIdNorm(listingId) : '';
+      const confirmedListings = gateRec.confirmedListings || {};
+      const refundedListings = gateRec.refundedListings || {};
+      const completedAt = gateRec.completedAt || gateRec.createdAt || 0;
+      const windowElapsed = !completedAt || (Date.now() - completedAt >= 5 * 24 * 3600 * 1000);
+      if (kind === 'release') {
+        if ((lid && refundedListings[lid]) || gateRec.refundedFull) {
+          return lib.genericError(res, 422, 'order_refunded', reqId);
+        }
+        if (mode === 'auto' && !windowElapsed) {
+          return lib.genericError(res, 422, 'release_too_early', reqId);
+        }
+      } else if (kind === 'refund' || kind === 'partial_buyer') {
+        if (!isAdmin) {
+          const wasConfirmed = (lid && confirmedListings[lid]) || gateRec.confirmed;
+          if (wasConfirmed) {
+            return lib.genericError(res, 422, 'refund_after_confirmation', reqId);
+          }
+          if ((lid && refundedListings[lid]) || gateRec.refundedFull) {
+            return lib.genericError(res, 422, 'order_refunded', reqId);
+          }
+        }
+      }
+      // partial_seller and insurance are admin dispute/cover decisions:
+      // the ledger + seller-share cap govern them, no state flag applies.
+    }
+
     // 4) Execute, serialised (one A2U at a time).
     const payout = await lib.runA2UExclusive(async () => {
-      const entry = lib.releaseRegistry.get(key);
+      const entry = await lib.getReleaseEntry(key);
       const pi = getPi();
       if (!pi) throw new Error('payout_not_configured');
+      // F4 (C1): reserve the amount in the per-payment ledger BEFORE
+      // creating the Pi payment — only when no payment exists yet for
+      // this key. The reservation stands once a payment exists (it will
+      // move when resumed); it is released only if no payment was created.
+      let reserved = false;
       let paymentId;
       if (entry && entry.paymentId) {
         paymentId = entry.paymentId; // resume a created payment, never recreate
       } else {
+        if (kind !== 'a2u') {
+          const r = await lib.ledgerReserve(origPaymentId, amount);
+          if (r.total > orig.amount + 0.001) {
+            await lib.ledgerRelease(origPaymentId, amount);
+            const e = new Error('payout_exceeds_remaining');
+            e.code = 'payout_exceeds_remaining';
+            throw e;
+          }
+          reserved = true;
+        }
         // Metadata carries only defined values (no nulls) — keeps the request
         // body exactly as Pi documents it.
         var payoutMeta = { kind: kind };
         if (orderId) payoutMeta.orderId = orderId;
+        if (serverOrderId) payoutMeta.serverOrderId = serverOrderId;
+        if (listingId) payoutMeta.listingId = listingId;
         if (body.origPaymentId) payoutMeta.origPaymentId = body.origPaymentId;
+        if (kind === 'a2u' && attemptId) payoutMeta.attemptId = attemptId;
         try {
-          paymentId = await pi.createPayment({
+          paymentId = await lib.withTimeout(pi.createPayment({
             amount,
             memo,
             metadata: payoutMeta,
             uid,
-          });
+          }), 5000, 'pi-create');
         } catch (createErr) {
           const respData = createErr && createErr.response && createErr.response.data;
-          if (!respData || respData.error !== 'ongoing_payment_found') throw createErr;
+          if (!respData || respData.error !== 'ongoing_payment_found') {
+            if (reserved) await lib.ledgerRelease(origPaymentId, amount);
+            throw createErr;
+          }
           // One stuck payment from an earlier press blocks every new create.
           // Resume it: it pays its rightful recipient. Then this row either
-          // IS paid (stuck payment was for this uid) or creates a fresh
+          // IS paid (the stuck payment's metadata matches this call) or creates a fresh
           // payment now that the block is cleared.
-          const resumed = await resumeIncompletePayment(pi);
-          const rMemo = resumed.payment.memo || memo;
-          const rKey = 'a2u:a2u:' + resumed.payment.user_uid + ':' + String(resumed.payment.amount) + ':' + String(rMemo);
-          lib.releaseRegistry.set(rKey, { state: 'done', paymentId: resumed.payment.identifier, txid: resumed.txid, result: { kind, orderId: orderId || null, paymentId: resumed.payment.identifier, txid: resumed.txid, amount: resumed.payment.amount, uid: resumed.payment.user_uid, memo: rMemo } });
-          if (resumed.payment.user_uid === uid) {
-            return { kind, orderId: orderId || null, paymentId: resumed.payment.identifier, txid: resumed.txid, amount: resumed.payment.amount, uid, memo: rMemo };
+          const resumed = await lib.resumeIncompletePayment(pi, { kind, serverOrderId, origPaymentId, listingId, uid, amount, memo, orderId, attemptId });
+          if (resumed.matched) {
+            // The resumed payment moved money for this payout: swap this
+            // attempt's reservation for the amount that actually moved.
+            if (reserved) {
+              await lib.ledgerRelease(origPaymentId, amount);
+              await lib.ledgerAdd(origPaymentId, Number(resumed.payment.amount) || amount);
+            }
+            return { kind, orderId: orderId || null, serverOrderId: serverOrderId || null, paymentId: resumed.payment.identifier, txid: resumed.txid, amount: resumed.payment.amount, uid, memo: resumed.payment.memo || memo };
           }
-          paymentId = await pi.createPayment({
-            amount,
-            memo,
-            metadata: payoutMeta,
-            uid,
-          });
+          // The stuck payment belonged to another order — it moved to its
+          // rightful recipient under ITS OWN reservation and key (recorded
+          // by resumeIncompletePayment). This attempt's reservation still
+          // stands for the fresh payment below.
+          try {
+            paymentId = await lib.withTimeout(pi.createPayment({
+              amount,
+              memo,
+              metadata: payoutMeta,
+              uid,
+            }), 5000, 'pi-create');
+          } catch (e2) {
+            if (reserved) await lib.ledgerRelease(origPaymentId, amount);
+            throw e2;
+          }
         }
-        lib.releaseRegistry.set(key, { state: 'created', paymentId });
+        await lib.setReleaseEntry(key, { state: 'created', paymentId });
       }
       let txid = entry && entry.txid ? entry.txid : null;
       if (!txid) {
-        txid = await pi.submitPayment(paymentId);
-        lib.releaseRegistry.set(key, { state: 'submitted', paymentId, txid });
+        txid = await lib.withTimeout(pi.submitPayment(paymentId), 5000, 'pi-submit');
+        await lib.setReleaseEntry(key, { state: 'submitted', paymentId, txid });
       }
-      const completed = await pi.completePayment(paymentId, txid);
+      const completed = await lib.withTimeout(pi.completePayment(paymentId, txid), 5000, 'pi-complete');
       const st = (completed && completed.status) || {};
       if (!st.transaction_verified || !st.developer_completed) {
         throw new Error('payout_not_verified');
@@ -239,25 +408,59 @@ module.exports = async (req, res) => {
       const result = {
         kind,
         orderId: orderId || null,
+        serverOrderId: serverOrderId || null,
         paymentId,
         txid,
         amount,
         uid,
         memo,
       };
-      lib.releaseRegistry.set(key, { state: 'done', paymentId, txid, result });
+      await lib.setReleaseEntry(key, { state: 'done', paymentId, txid, result });
       return result;
     });
 
+    // F10 (C2): record the outcome on the server order record so the
+    // gate above can refuse a later refund/release for it. Best-effort:
+    // a KV failure here must not fail a payout that already moved.
+    // confirmedListings/refundedListings are per listing (a cart payment
+    // covers several); confirmed is order-level and set only for
+    // single-listing orders; refundedFull only when the refund returned
+    // the whole original payment.
+    try {
+      if (kind !== 'a2u' && gateRec && orig) {
+        if (kind === 'release') {
+          const patch = { confirmedListings: Object.assign({}, gateRec.confirmedListings || {}) };
+          if (listingId) patch.confirmedListings[lib.listingIdNorm(listingId)] = true;
+          if (gateRec.sellersByListing && Object.keys(gateRec.sellersByListing).length <= 1) {
+            patch.confirmed = true;
+            patch.confirmedAt = Date.now();
+          }
+          await lib.markOrderState(origPaymentId, patch);
+        } else if (kind === 'refund') {
+          const patch = { refundedListings: Object.assign({}, gateRec.refundedListings || {}) };
+          if (listingId) patch.refundedListings[lib.listingIdNorm(listingId)] = true;
+          if (Number(amount) >= Number(orig.amount) - 0.001) {
+            patch.refundedFull = true;
+            patch.refundedAt = Date.now();
+          }
+          await lib.markOrderState(origPaymentId, patch);
+        }
+      }
+    } catch (_) {}
+
     return res.status(200).json({ ok: true, payout });
   } catch (err) {
+    // The ledger refused: the cumulative payout would exceed the original
+    // payment. This is a client error, not a payout failure.
+    if (err && err.code === 'payout_exceeds_remaining') {
+      return lib.genericError(res, 422, 'payout_exceeds_remaining', reqId);
+    }
     // A created-but-unfinished payment stays in the registry under its key;
     // retrying with the same key resumes it. Never retry with a new key.
-    // Surface the underlying reason so the admin can see WHY it failed
-    // instead of a bare code. Pi's API puts its real reason in the HTTP
-    // response body (err.response.data) — axios's message alone is only
-    // "Request failed with status code 400" and hides it. The detail never
-    // contains the seed. Admin-only endpoint.
+    // F4 (M-leak): Pi's error body (wallet addresses, payment ids) used to
+    // go back to ANY caller — the comment said "admin-only" but buyers call
+    // this endpoint too. Full detail goes only to the admin; everyone else
+    // gets the bare code. The detail is still logged server-side.
     var detail = '';
     try {
       var respData = err && err.response && err.response.data;
@@ -268,10 +471,9 @@ module.exports = async (req, res) => {
       if (respStatus) detail = 'HTTP ' + respStatus + ': ' + detail;
     } catch (e) {}
     if (!detail) detail = String((err && err.message) || err || 'payout_failed');
-    // Keep the full Pi error body: it carries the ongoing payment's
-    // identifier + from_address, which the admin needs to unblock it.
     detail = detail.slice(0, 1500);
-    try { console.error('release payout error:', detail); } catch (e) {}
-    return res.status(502).json({ error: 'payout_failed', detail: detail });
+    try { console.error('release payout error [' + reqId + ']:', detail); } catch (e) {}
+    if (isAdmin) return res.status(502).json({ error: 'payout_failed', detail: detail, requestId: reqId });
+    return res.status(502).json({ error: 'payout_failed', requestId: reqId });
   }
 };
