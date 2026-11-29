@@ -61,6 +61,19 @@ user's Pi access token as `Authorization: Bearer <accessToken>`.
   listing-price HMAC (F4, M-key). The owner adds it in Vercel (project
   `jiro-site`). Until it is set, `PI_API_KEY` is the fallback; signatures
   made with either key keep verifying.
+- `DATABASE_URL` — auto-injected by Vercel when the Neon database
+  `jiro-testnet` is linked to the project (Production + Preview).
+  Plan B: when this var is set, every registry below lives in Postgres
+  and KV keeps ONLY the rate-limit counters; when it is absent, the F4
+  KV behaviour is unchanged. Removing it rolls the code back to KV.
+- `APP_NETWORK` — `testnet` (this project). Plan B: every order/payment/
+  escrow record carries the network, set server-side from this var, never
+  from the client. The Mainnet database (later) gets `mainnet`.
+- `CRON_SECRET` — a fresh random value for the 5-day auto-release sweep
+  (`POST /api/cron/auto-release`). Vercel sends it as
+  `Authorization: Bearer <CRON_SECRET>` with scheduled calls; without it
+  the endpoint refuses to run (fail closed). Generated in the Vercel
+  dashboard when the first schedule is added — never in the repo.
 
 ## Deploy (Vercel project `jiro-site-eta`)
 
@@ -453,3 +466,62 @@ console checklist item `process_transaction` flips to true.
   C2 state gate, C16 staff permissions, C18 carrier delivery proof);
   CATEGORY_STRINGS / GUIDE / LEGAL still en+ar only (P10 covers the
   main STRINGS dicts; LEGAL needs an owner decision).
+
+## Plan B (2026-11-28) — Postgres (Neon) integration
+
+- **Cutover switch:** `DATABASE_URL` set = Postgres; absent = the F4 KV
+  behaviour, unchanged. KV keeps ONLY the rate-limit counters (F10 P5).
+  The ladder is DB → KV → in-memory (`dbEnabled()` in `_lib.js`).
+  Rollback = remove `DATABASE_URL` (rows written to the DB stay there).
+- **Schema** (`plan-b/schema.sql`, 24 tables): users, listings (+
+  `listing_media` gate), orders (+ `order_items`), payments (+
+  `order_payload`), payouts (+ `result`), escrow_events, order_events,
+  disputes + dispute_evidence, messages, ratings, verifications, staff +
+  staff_permissions, attendance, coupons + coupon_redemptions, discounts,
+  carts, order_tracking, extension_requests, order_receipt_evidence.
+  The buyer receipt-evidence gate was REMOVED at integration (owner
+  decision 2026-11-28: a button tap confirms receipt; evidence is
+  optional, recorded for AI arbitration).
+- **New shared routine** (`api/payments/_release.js`): `executeDbPayout`
+  (claim → pay → finalize) is the ONE payout path on the DB — `release.js`
+  calls it for every kind; `api/cron/auto-release.js` is a thin handler
+  over it (`releaseOrderFromDb`). The payouts row IS the release
+  registry; `transition_order()` IS the C2 gate (the F10 KV-flag gate in
+  `release.js` is skipped on the DB path). A refund from 'delivered' is
+  refused (`invalid_transition`, 409) — the buyer opens a dispute and the
+  arbitrator decides; an admin release from 'delivered' is refused too
+  (delivered → released allows buyer/cron only — the admin acts via the
+  dispute path). A refund that cancels an unshipped order ends
+  'cancelled' (refund-first satisfied by the payout row).
+- **Orders are created at COMPLETE** (`dbCreateOrderRecord` in `_lib.js`):
+  orders row + order_items + the 'paid' escrow event, one transaction,
+  idempotent on `pi_payment_id`. There is no pending state, so approve
+  writes only the payments row (status 'approved' + order_payload).
+  Listings are a REGISTRY only in this phase (sign-time stubs for UUID
+  ids; numeric legacy ids keep the KV path). Coupons are claimed
+  atomically at complete (PK); there is no approve-time reservation row
+  in the DB. `recordSellerSale` / ledgerAdd are DB no-ops (the rows ARE
+  the record). `admin.js` writes the verifications audit row + the users
+  flag in one transaction, and authorizes the owner OR a staff member
+  with the 'users' permission (C16; the staff table is empty today, so
+  only the owner authorizes).
+- **Cron:** `vercel.json` `schedules` — `jiro-auto-release`, path
+  `/api/cron/auto-release`, every 15 min, timezone Africa/Cairo (POST by
+  default). `CRON_SECRET` must exist in env vars before the first run.
+- **Still phase 2 (not built):** the KV import script (pre-cutover KV
+  rows), the display-catalog cutover (real listings with media), the
+  backfill for a payment completed at Pi whose DB order write failed
+  (complete returns 502 `db_order_create_failed`; the buyer recovers
+  locally via mine.js). Cut over during a quiet window: a payout
+  'created' in KV just before the flip is invisible to the DB, and a
+  post-flip retry creates a new Pi payment (Pi's `ongoing_payment_found`
+  resume is the backstop against double-pay).
+- **Verified locally 2026-11-28:** `node --check` clean on all 12 API
+  files; `test_db_regression.js` 30 passed / 0 failed / 1 skipped
+  (local Postgres 16 + pg-backed shim; the real-Neon branch run is still
+  open — see `plan-b/DEPLOY-CHECKLIST.md`); F2–F10 harnesses re-run
+  (F2 16/2, F3 143/2, F4 77/0, F5 163/4, F6 79/62 — all 62 are stale
+  S2703/|0 index.html checks, pre-existing — F7 147/0, F8 81/0,
+  F9 180/1 — the 1 is F10.9's `createObjectURL` in index.html,
+  pre-existing — F10 104/0). `index.html` byte-identical to live HEAD
+  ffdf4ee (untouched by this integration).
