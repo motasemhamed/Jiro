@@ -1,0 +1,99 @@
+// Jiro — 5-day auto-release cron (Plan B, integration).
+// POST /api/cron/auto-release
+//
+// Design §3: Vercel Schedules calls this every 15 min (daily legacy cron
+// as fallback). Each run releases at most BATCH_LIMIT delivered orders
+// whose 5-day inspection window ended and which have no open dispute.
+// The run stops early when the 10s Hobby budget gets tight; the next run
+// continues from release_at — no cursor state is kept.
+//
+// Auth: Authorization: Bearer <CRON_SECRET> (Vercel sends it with
+// scheduled calls). No Pi token is accepted here. If CRON_SECRET is not
+// set, the endpoint refuses to run (fail closed).
+//
+// The release routine lives in api/payments/_release.js (the SHARED
+// routine /api/payments/release.js also calls); this file keeps only the
+// HTTP handler and re-exports releaseOrderFromDb / selectDueOrders /
+// payViaPi so test_db_regression.js can exercise them with a stubbed
+// `pay` function — no real Pi call in tests.
+'use strict';
+
+const db = require('../payments/_db');
+const releaseDb = require('../payments/_release');
+
+const BATCH_LIMIT = releaseDb.BATCH_LIMIT;
+const TIME_BUDGET_MS = releaseDb.TIME_BUDGET_MS;
+const STALE_PROCESSING_MINUTES = releaseDb.STALE_PROCESSING_MINUTES;
+const releaseOrderFromDb = releaseDb.releaseOrderFromDb;
+const selectDueOrders = releaseDb.selectDueOrders;
+const payViaPi = releaseDb.payViaPi;
+
+// --- handler -----------------------------------------------------------------
+async function handler(req, res) {
+  const started = Date.now();
+  if (req.method !== 'POST') {
+    return res.status(405).json({ ok: false, error: 'method_not_allowed' });
+  }
+  const secret = process.env.CRON_SECRET;
+  if (!secret) {
+    console.error('[cron auto-release] CRON_SECRET is not set — refusing to run');
+    return res.status(500).json({ ok: false, error: 'cron_not_configured' });
+  }
+  if ((req.headers.authorization || '') !== `Bearer ${secret}`) {
+    return res.status(401).json({ ok: false, error: 'unauthorized' });
+  }
+
+  const network = db.network();
+  let batch;
+  try {
+    batch = await db.withTx(async (tx) => selectDueOrders(tx, network, BATCH_LIMIT));
+  } catch (err) {
+    console.error('[cron auto-release] batch select failed', err);
+    return res.status(500).json({ ok: false, error: 'db_error' });
+  }
+
+  const results = [];
+  let released = 0;
+  let skipped = 0;
+  let failed = 0;
+  let stoppedEarly = false;
+  for (const candidate of batch) {
+    if (Date.now() - started > TIME_BUDGET_MS) {
+      stoppedEarly = true;
+      break;
+    }
+    try {
+      const r = await releaseOrderFromDb({ orderId: candidate.id });
+      results.push({ orderId: candidate.id, ...r });
+      if (r.outcome === 'released') released += 1;
+      else if (r.outcome === 'skipped') skipped += 1;
+      else failed += 1;
+    } catch (err) {
+      failed += 1;
+      results.push({
+        orderId: candidate.id,
+        outcome: 'failed',
+        reason: (err && err.message) || 'unknown',
+      });
+    }
+  }
+
+  return res.status(200).json({
+    ok: true,
+    network,
+    released,
+    skipped,
+    failed,
+    stoppedEarly,
+    ms: Date.now() - started,
+    results,
+  });
+}
+
+module.exports = handler;
+module.exports.releaseOrderFromDb = releaseOrderFromDb;
+module.exports.selectDueOrders = selectDueOrders;
+module.exports.payViaPi = payViaPi;
+module.exports.BATCH_LIMIT = BATCH_LIMIT;
+module.exports.TIME_BUDGET_MS = TIME_BUDGET_MS;
+module.exports.STALE_PROCESSING_MINUTES = STALE_PROCESSING_MINUTES;
