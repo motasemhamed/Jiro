@@ -2513,7 +2513,7 @@ function orderStatusLabel(o){
    remains the backstop for money: every payout re-verifies the payer
    and the seller against Pi's own records. */
 function orderIsBuyer(o){ if(!profile) return false; if(piAuth && piAuth.uid && o.buyerUid) return String(o.buyerUid)===String(piAuth.uid); var me=myDisplayName(); return o.buyerName===me || o.buyerName===profile.piUsername; }
-function orderIsSeller(o){ if(!profile) return false; var l=listingById(o.listingId); if(!l) return false; if(piAuth && piAuth.uid && (l.sellerUid||l.priceSellerUid)) return String(l.sellerUid||l.priceSellerUid)===String(piAuth.uid); var me=myDisplayName(); return l.sellerName===me || l.sellerName===profile.piUsername; }
+function orderIsSeller(o){ if(!profile) return false; if(piAuth && piAuth.uid && o.sellerUid) return String(o.sellerUid)===String(piAuth.uid); var l=listingById(o.listingId); if(!l) return false; if(piAuth && piAuth.uid && (l.sellerUid||l.priceSellerUid)) return String(l.sellerUid||l.priceSellerUid)===String(piAuth.uid); var me=myDisplayName(); return l.sellerName===me || l.sellerName===profile.piUsername; }
 function listingIsMine(l){ if(!profile || !l) return false; if(piAuth && piAuth.uid && (l.sellerUid||l.priceSellerUid)) return String(l.sellerUid||l.priceSellerUid)===String(piAuth.uid); var me=myDisplayName(); return l.sellerName===me || l.sellerName===profile.piUsername; }
 /* B8: an order is "open" while the money is still held for it — a second
    paid order for the same one-of-a-kind listing must never be created. */
