@@ -2715,7 +2715,7 @@ function fetchServerOrders(){
     return r;
   }).catch(function(){ return null; });
 }
-/* F11: extra-time (extension) requests cache — GET /api/extensions.
+/* F11: extra-time (extension) requests cache — GET /api/orders?extensions=1.
    Loaded once per signed-in user; re-rendering the orders/admin view on
    arrival is safe because the loading flag stops a re-fetch loop. */
 var extRequests=[], extRequestsUid=null, extRequestsLoading=false;
@@ -2729,7 +2729,7 @@ function fetchExtensions(){
   var _uid=(piAuth&&piAuth.uid)||null;
   if(extRequestsLoading || (_uid && extRequestsUid===_uid)) return Promise.resolve(extRequests);
   extRequestsLoading=true;
-  return piBackendGet('/api/extensions').then(function(r){
+  return piBackendGet('/api/orders?extensions=1').then(function(r){
     extRequestsLoading=false;
     if(r && r.requests){ extRequests=r.requests; extRequestsUid=_uid; if(view && (view.name==='orders'||view.name==='admin')) renderView(); }
     return r;
@@ -3154,7 +3154,7 @@ function renderOrders(m){
     var reason=((document.getElementById('ext-reason-'+o.id)||{}).value||'').trim();
     if(!(days>=1 && days<=30) || !reason){ toast(t('saveError')); return; }
     b.disabled=true;
-    piBackendPost('/api/extensions', {action:'request', orderId:o.serverOrderId, days:days, reason:reason}).then(function(r){
+    piBackendPost('/api/orders', {action:'extension-request', orderId:o.serverOrderId, days:days, reason:reason}).then(function(r){
       b.disabled=false;
       if(!r || !r.ok){ toast(t('xExtFailed')); return; }
       fetchExtensions();
@@ -3165,7 +3165,7 @@ function renderOrders(m){
     if(!orderIsBuyer(o) || !o.serverOrderId) return;
     var _ext=extRequestForOrder(o); if(!_ext || _ext.status!=='pending') return;
     b.disabled=true;
-    piBackendPost('/api/extensions', {action:'decide', requestId:_ext.id, approve:b.getAttribute('data-approve')==='1'}).then(function(r){
+    piBackendPost('/api/orders', {action:'extension-decide', requestId:_ext.id, approve:b.getAttribute('data-approve')==='1'}).then(function(r){
       b.disabled=false;
       if(!r || !r.ok){ toast(t('xExtFailed')); return; }
       if(r.request && r.request.newShipDeadlineAt) o.shipDeadlineAt=new Date(r.request.newShipDeadlineAt).getTime();
@@ -3180,7 +3180,7 @@ function renderOrders(m){
     var kind=((document.getElementById('ext-kind-'+o.id)||{}).value||'tracking');
     if(!proof){ toast(t('saveError')); return; }
     b.disabled=true;
-    piBackendPost('/api/extensions', {action:'escalate', requestId:_ext.id, courierProofRef:proof, courierProofKind:kind}).then(function(r){
+    piBackendPost('/api/orders', {action:'extension-escalate', requestId:_ext.id, courierProofRef:proof, courierProofKind:kind}).then(function(r){
       b.disabled=false;
       if(!r || !r.ok){ toast(t('xExtFailed')); return; }
       fetchExtensions();
@@ -3302,7 +3302,7 @@ function renderOrders(m){
          the state move in one transaction); the local record follows
          only when the server confirms. */
       b.disabled=true;
-      piBackendPost("/api/disputes/open", {orderId:o.serverOrderId, reason:reason, description:ev, photos:_dphotos, video:_dst.video, diag:_dst.diag||null}).then(function(r){
+      piBackendPost('/api/orders', {action:'open-dispute', orderId:o.serverOrderId, reason:reason, description:ev, photos:_dphotos, video:_dst.video, diag:_dst.diag||null}).then(function(r){
         b.disabled=false;
         if(!r || !r.ok){ var _e3=document.getElementById("disp-err-"+oid); if(_e3){ _e3.textContent=t("xDisputeFailed"); _e3.style.display="block"; } toast(t("xDisputeFailed")); return; }
         _doLocalDispute();
@@ -4260,7 +4260,7 @@ function wireAdmin(m){
   m.querySelectorAll("[data-extsupport]").forEach(function(b){ b.addEventListener("click", function(){
     var _rid=b.getAttribute("data-extsupport");
     b.disabled=true;
-    piBackendPost("/api/extensions", {action:"support-decide", requestId:_rid, approve:b.getAttribute("data-approve")==="1"}).then(function(r){
+    piBackendPost('/api/orders', {action:"extension-support-decide", requestId:_rid, approve:b.getAttribute("data-approve")==="1"}).then(function(r){
       b.disabled=false;
       if(!r || !r.ok){ toast(t("xExtFailed")); return; }
       fetchExtensions();
