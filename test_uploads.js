@@ -44,7 +44,7 @@
 //       /api/listings and clears the prompt
 //     - dispute form: counter "0 / 4" -> "3 / 4"; photo cap 6; submit
 //       with 3 photos is blocked with the evidence-minimum error and no
-//       POST; 4 photos + 12s video posts to /api/disputes/open and the
+//       POST; 4 photos + 12s video posts to /api/orders (open-dispute) and the
 //       order becomes disputed; an 8s video is rejected at attach
 //     - extension UI: a shipped server order shows the ship deadline +
 //       "request extra time" button; the request posts the right body;
@@ -167,8 +167,9 @@ async function runApiSection() {
   require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: fakeDb };
   const lib = require(SITE + '/api/payments/_lib.js');
   lib.piGetMe = async (token) => TOKENS[token] || null;
-  const disputes = require(SITE + '/api/disputes.js');
-  const extensions = require(SITE + '/api/extensions.js');
+  // Consolidated routes (Vercel Hobby 12-function cap): the dispute-open
+  // and extension handlers live in api/orders.js now; the standalone
+  // api/disputes.js + api/extensions.js files are deleted.
   const listings = require(SITE + '/api/listings.js');
   const orders = require(SITE + '/api/orders.js');
 
@@ -199,9 +200,11 @@ async function runApiSection() {
     return res;
   }
   const openDispute = (token, n, photos, video) =>
-    call(disputes, { method: 'POST', token, body: { orderId: oid(n), reason: 'damaged item', description: 'arrived broken', photos: photos, video: video } });
-  const extPost = (token, body) => call(extensions, { method: 'POST', token, body });
-  const extList = (token) => call(extensions, { method: 'GET', token, query: {} });
+    call(orders, { method: 'POST', token, body: { action: 'open-dispute', orderId: oid(n), reason: 'damaged item', description: 'arrived broken', photos: photos, video: video } });
+  // The extension actions are renamed with the 'extension-' prefix so the
+  // consolidated /api/orders dispatcher can tell them apart from ship/deliver.
+  const extPost = (token, body) => call(orders, { method: 'POST', token, body: Object.assign({}, body, { action: 'extension-' + body.action }) });
+  const extList = (token) => call(orders, { method: 'GET', token, query: { extensions: '1' } });
   const publish = (token, uuid, photos, videoUrl) =>
     call(listings, { method: 'POST', token, body: { uuid: uuid, title: 'Test Item', description: 'desc', category: 'electronics', condition: 'used', pricePi: 100, defects: 'None', sellerUid: SELLER, photos: photos, videoUrl: videoUrl, hasVideo: !!videoUrl } });
   const feed = () => call(listings, { method: 'GET', query: {} });
@@ -505,13 +508,13 @@ async function runApiSection() {
       const okDecide = await extPost('token-buyer', { action: 'decide', requestId: rid, approve: true });
       eq(okDecide.statusCode, 200, 'cleanup approve status');
     });
-    await test('API: GET /api/extensions returns the caller\'s requests (mine, latest first)', async () => {
+    await test('API: GET /api/orders?extensions=1 returns the caller\'s requests (mine, latest first)', async () => {
       const r = await extList('token-seller');
       eq(r.statusCode, 200, 'status'); eq(r.body.ok, true, 'ok');
       assert(Array.isArray(r.body.requests), 'requests array');
       assert(r.body.requests.length >= 4, 'at least the four requests the seller made, got ' + r.body.requests.length);
       assert(r.body.requests.every((x) => x.requestedByUid === SELLER || x.buyerUid === SELLER), 'only the caller\'s requests');
-      const noToken = await call(extensions, { method: 'GET', query: {} });
+      const noToken = await call(orders, { method: 'GET', query: { extensions: '1' } });
       eq(noToken.statusCode, 401, 'no token is 401');
     });
   } catch (e) {
@@ -555,38 +558,38 @@ async function runFrontendSection() {
       json: async () => ({ ok: false, error: code }),
       text: async () => JSON.stringify({ ok: false, error: code }),
     });
+    if (u.pathname === '/api/orders' && method === 'GET' && u.searchParams.get('extensions') === '1') return ok({ ok: true, requests: fake.extRequests });
     if (u.pathname === '/api/orders' && method === 'GET') return ok({ ok: true, orders: [] });
-    if (u.pathname === '/api/extensions' && method === 'GET') return ok({ ok: true, requests: fake.extRequests });
     if (u.pathname === '/api/listings' && method === 'GET') return ok({ ok: true, listings: [] });
     if (u.pathname === '/api/payments/sign' && method === 'POST') return ok({ ok: true, sig: 'sig-test', uid: SELLER });
     if (u.pathname === '/api/listings' && method === 'POST') {
       if (!body.photos || !body.photos.length || !body.videoUrl) return err(409, 'missing_listing_media');
       return ok({ ok: true, id: body.uuid, status: 'active', photoCount: body.photos.length });
     }
-    if (u.pathname === '/api/disputes/open' && method === 'POST') {
+    if (u.pathname === '/api/orders' && method === 'POST' && body.action === 'open-dispute') {
       if (!body.photos || body.photos.length < 4 || body.photos.length > 6 || !body.video) return err(409, 'missing_dispute_evidence');
       return ok({ ok: true, disputeId: 'd3000000-0000-4000-8000-000000000001', deadlineAt: new Date(Date.now() + 72 * H).toISOString() });
     }
-    if (u.pathname === '/api/extensions' && method === 'POST') {
-      if (body.action === 'request') {
+    if (u.pathname === '/api/orders' && method === 'POST' && body.action && body.action.indexOf('extension-') === 0) {
+      if (body.action === 'extension-request') {
         const req = { id: 'e3000000-0000-4000-8000-000000000001', orderId: body.orderId, requestedByUid: SELLER, buyerUid: BUYER, days: body.days, reason: body.reason, status: 'pending', courierProofRef: null, courierProofKind: null, newShipDeadlineAt: null, createdAt: new Date().toISOString() };
         fake.extRequests = [req];
         return ok({ ok: true, request: req });
       }
-      if (body.action === 'decide') {
+      if (body.action === 'extension-decide') {
         const req = fake.extRequests.filter((x) => x.id === body.requestId)[0];
         if (!req) return err(404, 'extension_not_found');
         req.status = body.approve ? 'approved' : 'rejected';
         req.newShipDeadlineAt = body.approve ? new Date(Date.now() + 16 * D).toISOString() : null;
         return ok({ ok: true, request: req });
       }
-      if (body.action === 'escalate') {
+      if (body.action === 'extension-escalate') {
         const req = fake.extRequests.filter((x) => x.id === body.requestId)[0];
         if (!req) return err(404, 'extension_not_found');
         req.status = 'escalated'; req.courierProofRef = body.courierProofRef; req.courierProofKind = body.courierProofKind;
         return ok({ ok: true, request: req });
       }
-      if (body.action === 'support-decide') {
+      if (body.action === 'extension-support-decide') {
         const req = fake.extRequests.filter((x) => x.id === body.requestId)[0];
         if (!req) return err(404, 'extension_not_found');
         req.status = body.approve ? 'support_approved' : 'support_rejected';
@@ -828,10 +831,10 @@ async function runFrontendSection() {
     eq(q('#disp-pcount-301').textContent.trim(), '3 / 4', 'counter reads 3 / 4');
     q('#d-reason-301').value = 'damaged item';
     q('#d-reason-301').dispatchEvent(new window.Event('input', { bubbles: true }));
-    const before = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/disputes/open').length;
+    const before = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === 'open-dispute').length;
     click(q('[data-opendisp="301"]'));
     await flush();
-    eq(fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/disputes/open').length, before, 'no POST to /api/disputes/open');
+    eq(fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === 'open-dispute').length, before, 'no POST to /api/orders (open-dispute)');
     const errEl = q('#disp-err-301');
     assert(errEl && errEl.style.display !== 'none' && errEl.textContent.length > 0, 'evidence-minimum error shown');
   });
@@ -844,7 +847,7 @@ async function runFrontendSection() {
     assert(toastText().indexOf('10') >= 0 && toastText().indexOf('15') >= 0, 'duration toast shown');
     window.__testVideoDuration = 12;
   });
-  await test('UI: 4 photos + 12s video posts to /api/disputes/open and the order becomes disputed', async () => {
+  await test('UI: 4 photos + 12s video posts to /api/orders (open-dispute) and the order becomes disputed', async () => {
     setFiles(q('#d-photos-301'), [photoFile('d.jpg')]);
     await flush();
     eq(q('#disp-pcount-301').textContent.trim(), '4 / 4', 'counter reads 4 / 4');
@@ -853,11 +856,11 @@ async function runFrontendSection() {
     const st = window.dispFormState[301];
     assert(st.video && st.video.indexOf('data:video/mp4;base64,') === 0, '12s video stored');
     eq(st.videoDurationSec, 12, 'duration recorded');
-    const before = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/disputes/open').length;
+    const before = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === 'open-dispute').length;
     click(q('[data-opendisp="301"]'));
     await flush();
-    const posts = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/disputes/open');
-    eq(posts.length, before + 1, 'exactly one POST to /api/disputes/open');
+    const posts = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === 'open-dispute');
+    eq(posts.length, before + 1, 'exactly one POST to /api/orders (open-dispute)');
     eq(posts[posts.length - 1].body.photos.length, 4, 'POST carries 4 photos');
     assert(posts[posts.length - 1].body.video, 'POST carries the video');
     eq(posts[posts.length - 1].body.orderId, DORD1, 'POST carries the server order id');
@@ -879,19 +882,19 @@ async function runFrontendSection() {
     const card = q('[data-extreq="303"]').closest('.ordercard') || document.body;
     assert(card.textContent.indexOf('202') >= 0, 'a deadline date is shown on the card');
   });
-  await test('UI: requesting extra time posts {action:request, days, reason} and shows pending', async () => {
+  await test('UI: requesting extra time posts {action:extension-request, days, reason} and shows pending', async () => {
     click(q('[data-extreq="303"]'));
     await flush();
     const form = q('#extform-303');
     assert(form && form.style.display !== 'none', 'request form opens');
     q('#ext-days-303').value = '3';
     q('#ext-reason-303').value = 'Courier delay';
-    const before = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/extensions').length;
+    const before = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === 'extension-request').length;
     click(q('[data-extsubmit="303"]'));
     await flush();
-    const posts = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/extensions');
-    eq(posts.length, before + 1, 'exactly one POST to /api/extensions');
-    eq(posts[posts.length - 1].body.action, 'request', 'POST action');
+    const posts = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === 'extension-request');
+    eq(posts.length, before + 1, 'exactly one POST to /api/orders (extension-request)');
+    eq(posts[posts.length - 1].body.action, 'extension-request', 'POST action');
     eq(posts[posts.length - 1].body.orderId, XORD, 'POST orderId');
     eq(posts[posts.length - 1].body.days, 3, 'POST days');
     eq(posts[posts.length - 1].body.reason, 'Courier delay', 'POST reason');
@@ -904,12 +907,12 @@ async function runFrontendSection() {
     await flush();
     assert(q('[data-extdecide="303"][data-approve="1"]'), 'approve button present for the buyer');
     assert(q('[data-extdecide="303"][data-approve="0"]'), 'reject button present for the buyer');
-    const before = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/extensions').length;
+    const before = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === 'extension-decide').length;
     click(q('[data-extdecide="303"][data-approve="1"]'));
     await flush();
-    const posts = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/extensions');
-    eq(posts.length, before + 1, 'exactly one POST to /api/extensions');
-    eq(posts[posts.length - 1].body.action, 'decide', 'POST action');
+    const posts = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === 'extension-decide');
+    eq(posts.length, before + 1, 'exactly one POST to /api/orders (extension-decide)');
+    eq(posts[posts.length - 1].body.action, 'extension-decide', 'POST action');
     eq(posts[posts.length - 1].body.approve, true, 'POST approve true');
     const o = window.orders.filter((x) => x.id === 303)[0];
     assert(o.shipDeadlineAt && o.shipDeadlineAt > NOW + 13 * D, 'local shipDeadlineAt extended after approval');
