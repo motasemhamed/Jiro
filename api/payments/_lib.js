@@ -93,6 +93,25 @@ const BOOST_PRICE_PI = 2.5; // flat boost fee (F1): no commission, no shipping
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function isValidPiUid(u) { return typeof u === 'string' && UUID_RE.test(u.trim()); }
 
+// Plan B seed (live purchase test, 2026-11-29): the canonical test
+// marker is the 'test-seed:' prefix on an order's pi_payment_id
+// (orders.pi_payment_id is UNIQUE NOT NULL, so the prefix can never
+// collide with a real Pi payment id, which Pi itself issues).
+// migrated_from='test-seed' is set on the same rows as a second,
+// human-readable marker. A test order has NO Pi payment behind it:
+// releasing it must be a dry run (see _release.js) and it must never
+// count toward sales totals, the ledger, or ratings.
+const TEST_SEED_PREFIX = 'test-seed:';
+function isTestPaymentId(id) {
+  return typeof id === 'string' && id.indexOf(TEST_SEED_PREFIX) === 0;
+}
+function isTestOrder(order) {
+  if (!order) return false;
+  if (isTestPaymentId(order.pi_payment_id || order.piPaymentId)) return true;
+  if (order.migrated_from === 'test-seed' || order.migratedFrom === 'test-seed') return true;
+  return false;
+}
+
 function round2(x) { return Math.round(x * 100) / 100; }
 function displayPriceOf(pricePi) { return round2(pricePi * (1 + COMMISSION_RATE)); }
 
@@ -364,6 +383,7 @@ const RATE_LIMITS = {
   ratings: { windowMs: 60000, max: 30 },
   disputes: { windowMs: 60000, max: 30 },
   extensions: { windowMs: 60000, max: 30 },
+  ai: { windowMs: 60000, max: 30 },
   sign: { windowMs: 60000, max: 30 },
 };
 const rateBuckets = new Map(); // key -> {count, resetAt}
@@ -1797,4 +1817,5 @@ module.exports = {
   dbEnabled, hasStaffPermission, dbUpsertUser, dbCreateOrderRecord,
   dbSetVerification, dbLoadOrderForPayout, dbSellerShareForOrder,
   dbOrderSellerUid,
+  isTestPaymentId, isTestOrder, TEST_SEED_PREFIX,
 };

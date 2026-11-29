@@ -1,6 +1,9 @@
 // Jiro — admin actions (Vercel Serverless Function)
 // POST /api/payments/admin   { "action": "verify-seller"|"unverify-seller", "uid": "<36-char Pi uid>" }
 // POST /api/payments/admin   { "action": "list-users" }  (Phase 2: admin users tab reads the server user list)
+// POST /api/payments/admin   { "action": "seed-test-order" }  (Plan B seed: owner-only, Testnet-only —
+//   creates a 100 Pi TEST order in escrow with no Pi payment, so the owner can exercise the full
+//   lifecycle from the phone; a seeded release is always a dry run — see _release.js)
 //   + Authorization: Bearer <Pi accessToken of the admin>
 //
 // F7 (instinct audit 2026-11-28, H2): seller verification used to be
@@ -35,11 +38,12 @@ module.exports = async (req, res) => {
     const body = req.body || {};
     const action = body.action;
     const uid = body.uid;
-    // Phase 2: list-users needs no uid; verify/unverify need a valid one.
-    if (action !== 'list-users' && (action !== 'verify-seller' && action !== 'unverify-seller')) {
+    // Phase 2: list-users needs no uid; verify/unverify need a valid one;
+    // seed-test-order needs no uid (buyer = seller = the calling admin).
+    if (action !== 'list-users' && action !== 'seed-test-order' && (action !== 'verify-seller' && action !== 'unverify-seller')) {
       return lib.genericError(res, 400, 'bad_admin_request', reqId);
     }
-    if (action !== 'list-users' && !lib.isValidPiUid(uid)) {
+    if (action !== 'list-users' && action !== 'seed-test-order' && !lib.isValidPiUid(uid)) {
       return lib.genericError(res, 400, 'bad_admin_request', reqId);
     }
     const me = await lib.piGetMe(accessToken);
@@ -54,6 +58,80 @@ module.exports = async (req, res) => {
     const isStaff = !isOwner && lib.dbEnabled() && (await lib.hasStaffPermission(me.uid, 'users'));
     if (!isOwner && !isStaff) {
       return lib.genericError(res, 403, 'admin_only', reqId);
+    }
+    if (action === 'seed-test-order') {
+      // Plan B seed (live purchase test, 2026-11-29): create a TEST
+      // order (100 Pi, buyer total 105.6, seller payout 95, shipping
+      // 0.6) directly in the DB — no Pi payment, no second person —
+      // so the owner can exercise the full lifecycle (ship -> deliver
+      // -> confirm -> released, plus dispute / extension / rating
+      // paths) from the phone UI. One transaction: test listing +
+      // order + order_items + test payments row + escrow event.
+      // Owner-only (stricter than verify-seller: staff with the
+      // 'users' permission may verify sellers but may not seed test
+      // orders). Testnet-only: the action refuses on any other
+      // network — a test order must never exist on Mainnet.
+      // The listing is status 'removed' + is_demo (never in the
+      // public feed, never purchasable) with NO photo/video — the
+      // media gate only fires for 'active' rows, so no trigger games
+      // are needed. Honest limit: the seed proves the lifecycle +
+      // DB wiring, NOT the real Pi payment -> order creation link
+      // (proven separately by the first real Test-Pi payment 2026-11-25
+      // + the 5 on-chain A2U payments). A seeded release is ALWAYS a
+      // dry run (see _release.js): it never calls Pi and never moves
+      // real Pi.
+      if (!lib.dbEnabled()) {
+        return lib.genericError(res, 500, 'server_not_configured', reqId);
+      }
+      if (!isOwner) {
+        return lib.genericError(res, 403, 'admin_only', reqId);
+      }
+      const dbm = require('./_db.js');
+      if (dbm.network() !== 'testnet') {
+        return lib.genericError(res, 422, 'wrong_network', reqId);
+      }
+      const ownerUid = me.uid;
+      const listingId = lib.newRequestId();
+      const serverOrderId = lib.newRequestId();
+      const paymentId = lib.TEST_SEED_PREFIX + lib.newRequestId();
+      const created = await dbm.withTx(async (tx) => {
+        await tx.query(
+          'INSERT INTO users (pi_uid, pi_username, last_seen_at) VALUES ($1, $2, now()) ' +
+          'ON CONFLICT (pi_uid) DO UPDATE SET pi_username = COALESCE(EXCLUDED.pi_username, users.pi_username), last_seen_at = now()',
+          [ownerUid, me.username || null]);
+        await tx.query(
+          'INSERT INTO listings (id, seller_uid, title, description, category, condition, price_pi, display_price_pi, defects, has_video, has_diagnostic, photo_count, status, is_demo, legacy_stub, network, migrated_from, migrated_at) ' +
+          "VALUES ($1, $2, $3, $4, 'other', 'used', 100, 105, $5, FALSE, FALSE, 0, 'removed', TRUE, FALSE, 'testnet', 'test-seed', now())",
+          [listingId, ownerUid, 'TEST — Test order item (100 π)',
+           'Test listing created by the admin seed action. Not a real item — never sold, never shown in the store.',
+           'Test listing — not a real item.']);
+        const orderRow = await tx.queryOne(
+          'INSERT INTO orders (server_order_id, buyer_uid, seller_uid, listing_id, status, network, pi_payment_id, amount_total_pi, amount_seller_pi, shipping_pi, buyer_fee_pi, insurance_pi, discount_pi, migrated_from, migrated_at) ' +
+          "VALUES ($1, $2, $3, $4, 'escrow_paid', 'testnet', $5, 105.60, 95.00, 0.60, 0, 0, 0, 'test-seed', now()) RETURNING id",
+          [serverOrderId, ownerUid, ownerUid, listingId, paymentId]);
+        await tx.query(
+          'INSERT INTO order_items (order_id, listing_id, seller_uid, display_price_pi, qty) VALUES ($1, $2, $3, 105.00, 1)',
+          [orderRow.id, listingId, ownerUid]);
+        await tx.query(
+          'INSERT INTO payments (pi_payment_id, order_id, network, payer_uid, amount_pi, status, txid, completed_at, order_payload) VALUES ($1, $2, $3, $4, 105.60, $5, NULL, now(), $6::jsonb)',
+          [paymentId, orderRow.id, 'testnet', ownerUid, 'completed',
+           JSON.stringify({ test: true, kind: 'seed-test-order', listingId: listingId, serverOrderId: serverOrderId, amounts: { display: 100, buyerTotal: 105.6, sellerPayout: 95, shipping: 0.6 } })]);
+        await tx.query(
+          "INSERT INTO escrow_events (order_id, event_type, amount_pi, actor_uid, actor_role, network) VALUES ($1, 'paid', 105.60, $2, 'buyer', 'testnet')",
+          [orderRow.id, ownerUid]);
+        return { orderId: orderRow.id };
+      });
+      return res.status(200).json({
+        ok: true,
+        action: action,
+        test: true,
+        serverOrderId: serverOrderId,
+        orderId: String(created.orderId),
+        listingId: listingId,
+        paymentId: paymentId,
+        amounts: { display: 100, buyerTotal: 105.6, sellerPayout: 95, shipping: 0.6 },
+        requestId: reqId,
+      });
     }
     if (action === 'list-users') {
       // Phase 2: users who have ever authenticated (last_seen_at is

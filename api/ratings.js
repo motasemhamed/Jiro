@@ -31,7 +31,14 @@
 //   The caller's rating state for one order: {canRate, reason,
 //   deadlineAt, completedAt, myRating}. Drives the rating form's
 //   visibility server-side; fail-closed (any error hides the form).
-//   reason is one of: not_completed | already_rated | window_closed.
+//   reason is one of: not_completed | already_rated | window_closed
+//   | test_order (a Plan B seed test order — never rateable).
+//
+// Plan B seed (2026-11-29): a test order (pi_payment_id 'test-seed:…')
+// is not a real deal. POST refuses it (422 test_order), the order-state
+// read answers canRate false, and the public profile aggregates (deals
+// + disputes) exclude test orders — a seeded lifecycle test must never
+// touch anyone's reputation.
 //
 // Plan B: ratings live in Postgres only. Without DATABASE_URL the
 // endpoint answers 500 server_not_configured (the local fallback in
@@ -68,7 +75,7 @@ function ratingTier(deals, successful, disputed) {
 async function loadOrder(client, serverOrderId) {
   return client.queryOne(
     'SELECT o.id, o.server_order_id, o.buyer_uid, o.seller_uid, o.status, ' +
-    'o.release_at, o.updated_at, ' +
+    'o.release_at, o.updated_at, o.pi_payment_id, ' +
     '(SELECT MAX(e.created_at) FROM order_events e ' +
     ' WHERE e.order_id = o.id AND e.to_status IN (\'released\', \'resolved_partial\')) AS completed_at ' +
     'FROM orders o WHERE o.server_order_id = $1',
@@ -105,6 +112,10 @@ async function handlePost(req, res, reqId) {
     const isBuyer = order.buyer_uid === raterUid;
     const isSeller = order.seller_uid === raterUid;
     if (!isBuyer && !isSeller) return { error: [403, 'not_a_party'] };
+    // Plan B seed: a test order is not a real deal — it must never
+    // earn a rating (the form hides: handleGetOrderState answers
+    // canRate false, reason 'test_order').
+    if (lib.isTestPaymentId(order.pi_payment_id)) return { error: [422, 'test_order'] };
     if (!COMPLETED.includes(order.status)) return { error: [422, 'order_not_completed'] };
     const deadline = ratingDeadline(order);
     if (Date.now() > deadline.getTime()) return { error: [422, 'rating_window_closed'] };
@@ -155,12 +166,13 @@ async function handleGetProfile(req, res, reqId) {
     [uid]);
   const dealRow = await db.queryOne(
     'SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status = \'released\')::int AS successful ' +
-    'FROM orders WHERE (buyer_uid = $1 OR seller_uid = $1) AND status <> \'cancelled\'',
+    "FROM orders WHERE (buyer_uid = $1 OR seller_uid = $1) AND status <> 'cancelled' " +
+    "AND pi_payment_id NOT LIKE 'test-seed:%'",
     [uid]);
   const disputeRows = await db.query(
     'SELECT d.decision, d.status, (o.buyer_uid = $1) AS is_buyer ' +
     'FROM disputes d JOIN orders o ON o.id = d.order_id ' +
-    'WHERE o.buyer_uid = $1 OR o.seller_uid = $1',
+    "WHERE (o.buyer_uid = $1 OR o.seller_uid = $1) AND o.pi_payment_id NOT LIKE 'test-seed:%'",
     [uid]);
   const latest = await db.query(
     'SELECT r.stars, r.comment, r.role, r.created_at, ' +
@@ -251,7 +263,12 @@ async function handleGetOrderState(req, res, reqId) {
   const deadline = ratingDeadline(order);
   let canRate = false;
   let reason = null;
-  if (!COMPLETED.includes(order.status)) {
+  if (lib.isTestPaymentId(order.pi_payment_id)) {
+    // Plan B seed: a test order is not a real deal — no rating form.
+    // The frontend hides the form for any canRate false, so the new
+    // reason needs no i18n string.
+    reason = 'test_order';
+  } else if (!COMPLETED.includes(order.status)) {
     reason = 'not_completed';
   } else if (myRating) {
     reason = 'already_rated';

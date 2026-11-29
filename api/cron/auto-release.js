@@ -20,6 +20,7 @@
 
 const db = require('../payments/_db');
 const releaseDb = require('../payments/_release');
+const ai = require('../payments/_ai');
 
 const BATCH_LIMIT = releaseDb.BATCH_LIMIT;
 const TIME_BUDGET_MS = releaseDb.TIME_BUDGET_MS;
@@ -78,6 +79,19 @@ async function handler(req, res) {
     }
   }
 
+  // F11 AI arbitration sweeper: advance at most ONE stuck AI run (running
+  // for > 10 min without a poll) by one step — but only when the release
+  // loop finished fast, because one AI step can take up to ~8s of the
+  // 10s Hobby budget. The admin page's polling is the primary driver;
+  // this is only the fallback. A sweeper failure never fails the run.
+  let aiSwept = null;
+  if (Date.now() - started < 1000) {
+    try {
+      aiSwept = await ai.sweepStuckRuns({ maxRuns: 1 });
+    } catch (e) {
+      aiSwept = { swept: 0, advanced: 0, failed: 0, skipped: 'sweeper_error' };
+    }
+  }
   return res.status(200).json({
     ok: true,
     network,
@@ -85,6 +99,7 @@ async function handler(req, res) {
     skipped,
     failed,
     stoppedEarly,
+    aiSwept,
     ms: Date.now() - started,
     results,
   });

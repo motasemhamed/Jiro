@@ -25,6 +25,18 @@
 //   every escalated request (the support queue). Cap 50, latest first.
 //   (Moved here verbatim from the former extensions endpoint, same
 //   consolidation.)
+//   action "ai-start" {disputeId, force?} — admin only. Starts one stepped
+//     AI comparison run for an open dispute (Gemini free tier, model
+//     gemini-3.8-flash); returns 202 with the run state. At most one
+//     completed run per evidence version; force=true is an explicit admin
+//     re-run (max 2 extra attempts per dispute). The 72h dispute deadline
+//     is never touched, and the AI never moves money — the owner's
+//     decision buttons remain the only payout path.
+//   action "ai-status" {disputeId | runId, advance?} — admin only. Returns
+//     the run state; advances AT MOST one step per call (the 4-step job:
+//     prepare -> analyze_seller -> analyze_buyer -> compare). With
+//     advance:false it only reads the stored state (staleness check).
+//   Rate key 'ai' (30/min) for both actions.
 //
 // Rate limits (api/payments/_lib.js RATE_LIMITS — keys unchanged):
 //   ship/deliver + the orders list use 'orders'; 'open-dispute' uses
@@ -53,6 +65,7 @@
 // answers 500 server_not_configured.
 const lib = require('./payments/_lib.js');
 const db = require('./payments/_db.js');
+const ai = require('./payments/_ai.js');
 
 const MAX_TRACKING_LEN = 200;
 
@@ -162,6 +175,9 @@ async function handlePost(req, res, reqId) {
   if (action === 'extension-request' || action === 'extension-decide' ||
       action === 'extension-escalate' || action === 'extension-support-decide') {
     return await handleExtensionPost(req, res, reqId);
+  }
+  if (action === 'ai-start' || action === 'ai-status') {
+    return await handleAiPost(req, res, reqId);
   }
   const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   if (!accessToken) {
@@ -579,6 +595,65 @@ async function handleExtensionPost(req, res, reqId) {
   return lib.genericError(res, 400, 'bad_action', reqId);
 }
 
+// F11 AI-assisted arbitration (api/payments/_ai.js). Admin only: the AI
+// recommendation is advisory and arbitrator-only — it is never shown to
+// the buyer or seller, and it never moves money. The handler maps the
+// module's public error codes to HTTP statuses; anything else bubbles to
+// the module-level catch (500 server_error).
+const AI_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+async function handleAiPost(req, res, reqId) {
+  const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!accessToken) {
+    return lib.genericError(res, 401, 'missing_access_token', reqId);
+  }
+  const me = await lib.piGetMe(accessToken);
+  if (!me) {
+    return lib.genericError(res, 401, 'invalid_access_token', reqId);
+  }
+  if (!lib.isAdminUsername(me.username)) {
+    return lib.genericError(res, 403, 'not_admin', reqId);
+  }
+  const body = req.body || {};
+  const action = body.action;
+  try {
+    if (action === 'ai-start') {
+      const st = await ai.startAiRun({ disputeId: body.disputeId, force: !!body.force });
+      return res.status(202).json({ ok: true, requestId: reqId, job: st });
+    }
+    if (action === 'ai-status') {
+      if (body.advance === false) {
+        const st = await ai.aiRunStatus({ disputeId: body.disputeId, runId: body.runId });
+        return res.status(200).json({ ok: true, requestId: reqId, job: st });
+      }
+      // Advance at most one step per call (the stepped job). The caller may
+      // name the dispute or the run; a terminal run returns its stored
+      // state without advancing.
+      let runId = body.runId;
+      if (!runId && body.disputeId && AI_UUID_RE.test(String(body.disputeId))) {
+        const st0 = await ai.aiRunStatus({ disputeId: body.disputeId });
+        runId = st0 && st0.runId;
+      }
+      if (!runId) {
+        return lib.genericError(res, 404, 'ai_job_not_found', reqId);
+      }
+      const st = await ai.advanceAiRun({ runId: runId });
+      return res.status(200).json({ ok: true, requestId: reqId, job: st });
+    }
+    return lib.genericError(res, 400, 'bad_action', reqId);
+  } catch (err) {
+    if (err && err.code === 'ai_already_run' && err.existingRun) {
+      // Return the existing completed run's state with the 409, so the
+      // frontend can show it instead of failing blindly.
+      const st = await ai.aiRunStatus({ runId: err.existingRun.run_id });
+      return res.status(409).json({ ok: false, error: 'ai_already_run', requestId: reqId, job: st });
+    }
+    if (err && err.code) {
+      return lib.genericError(res, err.status || 400, err.code, reqId);
+    }
+    throw err;
+  }
+}
+
 module.exports = async (req, res) => {
   if (lib.applyCors(req, res)) return;
   const reqId = lib.newRequestId();
@@ -596,6 +671,7 @@ module.exports = async (req, res) => {
     if (a === 'open-dispute') rateKey = 'disputes';
     else if (a === 'extension-request' || a === 'extension-decide' ||
              a === 'extension-escalate' || a === 'extension-support-decide') rateKey = 'extensions';
+    else if (a === 'ai-start' || a === 'ai-status') rateKey = 'ai';
   } else if (req.method === 'GET') {
     const q = req.query || {};
     if (q.extensions === '1' || q.extensions === 1) rateKey = 'extensions';

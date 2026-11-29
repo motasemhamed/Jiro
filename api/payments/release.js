@@ -198,12 +198,36 @@ module.exports = async (req, res) => {
       if (!origPaymentId || typeof origPaymentId !== 'string') {
         return lib.genericError(res, 400, 'missing_original_payment', reqId);
       }
-      orig = await lib.piGetPayment(apiKey, origPaymentId);
-      if (!orig || orig.direction !== 'user_to_app') {
-        return lib.genericError(res, 422, 'original_payment_not_found', reqId);
+      // Plan B seed (test orders): a test order has NO Pi payment
+      // behind it, so Pi can never verify an original payment — and
+      // must never be asked to. Detect it from the DB by the
+      // 'test-seed:' origPaymentId prefix and validate the amount +
+      // recipient against the DB order instead of Pi's record. The
+      // payout itself is a dry run (executeDbPayout skips payViaPi
+      // for test orders), so no Pi call happens anywhere on this path.
+      // The caller must be the admin or the test order's buyer (the
+      // check below uses the synthetic orig record, same as the real
+      // one). A 'test-seed:' id that matches no order is refused.
+      let testOrder = null;
+      if (lib.isTestPaymentId(origPaymentId)) {
+        testOrder = await lib.dbLoadOrderForPayout({ origPaymentId: origPaymentId });
+        if (!testOrder) {
+          return lib.genericError(res, 422, 'original_payment_not_found', reqId);
+        }
+        if (testOrder.network !== 'testnet') {
+          return lib.genericError(res, 422, 'wrong_network', reqId);
+        }
       }
-      if (!orig.status || !orig.status.developer_completed) {
-        return lib.genericError(res, 422, 'original_payment_not_completed', reqId);
+      if (testOrder) {
+        orig = { user_uid: testOrder.buyerUid, amount: testOrder.amountTotal, direction: 'user_to_app', status: { developer_completed: true } };
+      } else {
+        orig = await lib.piGetPayment(apiKey, origPaymentId);
+        if (!orig || orig.direction !== 'user_to_app') {
+          return lib.genericError(res, 422, 'original_payment_not_found', reqId);
+        }
+        if (!orig.status || !orig.status.developer_completed) {
+          return lib.genericError(res, 422, 'original_payment_not_completed', reqId);
+        }
       }
       if (amount > orig.amount + 0.001) {
         return lib.genericError(res, 422, 'payout_exceeds_original', reqId);
@@ -344,6 +368,30 @@ module.exports = async (req, res) => {
         if (kind === 'release') toStatus = 'released';
         else if (kind === 'refund') toStatus = (gateRec && gateRec.status === 'escrow_paid') ? 'cancelled' : 'refunded';
         else if (kind === 'partial_seller' || kind === 'partial_buyer') toStatus = 'resolved_partial';
+        // Actor role for the state machine: delivered -> released is
+        // buyer-or-cron only (transition_order). The caller confirming
+        // receipt IS the buyer — including when that buyer is also an
+        // admin (the owner confirming his own seeded test order, or
+        // buying as a normal customer). Deriving the role from isAdmin
+        // alone sent 'admin' and the transition was refused
+        // (invalid_actor: admin cannot release from delivered) — a
+        // latent bug for the owner-as-buyer on real orders too, not
+        // just test orders. So for a release, buyer-of-this-order wins;
+        // dispute decisions (refund / partials) keep the admin role,
+        // because dispute_open -> refunded/resolved_partial is
+        // arbitrator-or-admin only.
+        let dbOrderForRole = null;
+        if (serverOrderId || origPaymentId) {
+          try {
+            dbOrderForRole = await lib.dbLoadOrderForPayout({
+              serverOrderId: serverOrderId || undefined,
+              origPaymentId: origPaymentId || undefined,
+            });
+          } catch (e) { dbOrderForRole = null; }
+        }
+        const releaseActorRole = (kind === 'release' && dbOrderForRole && me.uid === dbOrderForRole.buyerUid)
+          ? 'buyer'
+          : (isAdmin ? 'admin' : 'buyer');
         const r = await releaseDb.executeDbPayout({
           orderId: orderId || null,
           serverOrderId: serverOrderId || null,
@@ -356,7 +404,7 @@ module.exports = async (req, res) => {
           idemKey: key,
           toStatus: toStatus,
           actorUid: me.uid,
-          actorRole: isAdmin ? 'admin' : 'buyer',
+          actorRole: releaseActorRole,
           requireReleaseAt: mode === 'auto',
         });
         if (r.outcome === 'released') return r.result;
