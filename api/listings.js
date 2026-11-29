@@ -124,6 +124,12 @@ async function handlePost(req, res, reqId) {
   if ((videoUrl && videoUrl.length > MAX_MEDIA_LEN) || (diagnosticUrl && diagnosticUrl.length > MAX_MEDIA_LEN)) {
     return lib.genericError(res, 400, 'bad_media', reqId);
   }
+  // F11: a publish needs at least 1 photo AND 1 video (10-15s, enforced
+  // in the browser at attach time). The DEFERRABLE listing_media gate at
+  // COMMIT is the backstop; this explicit pre-check answers 409 early.
+  if (photos.length < 1 || !videoUrl) {
+    return lib.genericError(res, 409, 'missing_listing_media', reqId);
+  }
   const me = await lib.piGetMe(accessToken);
   if (!me) {
     return lib.genericError(res, 401, 'invalid_access_token', reqId);
@@ -184,6 +190,11 @@ async function handlePost(req, res, reqId) {
       return { row: row };
     });
   } catch (err) {
+    // The DEFERRABLE listing_media gate fires at COMMIT: a publish whose
+    // media rows do not include a photo + a video is a 409, not a 500.
+    if (err && typeof err.message === 'string' && err.message.indexOf('missing_listing_media') >= 0) {
+      return lib.genericError(res, 409, 'missing_listing_media', reqId);
+    }
     try { console.error('listings error [' + reqId + ']:', String((err && err.message) || err)); } catch (e) {}
     return lib.genericError(res, 500, 'server_error', reqId);
   }
@@ -205,6 +216,10 @@ async function handleGetFeed(req, res, reqId) {
     '(SELECT m.storage_ref FROM listing_media m WHERE m.listing_id = l.id AND m.kind = $1 ORDER BY m.created_at ASC LIMIT 1) AS photo ' +
     'FROM listings l LEFT JOIN users u ON u.pi_uid = l.seller_uid ' +
     "WHERE l.status = 'active' AND l.is_demo = FALSE AND l.legacy_stub = FALSE " +
+    // F11 sunset: a non-demo listing with no video that is older than 30
+    // days leaves the public feed (the seller still sees it in their
+    // dashboard with a prompt to add a video). Demo listings are exempt.
+    "AND NOT (NOT l.has_video AND l.created_at < now() - interval '30 days') " +
     'ORDER BY l.created_at DESC LIMIT 50',
     ['photo']);
   const out = rows.map((r) => listingRowToFeed(r, r.photo, computePriceSig(r)));
