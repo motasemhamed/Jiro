@@ -710,6 +710,8 @@ DROP FUNCTION IF EXISTS check_order_receipt_gate();
 
 -- Ledger as a computed SUM (never a stored counter — design §2.2 payouts).
 -- Only 'completed' + 'processing' payouts count against the original payment.
+-- Plan B seed (2026-11-29): a dry-run payout moves no Pi — its
+-- orig_payment_id starts 'test-seed:' and it is excluded here.
 CREATE OR REPLACE FUNCTION payout_ledger_total(
   p_orig_payment_id TEXT, p_network TEXT
 ) RETURNS NUMERIC(12,2) AS $$
@@ -717,11 +719,14 @@ CREATE OR REPLACE FUNCTION payout_ledger_total(
     FROM payouts
    WHERE orig_payment_id = p_orig_payment_id
      AND network = p_network
+     AND orig_payment_id NOT LIKE 'test-seed:%'
      AND status IN ('completed', 'processing');
 $$ LANGUAGE sql STABLE;
 
 -- Seller total sales for the 200 Pi unverified-seller cap: the seller's
 -- share over orders whose money is held or paid (not refunded/cancelled).
+-- Plan B seed (2026-11-29): a seeded test order must NOT count toward
+-- the cap totals — its pi_payment_id starts 'test-seed:'.
 CREATE OR REPLACE FUNCTION seller_total_sales(
   p_seller_uid TEXT, p_network TEXT
 ) RETURNS NUMERIC(12,2) AS $$
@@ -729,6 +734,7 @@ CREATE OR REPLACE FUNCTION seller_total_sales(
     FROM orders
    WHERE seller_uid = p_seller_uid
      AND network = p_network
+     AND pi_payment_id NOT LIKE 'test-seed:%'
      AND status IN ('escrow_paid', 'shipped', 'delivered',
                     'dispute_open', 'released', 'resolved_partial');
 $$ LANGUAGE sql STABLE;
