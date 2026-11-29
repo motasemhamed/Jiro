@@ -358,7 +358,10 @@ const RATE_LIMITS = {
   complete: { windowMs: 60000, max: 60 },
   incomplete: { windowMs: 60000, max: 30 },
   mine: { windowMs: 60000, max: 60 },
+  listings: { windowMs: 60000, max: 30 },
+  orders: { windowMs: 60000, max: 30 },
   release: { windowMs: 60000, max: 20 },
+  ratings: { windowMs: 60000, max: 30 },
   sign: { windowMs: 60000, max: 30 },
 };
 const rateBuckets = new Map(); // key -> {count, resetAt}

@@ -1,5 +1,6 @@
 // Jiro — admin actions (Vercel Serverless Function)
 // POST /api/payments/admin   { "action": "verify-seller"|"unverify-seller", "uid": "<36-char Pi uid>" }
+// POST /api/payments/admin   { "action": "list-users" }  (Phase 2: admin users tab reads the server user list)
 //   + Authorization: Bearer <Pi accessToken of the admin>
 //
 // F7 (instinct audit 2026-11-28, H2): seller verification used to be
@@ -34,7 +35,11 @@ module.exports = async (req, res) => {
     const body = req.body || {};
     const action = body.action;
     const uid = body.uid;
-    if ((action !== 'verify-seller' && action !== 'unverify-seller') || !lib.isValidPiUid(uid)) {
+    // Phase 2: list-users needs no uid; verify/unverify need a valid one.
+    if (action !== 'list-users' && (action !== 'verify-seller' && action !== 'unverify-seller')) {
+      return lib.genericError(res, 400, 'bad_admin_request', reqId);
+    }
+    if (action !== 'list-users' && !lib.isValidPiUid(uid)) {
       return lib.genericError(res, 400, 'bad_admin_request', reqId);
     }
     const me = await lib.piGetMe(accessToken);
@@ -49,6 +54,27 @@ module.exports = async (req, res) => {
     const isStaff = !isOwner && lib.dbEnabled() && (await lib.hasStaffPermission(me.uid, 'users'));
     if (!isOwner && !isStaff) {
       return lib.genericError(res, 403, 'admin_only', reqId);
+    }
+    if (action === 'list-users') {
+      // Phase 2: users who have ever authenticated (last_seen_at is
+      // refreshed by dbUpsertUser on every authenticated call). The
+      // admin users tab shows this; local data stays as fallback.
+      if (!lib.dbEnabled()) {
+        return lib.genericError(res, 500, 'server_not_configured', reqId);
+      }
+      const rows = await require('./_db.js').query(
+        'SELECT pi_uid, pi_username, last_seen_at FROM users ORDER BY last_seen_at DESC NULLS LAST LIMIT 100'
+      );
+      return res.status(200).json({
+        ok: true,
+        action: action,
+        users: rows.map((r) => ({
+          uid: String(r.pi_uid),
+          username: r.pi_username || null,
+          lastSeenAt: r.last_seen_at ? new Date(r.last_seen_at).toISOString() : null,
+        })),
+        requestId: reqId,
+      });
     }
     if (lib.dbEnabled()) {
       // DB: the verifications audit row + the users flag, one transaction.
