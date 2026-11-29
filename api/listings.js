@@ -1,0 +1,257 @@
+// Jiro — server listings catalog (Plan B, Phase 2).
+// POST /api/listings  {uuid, title, description, category, subcategory,
+//   brand, condition, pricePi, defects, grade, hasVideo, hasDiagnostic,
+//   country, city, sellerUid, photos[], videoUrl, diagnosticUrl}
+//   + Authorization: Bearer <Pi accessToken>
+//   Upserts the FULL listing by its client-minted uuid (listings.id PK).
+//   The caller must be the listing's seller: body.sellerUid must equal
+//   the /v2/me uid, AND an existing row owned by another uid is refused
+//   (403 not_a_party) — a stranger cannot overwrite someone else's
+//   listing by re-posting its uuid. display_price_pi is recomputed
+//   server-side (pricePi * 1.05) so the client cannot smuggle a lower
+//   display price past the signature check. Photos replace the listing's
+//   listing_media rows wholesale (kind photo; video/diagnostic the same
+//   way when sent). Demo listings are never posted (the frontend refuses
+//   them; the server also refuses is_demo rows from ever being created
+//   here — there is no is_demo input at all).
+//   The price-sign flow is untouched: publish signs the price as today
+//   (POST /api/payments/sign, which upserts the legacy stub), then the
+//   frontend upserts the content here. Either order is safe — the stub
+//   upsert only touches seller/price/display, and this upsert sets
+//   legacy_stub = FALSE. A sold row stays sold (a re-sync never
+//   resurrects it); any other row becomes active.
+//
+// GET  /api/listings  (public, no auth)
+//   Active listings, latest first, cap 50. Each feed row carries ONLY
+//   its first photo (one listing_media row) to keep the payload sane,
+//   plus a server-computed priceSig (the HMAC the buy flow needs —
+//   computed with the same lib.signListingPrice the sign endpoint uses,
+//   so a server listing is purchasable with the buy flow unchanged).
+//   Never returns demo listings or legacy stubs.
+// GET  /api/listings?id=<uuid>
+//   One listing with ALL its media (photos + video + diagnostic).
+//
+// Plan B: listings live in Postgres only. Without DATABASE_URL the
+// endpoint answers 500 server_not_configured.
+const lib = require('./payments/_lib.js');
+const db = require('./payments/_db.js');
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_STR = 200;
+const MAX_TEXT = 5000;
+const MAX_MEDIA_LEN = 3000000;
+const MAX_PHOTOS = 10;
+
+function isUuid(v) {
+  return typeof v === 'string' && UUID_RE.test(v.trim());
+}
+function cleanStr(v, max) {
+  if (typeof v !== 'string') return '';
+  const s = v.trim();
+  return s.length > max ? s.slice(0, max) : s;
+}
+function cleanOpt(v, max) {
+  if (v === null || v === undefined) return null;
+  const s = cleanStr(v, max);
+  return s === '' ? null : s;
+}
+
+function listingRowToFeed(row, photo, priceSig) {
+  return {
+    id: String(row.id),
+    sellerUid: String(row.seller_uid),
+    sellerName: row.seller_username || null,
+    title: row.title,
+    description: row.description || '',
+    category: row.category || null,
+    subcategory: row.subcategory || null,
+    brand: row.brand || null,
+    condition: row.condition,
+    pricePi: Number(row.price_pi),
+    displayPricePi: Number(row.display_price_pi),
+    defects: row.defects || '',
+    grade: row.grade || null,
+    hasVideo: !!row.has_video,
+    hasDiagnostic: !!row.has_diagnostic,
+    country: row.country || null,
+    city: row.city || null,
+    photo: photo || null,
+    photoCount: row.photo_count != null ? Number(row.photo_count) : 0,
+    status: row.status,
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
+    priceSig: priceSig || null,
+    priceSellerUid: String(row.seller_uid),
+  };
+}
+
+function computePriceSig(row) {
+  const apiKey = process.env.PI_API_KEY;
+  if (!apiKey) return null;
+  try {
+    return lib.signListingPrice(apiKey, 'listing', String(row.id), Number(row.display_price_pi), String(row.seller_uid));
+  } catch (_) {
+    return null;
+  }
+}
+
+async function handlePost(req, res, reqId) {
+  const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!accessToken) {
+    return lib.genericError(res, 401, 'missing_access_token', reqId);
+  }
+  const body = req.body || {};
+  const uuid = typeof body.uuid === 'string' ? body.uuid.trim() : '';
+  if (!isUuid(uuid)) {
+    return lib.genericError(res, 400, 'bad_listing_id', reqId);
+  }
+  const title = cleanStr(body.title, MAX_STR);
+  const pricePi = lib.round2(Number(body.pricePi));
+  if (!title || !(pricePi > 0) || pricePi > 10000) {
+    return lib.genericError(res, 400, 'bad_listing', reqId);
+  }
+  const condition = body.condition === 'new' ? 'new' : 'used';
+  const photos = Array.isArray(body.photos) ? body.photos : [];
+  if (photos.length > MAX_PHOTOS) {
+    return lib.genericError(res, 400, 'too_many_photos', reqId);
+  }
+  for (const p of photos) {
+    if (typeof p !== 'string' || p.length > MAX_MEDIA_LEN) {
+      return lib.genericError(res, 400, 'bad_photo', reqId);
+    }
+  }
+  const videoUrl = typeof body.videoUrl === 'string' && body.videoUrl ? body.videoUrl : null;
+  const diagnosticUrl = typeof body.diagnosticUrl === 'string' && body.diagnosticUrl ? body.diagnosticUrl : null;
+  if ((videoUrl && videoUrl.length > MAX_MEDIA_LEN) || (diagnosticUrl && diagnosticUrl.length > MAX_MEDIA_LEN)) {
+    return lib.genericError(res, 400, 'bad_media', reqId);
+  }
+  const me = await lib.piGetMe(accessToken);
+  if (!me) {
+    return lib.genericError(res, 401, 'invalid_access_token', reqId);
+  }
+  const sellerUid = typeof body.sellerUid === 'string' ? body.sellerUid.trim() : '';
+  if (sellerUid !== String(me.uid)) {
+    return lib.genericError(res, 403, 'not_a_party', reqId);
+  }
+  const displayPrice = lib.round2(pricePi * 1.05);
+  const description = cleanStr(body.description, MAX_TEXT);
+  const defects = cleanStr(body.defects, MAX_TEXT);
+  const category = cleanStr(body.category, MAX_STR) || null;
+  const subcategory = cleanOpt(body.subcategory, MAX_STR);
+  const brand = cleanOpt(body.brand, MAX_STR);
+  const grade = cleanOpt(body.grade, 20);
+  const country = cleanOpt(body.country, MAX_STR);
+  const city = cleanOpt(body.city, MAX_STR);
+  const hasVideo = body.hasVideo === true;
+  const hasDiagnostic = body.hasDiagnostic === true;
+  let result;
+  try {
+    result = await db.withTx(async (tx) => {
+      await lib.dbUpsertUser(me.uid, me.username || null);
+      const existing = await tx.queryOne(
+        'SELECT seller_uid, status FROM listings WHERE id = $1',
+        [uuid]);
+      if (existing && String(existing.seller_uid) !== String(me.uid)) {
+        return { error: [403, 'not_a_party'] };
+      }
+      const row = await tx.queryOne(
+        'INSERT INTO listings (id, seller_uid, title, description, category, subcategory, brand, condition, price_pi, display_price_pi, defects, grade, has_video, has_diagnostic, country, city, status, is_demo, legacy_stub, network, photo_count) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, FALSE, FALSE, $18, $19) ' +
+        'ON CONFLICT (id) DO UPDATE SET seller_uid = EXCLUDED.seller_uid, title = EXCLUDED.title, description = EXCLUDED.description, ' +
+        'category = EXCLUDED.category, subcategory = EXCLUDED.subcategory, brand = EXCLUDED.brand, condition = EXCLUDED.condition, ' +
+        'price_pi = EXCLUDED.price_pi, display_price_pi = EXCLUDED.display_price_pi, defects = EXCLUDED.defects, grade = EXCLUDED.grade, ' +
+        'has_video = EXCLUDED.has_video, has_diagnostic = EXCLUDED.has_diagnostic, country = EXCLUDED.country, city = EXCLUDED.city, ' +
+        'legacy_stub = FALSE, photo_count = EXCLUDED.photo_count, ' +
+        "status = CASE WHEN listings.status = 'sold' THEN 'sold' ELSE 'active' END, updated_at = now() " +
+        'RETURNING id, status',
+        [uuid, String(me.uid), title, description, category, subcategory, brand, condition, pricePi, displayPrice,
+         defects, grade, hasVideo, hasDiagnostic, country, city, 'active', db.network(), photos.length]);
+      await tx.query('DELETE FROM listing_media WHERE listing_id = $1', [uuid]);
+      for (const p of photos) {
+        await tx.query(
+          'INSERT INTO listing_media (listing_id, kind, storage_ref, uploaded_by_uid) VALUES ($1, $2, $3, $4)',
+          [uuid, 'photo', p, String(me.uid)]);
+      }
+      if (videoUrl) {
+        await tx.query(
+          'INSERT INTO listing_media (listing_id, kind, storage_ref, uploaded_by_uid) VALUES ($1, $2, $3, $4)',
+          [uuid, 'video', videoUrl, String(me.uid)]);
+      }
+      if (diagnosticUrl) {
+        await tx.query(
+          'INSERT INTO listing_media (listing_id, kind, storage_ref, uploaded_by_uid) VALUES ($1, $2, $3, $4)',
+          [uuid, 'diagnostic', diagnosticUrl, String(me.uid)]);
+      }
+      return { row: row };
+    });
+  } catch (err) {
+    try { console.error('listings error [' + reqId + ']:', String((err && err.message) || err)); } catch (e) {}
+    return lib.genericError(res, 500, 'server_error', reqId);
+  }
+  if (result.error) {
+    return lib.genericError(res, result.error[0], result.error[1], reqId);
+  }
+  return res.status(200).json({
+    ok: true,
+    id: uuid,
+    status: result.row.status,
+    photoCount: photos.length,
+    requestId: reqId,
+  });
+}
+
+async function handleGetFeed(req, res, reqId) {
+  const rows = await db.query(
+    'SELECT l.*, u.pi_username AS seller_username, ' +
+    '(SELECT m.storage_ref FROM listing_media m WHERE m.listing_id = l.id AND m.kind = $1 ORDER BY m.created_at ASC LIMIT 1) AS photo ' +
+    'FROM listings l LEFT JOIN users u ON u.pi_uid = l.seller_uid ' +
+    "WHERE l.status = 'active' AND l.is_demo = FALSE AND l.legacy_stub = FALSE " +
+    'ORDER BY l.created_at DESC LIMIT 50',
+    ['photo']);
+  const out = rows.map((r) => listingRowToFeed(r, r.photo, computePriceSig(r)));
+  return res.status(200).json({ ok: true, listings: out, requestId: reqId });
+}
+
+async function handleGetOne(req, res, reqId) {
+  const id = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+  if (!isUuid(id)) {
+    return lib.genericError(res, 400, 'bad_listing_id', reqId);
+  }
+  const row = await db.queryOne(
+    'SELECT l.*, u.pi_username AS seller_username FROM listings l ' +
+    'LEFT JOIN users u ON u.pi_uid = l.seller_uid WHERE l.id = $1',
+    [id]);
+  if (!row || row.status !== 'active' || row.is_demo || row.legacy_stub) {
+    return lib.genericError(res, 404, 'listing_not_found', reqId);
+  }
+  const media = await db.query(
+    'SELECT kind, storage_ref FROM listing_media WHERE listing_id = $1 ORDER BY created_at ASC',
+    [id]);
+  const firstPhoto = (media.filter((m) => m.kind === 'photo')[0] || {}).storage_ref || null;
+  const out = listingRowToFeed(row, firstPhoto, computePriceSig(row));
+  out.media = media.map((m) => ({ kind: m.kind, ref: m.storage_ref }));
+  return res.status(200).json({ ok: true, listing: out, requestId: reqId });
+}
+
+module.exports = async (req, res) => {
+  if (lib.applyCors(req, res)) return;
+  const reqId = lib.newRequestId();
+  if (!lib.dbEnabled()) {
+    return lib.genericError(res, 500, 'server_not_configured', reqId);
+  }
+  // F5: rate limiting (per endpoint + client IP; 429 + Retry-After).
+  if (await lib.checkRateLimit(req, res, 'listings')) return;
+  try {
+    if (req.method === 'POST') {
+      return handlePost(req, res, reqId);
+    }
+    if (req.method === 'GET') {
+      const q = req.query || {};
+      if (q.id) return handleGetOne(req, res, reqId);
+      return handleGetFeed(req, res, reqId);
+    }
+    return lib.genericError(res, 405, 'method_not_allowed', reqId);
+  } catch (err) {
+    try { console.error('listings error [' + reqId + ']:', String((err && err.message) || err)); } catch (e) {}
+    return lib.genericError(res, 500, 'server_error', reqId);
+  }
+};
