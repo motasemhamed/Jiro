@@ -39,7 +39,13 @@ module.exports = async (req, res) => {
     // the warm instance's memory — a cold start used to lose them.
     // F9 (C8): cap the recovery list at 200 payments — an unbounded
     // list is a slow, heavy response for a long-lived account.
-    const ids = (await lib.listMyCompletedPaymentIds(me.uid)).slice(0, 200);
+    // Plan B seed: a test payment is not a real Pi payment — the
+    // seeded order reaches the phone through GET /api/orders (full
+    // amounts), so it must never be "recovered" here as a stub order
+    // (no seller, no listing, no payout — the confirm flow cannot
+    // work from a stub).
+    const ids = (await lib.listMyCompletedPaymentIds(me.uid))
+      .filter((id) => !lib.isTestPaymentId(id)).slice(0, 200);
     const list = [];
     for (const id of ids) {
       const v = await lib.getCompletedRecord(id);

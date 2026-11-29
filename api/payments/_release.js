@@ -43,6 +43,14 @@
 // no original escrow); the finalize rewrites it to the A2U payment's own
 // Pi identifier. The ledger cap does not apply (the admin-only endpoint
 // caps the amount per call instead).
+//
+// Plan B seed (test orders, 2026-11-29): an order whose pi_payment_id
+// starts 'test-seed:' has no Pi payment behind it. executeDbPayout
+// still claims + finalizes it (transition + escrow event + payout
+// row), but Step 2 is a DRY RUN — payViaPi is never called, the result
+// carries dryRun:true, and the row is marked migrated_from='test-seed'
+// so the ledger function excludes it. selectDueOrders never picks a
+// test order up, so the cron never releases one.
 'use strict';
 
 const crypto = require('crypto');
@@ -57,6 +65,13 @@ const TIME_BUDGET_MS = 8000; // stop starting new orders after 8s of a 10s budge
 // Runs inside withTx so FOR UPDATE SKIP LOCKED applies. The locks are held
 // only for the selection transaction; the real guard against two runs
 // paying the same order is the claim in executeDbPayout + idempotency.
+// Plan B seed: TEST orders are EXCLUDED here — the cron never releases
+// them. A test order is released only when the owner taps confirm in the
+// UI (a dry run through the same executeDbPayout routine), so the
+// 5-day sweep's real-money path never touches test data. (Even if a
+// test order ever reached the routine, the dry-run branch below would
+// still move no Pi — the exclusion is the explicit decision, the
+// dry run is the backstop.)
 async function selectDueOrders(tx, networkName, limit) {
   return tx.query(
     `SELECT id, server_order_id, seller_uid, amount_seller_pi,
@@ -65,6 +80,7 @@ async function selectDueOrders(tx, networkName, limit) {
       WHERE status = 'delivered'
         AND network = $1
         AND release_at <= now()
+        AND pi_payment_id NOT LIKE 'test-seed:%'
         AND NOT EXISTS (
           SELECT 1 FROM disputes
            WHERE order_id = orders.id AND status = 'open')
@@ -282,12 +298,13 @@ async function executeDbPayout(opts) {
         listingId: listingId,
       } : { kind: kind });
       const inserted = await tx.query(
-        'INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid, idempotency_key, status, attempt_id, network) ' +
-        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id',
+        'INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid, idempotency_key, status, attempt_id, network, migrated_from) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id',
         [
           order ? order.id : null,
           order ? order.pi_payment_id : ('a2u-pending:' + attemptId),
           kind, amount, recipientUid, idemKey, 'processing', attemptId, network,
+          order && lib.isTestOrder(order) ? 'test-seed' : null,
         ]
       );
       return {
@@ -315,17 +332,30 @@ async function executeDbPayout(opts) {
     origPaymentId: claim.order ? claim.order.pi_payment_id : null,
     listingId: listingId, orderId: claim.order ? claim.order.id : null,
   };
+  // Plan B seed (test orders): NO Pi payment exists behind this order,
+  // so there is nothing to pay out — and paying the 95 Pi seller share
+  // from the app wallet for a test would drain it (95 out with no
+  // 105.6 in). A test payout is a DRY RUN: payViaPi is NEVER called
+  // (no paymentId, no txid), the order still transitions and the
+  // payout decision is still recorded (status 'completed', result
+  // dryRun:true, migrated_from='test-seed' at claim time so the ledger
+  // function excludes it). The finalize below runs unchanged.
+  const isTest = claim.order && lib.isTestOrder(claim.order);
   let paid;
-  try {
-    paid = await payFn(paySpec);
-  } catch (payErr) {
-    await db.withTx(async (tx) => {
-      await tx.query(
-        "UPDATE payouts SET status = 'failed' WHERE id = $1 AND status = 'processing'",
-        [claim.payoutId]
-      );
-    });
-    return { outcome: 'failed', reason: (payErr && payErr.message) || 'pi_payment_failed' };
+  if (isTest) {
+    paid = { paymentId: null, txid: null, dryRun: true };
+  } else {
+    try {
+      paid = await payFn(paySpec);
+    } catch (payErr) {
+      await db.withTx(async (tx) => {
+        await tx.query(
+          "UPDATE payouts SET status = 'failed' WHERE id = $1 AND status = 'processing'",
+          [claim.payoutId]
+        );
+      });
+      return { outcome: 'failed', reason: (payErr && payErr.message) || 'pi_payment_failed' };
+    }
   }
 
   // Step 3 — finalize: mark the payout completed + transition the order +
@@ -341,6 +371,10 @@ async function executeDbPayout(opts) {
     memo: claim.memo,
     attemptId: claim.attemptId,
   };
+  if (isTest) {
+    result.dryRun = true;
+    result.test = true;
+  }
   try {
     await db.withTx(async (tx) => {
       const updated = await tx.query(

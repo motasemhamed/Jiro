@@ -1,0 +1,857 @@
+// Jiro — F11 AI-assisted arbitration (Plan B backend).
+// api/payments/_ai.js — provider + stepped job engine.
+//
+// PROVIDER BOUNDARY: this file is the ONLY place that knows Gemini.
+// To swap providers later, replace `callGemini` + the three prompt
+// builders below; everything else (job state machine, guards, DB writes)
+// is provider-agnostic. The core logic has NO billing in it at all.
+//
+// Provider: Google Gemini, FREE tier (Google AI Studio free key, $0, no
+// credit card). Model pinned: gemini-3.8-flash (verified current
+// 2026-11-29; gemini-2.5-flash was retired 1 Dec 2026 — do NOT pin it).
+// Env vars: AI_API_KEY (the free key the owner creates himself),
+// AI_MODEL (optional override, defaults to gemini-3.8-flash),
+// AI_PROVIDER (optional, defaults to 'gemini'; only 'gemini' is
+// implemented — any other value makes aiConfigured() false).
+// The $5/month budget cap was DROPPED by owner decision 2026-11-29:
+// the free tier costs $0, so there is nothing to cap.
+//
+// FREE-TIER GUARD (no billing — this is a quota guard, not a budget):
+// Google no longer publishes fixed free-tier numbers; the exact limits
+// for the owner's project are shown in AI Studio and are not guaranteed.
+// A reading of one free project in Oct 2026 showed gemini-3.8-flash at
+// 5 requests/min, 250,000 input tokens/min, 20 requests/day (reset at
+// midnight Pacific). Jiro's volume is a few disputes a month, so the
+// guard below is generous for real use and only stops runaway loops:
+//   * max 4 AI runs started per rolling 24h (4 runs x 3 calls = 12
+//     calls, leaving headroom for retries inside the 20/day quota).
+//   * min 12s between provider calls inside one run (stays under 5 RPM).
+//   * max 2 attempts per step, max 6 provider calls per run.
+// A 429 from Google is NOT fatal: the step stays pending and the next
+// poll / cron sweep retries it (up to the per-step attempt limit). The
+// dispute itself is NEVER blocked by the AI — human review is always
+// available, and the 72h dispute deadline is never touched by this file.
+//
+// SECURITY: this module never imports payout code, never reads
+// APP_WALLET_SEED, never calls /api/payments/release, and never sends
+// personal data to the provider (no names, Pi UIDs, national IDs, phones,
+// addresses, payment ids, wallet addresses, or tracking numbers —
+// tracking state only). The AI recommendation is advisory only: the
+// owner's decision buttons remain the ONLY payout path.
+//
+// Stepped job (F8 pattern): 4 steps, each in its own 10s Hobby budget —
+//   prepare -> analyze_seller -> analyze_buyer -> compare.
+// startAiRun() only CREATES the run (fast, < 2s, no provider call).
+// advanceAiRun() executes AT MOST one step per call; the admin page polls
+// ai-status and the 15-min cron sweeper advances stuck runs. A run that
+// is still 'running' after 10 min without a poll is picked up by the
+// sweeper (see sweepStuckRuns).
+'use strict';
+
+const db = require('./_db');
+const lib = require('./_lib');
+
+// --- provider config -------------------------------------------------------
+const AI_PROVIDER = String(process.env.AI_PROVIDER || 'gemini').trim().toLowerCase();
+const AI_MODEL = process.env.AI_MODEL || 'gemini-3.8-flash';
+const AI_API_KEY = process.env.AI_API_KEY || '';
+// Free-tier guard knobs (env-overridable so the owner can adapt if Google
+// changes the per-project limits; defaults are the conservative values
+// for the free tier as read in Oct 2026 — see the header comment).
+const AI_MAX_RUNS_PER_DAY = Math.max(1, Number(process.env.AI_MAX_RUNS_PER_DAY || 4) || 4);
+const AI_MIN_CALL_GAP_MS = Math.max(0, Number(process.env.AI_MIN_CALL_GAP_MS || 12000) || 0);
+
+const AI_STEPS = ['prepare', 'analyze_seller', 'analyze_buyer', 'compare'];
+const AI_CALL_TIMEOUT_MS = 8000;      // per provider call (design §5.3)
+// AI_MIN_CALL_GAP_MS + AI_MAX_RUNS_PER_DAY are set above (env-overridable).
+const AI_MAX_CALLS_PER_RUN = 6;       // 3 steps x 2 attempts
+const AI_MAX_ATTEMPTS_PER_STEP = 2;   // initial + 1 retry
+const AI_STUCK_MINUTES = 10;          // cron sweeps runs idle longer than this
+const MAX_IMAGES_PER_CALL = 6;        // compare step (design §2.1)
+const MAX_VIDEO_SECONDS = 60;         // design §2.1 (dispute videos are 10-15s)
+const MAX_REF_CHARS = 6000000;        // skip one evidence item above ~4.5 MB
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CHECK_IDS = ['item_identity', 'declared_defects', 'undeclared_damage', 'condition_match', 'packaging', 'diagnostic_match'];
+
+function aiError(code, status) {
+  const e = new Error(code);
+  e.code = code;
+  e.status = status || 400;
+  return e;
+}
+
+function aiConfigured() {
+  if (AI_PROVIDER !== 'gemini') return { ok: false, reason: 'ai_provider_unsupported' };
+  if (!AI_API_KEY) return { ok: false, reason: 'ai_not_configured' };
+  return { ok: true, model: AI_MODEL };
+}
+
+// --- evidence loading (reads only; no personal data leaves this file) -----
+async function loadEvidence(dbArg, disputeId) {
+  const dispute = await dbArg.queryOne('SELECT * FROM disputes WHERE id = $1', [disputeId]);
+  if (!dispute) return null;
+  const order = await dbArg.queryOne('SELECT * FROM orders WHERE id = $1', [dispute.order_id]);
+  const listing = order ? await dbArg.queryOne('SELECT * FROM listings WHERE id = $1', [order.listing_id]) : null;
+  const listingMedia = listing
+    ? await dbArg.query('SELECT * FROM listing_media WHERE listing_id = $1 ORDER BY created_at', [listing.id])
+    : [];
+  const disputeEvidence = await dbArg.query(
+    'SELECT * FROM dispute_evidence WHERE dispute_id = $1 ORDER BY created_at', [disputeId]);
+  const receiptEvidence = order
+    ? await dbArg.query('SELECT * FROM order_receipt_evidence WHERE order_id = $1 ORDER BY created_at', [order.id])
+    : [];
+  const extensions = order
+    ? await dbArg.query("SELECT * FROM extension_requests WHERE order_id = $1 ORDER BY created_at", [order.id])
+    : [];
+  return { dispute, order, listing, listingMedia, disputeEvidence, receiptEvidence, extensions };
+}
+
+function evidenceCount(ev) {
+  return ev.listingMedia.length + ev.disputeEvidence.length + ev.receiptEvidence.length;
+}
+
+// Refs label evidence items for the prompts and for the per-item notes
+// shown to the arbitrator (e.g. 'dispute_photo_2'). The ref is stable
+// inside one run; the row id behind it is kept in summary.evidenceMap.
+function parseDataUrl(ref) {
+  if (typeof ref !== 'string') return null;
+  const m = ref.match(/^data:([^;,]+)(;base64)?,(.*)$/);
+  if (!m || !m[3]) return null;
+  return { mime: m[1], b64: m[3] };
+}
+
+function mediaPart(ref) {
+  const p = parseDataUrl(ref);
+  if (!p) return null;
+  if (ref.length > MAX_REF_CHARS) return null;
+  return { inlineData: { mimeType: p.mime, data: p.b64 } };
+}
+
+function isVideoRef(ref) {
+  const p = parseDataUrl(ref);
+  return !!p && p.mime.indexOf('video/') === 0;
+}
+
+function isImageRef(ref) {
+  const p = parseDataUrl(ref);
+  return !!p && p.mime.indexOf('image/') === 0;
+}
+
+// --- Gemini client (THE provider boundary: only this function calls Google) ---
+async function callGemini(opts) {
+  const model = opts.model || AI_MODEL;
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
+    encodeURIComponent(model) + ':generateContent';
+  const body = {
+    contents: [{ role: 'user', parts: opts.parts }],
+    systemInstruction: { parts: [{ text: opts.systemText }] },
+    generationConfig: { temperature: 0.2 },
+  };
+  if (opts.jsonSchema) {
+    body.generationConfig.responseMimeType = 'application/json';
+    body.generationConfig.responseSchema = opts.jsonSchema;
+  }
+  const doFetch = function () {
+    return fetch(url + '?key=' + encodeURIComponent(AI_API_KEY), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  };
+  let res;
+  try {
+    res = await lib.withTimeout(doFetch(), AI_CALL_TIMEOUT_MS, 'gemini');
+  } catch (err) {
+    if (err && err.code === 'pi_timeout') throw aiError('provider_timeout', 502);
+    throw aiError('provider_error', 502);
+  }
+  if (!res) throw aiError('provider_error', 502);
+  if (res.status === 429) throw aiError('provider_rate_limited', 429);
+  if (res.status === 400 || res.status === 403) {
+    // Wrong key, disabled API, or a bad request: retrying will not help.
+    // Fail the step (not the dispute) so the admin sees a clear error.
+    throw aiError('provider_error', 502);
+  }
+  if (!res.ok) throw aiError('provider_error', 502);
+  let data;
+  try { data = await res.json(); } catch (e) { throw aiError('provider_bad_json', 502); }
+  const cand = data && data.candidates && data.candidates[0];
+  const parts = cand && cand.content && cand.content.parts;
+  const text = parts && parts.map(function (p) { return p.text || ''; }).join('');
+  if (!text) throw aiError('provider_bad_json', 502);
+  if (!opts.jsonSchema) return { text: text };
+  let json;
+  try { json = JSON.parse(text); } catch (e) { throw aiError('provider_bad_json', 502); }
+  return { text: text, json: json };
+}
+
+// --- prompt builders (provider-shaped text; no personal data) -------------
+const SYSTEM_EVIDENCE =
+  'You are an impartial evidence comparer for a marketplace dispute. ' +
+  'Compare ONLY the evidence provided in this call. Never invent facts ' +
+  'you cannot see. If a photo or video is unclear, say so — do not guess. ' +
+  'Answer in JSON only, following the requested schema. Write any Arabic ' +
+  'text in clear Modern Standard Arabic and any English text in plain English.';
+
+function analyzeSchema() {
+  return {
+    type: 'OBJECT',
+    properties: {
+      items: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            ref: { type: 'STRING' },
+            what_it_shows_ar: { type: 'STRING' },
+            what_it_shows_en: { type: 'STRING' },
+            matches_claim: { type: 'STRING', enum: ['yes', 'no', 'unclear'] },
+            quality: { type: 'STRING', enum: ['clear', 'blurry', 'too_dark', 'too_small', 'unreadable'] },
+            note_ar: { type: 'STRING' },
+            note_en: { type: 'STRING' },
+          },
+          required: ['ref', 'what_it_shows_ar', 'what_it_shows_en', 'matches_claim', 'quality', 'note_ar', 'note_en'],
+        },
+      },
+      summary_ar: { type: 'STRING' },
+      summary_en: { type: 'STRING' },
+    },
+    required: ['items', 'summary_ar', 'summary_en'],
+  };
+}
+
+function compareSchema() {
+  return {
+    type: 'OBJECT',
+    properties: {
+      recommendation: { type: 'STRING', enum: ['release', 'refund', 'partial', 'unclear'] },
+      confidence: { type: 'NUMBER' },
+      release_pi: { type: 'NUMBER' },
+      refund_pi: { type: 'NUMBER' },
+      verdict_reason_ar: { type: 'STRING' },
+      verdict_reason_en: { type: 'STRING' },
+      checks: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            id: { type: 'STRING' },
+            result: { type: 'STRING', enum: ['match', 'mismatch', 'unclear', 'not_checked'] },
+            note_ar: { type: 'STRING' },
+            note_en: { type: 'STRING' },
+          },
+          required: ['id', 'result', 'note_ar', 'note_en'],
+        },
+      },
+      discrepancies: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            severity: { type: 'STRING', enum: ['high', 'medium', 'low'] },
+            text_ar: { type: 'STRING' },
+            text_en: { type: 'STRING' },
+            evidence_refs: { type: 'ARRAY', items: { type: 'STRING' } },
+          },
+          required: ['severity', 'text_ar', 'text_en'],
+        },
+      },
+      limitations: { type: 'ARRAY', items: { type: 'STRING' } },
+    },
+    required: ['recommendation', 'confidence', 'release_pi', 'refund_pi',
+      'verdict_reason_ar', 'verdict_reason_en', 'checks', 'discrepancies', 'limitations'],
+  };
+}
+
+function buildSellerPrompt(ev) {
+  const l = ev.listing || {};
+  const text =
+    'LISTING (what the seller claimed when publishing):\n' +
+    'Title: ' + (l.title || '') + '\n' +
+    'Category: ' + (l.category || '') + '\n' +
+    'Condition: ' + (l.condition || '') + '\n' +
+    'Declared defects: ' + (l.defects || l.description || '') + '\n' +
+    'Price: ' + (l.price_pi != null ? String(l.price_pi) : '') + ' Pi\n\n' +
+    'EVIDENCE BELOW: the seller\'s listing photos, listing video and ' +
+    'diagnostic image (if any). For EACH item, in order, describe what it ' +
+    'actually shows, whether it matches the listing claims above, and its ' +
+    'quality. Use the ref labels exactly as given (listing_photo_1, ' +
+    'listing_photo_2, listing_video, listing_diag).';
+  return text;
+}
+
+function buildBuyerPrompt(ev) {
+  const d = ev.dispute;
+  const hasReceipt = ev.receiptEvidence.length > 0;
+  const text =
+    'DISPUTE (what the buyer claims):\n' +
+    'Reason: ' + (d.reason || '') + '\n' +
+    'Description: ' + (d.description || '') + '\n\n' +
+    'EVIDENCE BELOW: the buyer\'s dispute photos and dispute video, plus ' +
+    (hasReceipt
+      ? 'the buyer\'s receipt (unboxing) photos/video.'
+      : 'NO receipt (unboxing) evidence — the buyer confirmed receipt with ' +
+        'a button tap, which is allowed. A missing unboxing video is NOT ' +
+        'evidence against the buyer; it is only a limitation of this ' +
+        'comparison, and you must say so in the summary.') + '\n\n' +
+    'For EACH item, in order, describe what it actually shows, whether it ' +
+    'supports the buyer\'s claim above, and its quality. Use the ref ' +
+    'labels exactly as given (dispute_photo_1, dispute_photo_2, ' +
+    'dispute_video, dispute_diag, receipt_photo_1, receipt_video).';
+  return text;
+}
+
+function buildComparePrompt(ev, sellerAnalysis, buyerAnalysis, totalPi, sellerPi) {
+  const l = ev.listing || {};
+  const d = ev.dispute;
+  const ext = (ev.extensions || []).map(function (x) {
+    return '- ' + String(x.days) + ' days, reason: ' + (x.reason || '') +
+      ', status: ' + (x.status || '');
+  }).join('\n');
+  return 'COMPARE the two analyses below and decide the dispute.\n\n' +
+    'ORDER FACTS (do not re-decide them, use them as bounds):\n' +
+    'Item: ' + (l.title || '') + ' (' + (l.category || '') + ', condition ' +
+    (l.condition || '') + ', declared defects: ' + (l.defects || l.description || '') + ')\n' +
+    'Total paid by buyer: ' + totalPi + ' Pi. Seller share: ' + sellerPi + ' Pi.\n' +
+    'Tracking state: ' + (ev.order && ev.order.tracking_carrier ? 'shipped by ' + ev.order.tracking_carrier : 'no carrier recorded') + '.\n' +
+    'Dispute reason: ' + (d.reason || '') + '. Buyer description: ' + (d.description || '') + '.\n' +
+    (ext ? 'Extension history:\n' + ext + '\n' : 'No extension requests.\n') +
+    '\nSELLER ANALYSIS (from the listing evidence):\n' +
+    JSON.stringify(sellerAnalysis) + '\n\n' +
+    'BUYER ANALYSIS (from the dispute + receipt evidence):\n' +
+    JSON.stringify(buyerAnalysis) + '\n\n' +
+    'KEY IMAGES BELOW (a small selection of both sides — use them only to ' +
+    'confirm or correct the two analyses above).\n\n' +
+    'DECIDE: recommendation release (pay the seller the seller share), ' +
+    'refund (return the total to the buyer), partial (split: give ' +
+    'release_pi to the seller and refund_pi to the buyer), or unclear ' +
+    '(the evidence does not decide it — then set confidence below 0.5 ' +
+    'and release_pi/refund_pi to 0). Amounts must stay inside the bounds: ' +
+    'release_pi at most ' + sellerPi + ', refund_pi at most ' + totalPi + ', ' +
+    'and release_pi + refund_pi at most ' + totalPi + '. ' +
+    'confidence is 0..1 (below 0.5 = low, 0.5..0.75 = medium, above 0.75 = high). ' +
+    'checks must cover the six fixed ids: ' + CHECK_IDS.join(', ') + '. ' +
+    'limitations must list every real limitation (missing unboxing video, ' +
+    'unclear photos, video longer than ' + MAX_VIDEO_SECONDS + 's clipped, ' +
+    'items you could not read).';
+}
+
+// --- analysis validation ---------------------------------------------------
+function validAnalysis(json) {
+  if (!json || typeof json !== 'object') return null;
+  if (!Array.isArray(json.items)) return null;
+  const items = json.items.filter(function (it) {
+    return it && typeof it.ref === 'string';
+  }).map(function (it) {
+    return {
+      ref: String(it.ref),
+      what_it_shows_ar: String(it.what_it_shows_ar || ''),
+      what_it_shows_en: String(it.what_it_shows_en || ''),
+      matches_claim: (it.matches_claim === 'yes' || it.matches_claim === 'no') ? it.matches_claim : 'unclear',
+      quality: ['clear', 'blurry', 'too_dark', 'too_small', 'unreadable'].indexOf(it.quality) >= 0 ? it.quality : 'unclear',
+      note_ar: String(it.note_ar || ''),
+      note_en: String(it.note_en || ''),
+    };
+  });
+  return {
+    items: items,
+    summary_ar: String(json.summary_ar || ''),
+    summary_en: String(json.summary_en || ''),
+  };
+}
+
+function validComparison(json, totalPi, sellerPi) {
+  if (!json || typeof json !== 'object') return null;
+  const rec = json.recommendation;
+  if (rec !== 'release' && rec !== 'refund' && rec !== 'partial' && rec !== 'unclear') return null;
+  let conf = Number(json.confidence);
+  if (!isFinite(conf)) return null;
+  conf = Math.max(0, Math.min(1, conf));
+  let rel = Number(json.release_pi);
+  let ref = Number(json.refund_pi);
+  if (!isFinite(rel) || !isFinite(ref) || rel < 0 || ref < 0) return null;
+  if (rec === 'unclear') { rel = 0; ref = 0; }
+  if (rel > sellerPi + 0.01 || ref > totalPi + 0.01 || rel + ref > totalPi + 0.01) return null;
+  if (!Array.isArray(json.checks)) return null;
+  const checks = CHECK_IDS.map(function (id) {
+    const c = json.checks.filter(function (x) { return x && x.id === id; })[0] || {};
+    return {
+      id: id,
+      result: ['match', 'mismatch', 'unclear'].indexOf(c.result) >= 0 ? c.result : 'not_checked',
+      note_ar: String(c.note_ar || ''),
+      note_en: String(c.note_en || ''),
+    };
+  });
+  const discrepancies = Array.isArray(json.discrepancies) ? json.discrepancies.filter(function (x) {
+    return x && typeof x.text_ar === 'string';
+  }).map(function (x) {
+    return {
+      severity: ['high', 'medium', 'low'].indexOf(x.severity) >= 0 ? x.severity : 'low',
+      text_ar: String(x.text_ar || ''),
+      text_en: String(x.text_en || ''),
+      evidence_refs: Array.isArray(x.evidence_refs) ? x.evidence_refs.map(String) : [],
+    };
+  }) : [];
+  return {
+    recommendation: rec,
+    confidence: conf,
+    confidence_label: conf < 0.5 ? 'low' : (conf <= 0.75 ? 'medium' : 'high'),
+    release_pi: Math.round(rel * 100) / 100,
+    refund_pi: Math.round(ref * 100) / 100,
+    verdict_reason_ar: String(json.verdict_reason_ar || ''),
+    verdict_reason_en: String(json.verdict_reason_en || ''),
+    checks: checks,
+    discrepancies: discrepancies,
+    limitations: Array.isArray(json.limitations) ? json.limitations.map(String) : [],
+  };
+}
+
+// --- run state ---------------------------------------------------------------
+function newRunSummary(evidenceVersion, forced) {
+  return {
+    step: 'prepare',
+    stepAttempts: 0,
+    calls: 0,
+    lastCallAt: 0,
+    evidenceVersion: evidenceVersion,
+    forced: !!forced,
+    manifest: null,
+    sellerAnalysis: null,
+    buyerAnalysis: null,
+    evidenceMap: {},
+    recommendation: null,
+    error: null,
+  };
+}
+
+function runId() {
+  return 'ai-' + Date.now().toString(36) + '-' +
+    Math.random().toString(36).slice(2, 10);
+}
+
+function publicState(run, dispute, stale) {
+  const s = run.summary || {};
+  const rec = s.recommendation || null;
+  const st = {
+    ok: true,
+    runId: run.run_id,
+    status: run.status,
+    step: s.step || 'prepare',
+    stepIndex: Math.max(0, AI_STEPS.indexOf(s.step || 'prepare')),
+    stepsTotal: AI_STEPS.length,
+    evidenceVersion: s.evidenceVersion || 0,
+    stale: !!stale,
+    model: run.model,
+    comparedAt: dispute.ai_compared_at || null,
+    error: s.error || dispute.ai_error || null,
+    retryAfterMs: s.retryAfterMs || 0,
+  };
+  if (rec) {
+    st.recommendation = rec.recommendation;
+    st.confidence = rec.confidence;
+    st.confidenceLabel = rec.confidence_label;
+    st.releasePi = rec.release_pi;
+    st.refundPi = rec.refund_pi;
+    st.reasonAr = rec.verdict_reason_ar;
+    st.reasonEn = rec.verdict_reason_en;
+    st.checks = rec.checks;
+    st.discrepancies = rec.discrepancies;
+    st.limitations = rec.limitations;
+  }
+  const notes = [];
+  [s.sellerAnalysis, s.buyerAnalysis].forEach(function (an) {
+    if (an && Array.isArray(an.items)) {
+      an.items.forEach(function (it) { notes.push(it); });
+    }
+  });
+  if (notes.length) st.itemNotes = notes;
+  return st;
+}
+
+async function latestRun(dbArg, disputeId) {
+  return dbArg.queryOne(
+    'SELECT * FROM ai_runs WHERE dispute_id = $1 ORDER BY created_at DESC LIMIT 1',
+    [disputeId]);
+}
+
+// --- start -------------------------------------------------------------------
+async function startAiRun(opts) {
+  const disputeId = opts.disputeId;
+  const force = !!opts.force;
+  if (!UUID_RE.test(String(disputeId || ''))) throw aiError('dispute_not_found', 404);
+  const cfg = aiConfigured();
+  if (!cfg.ok) throw aiError(cfg.reason, 422);
+  const ev = await loadEvidence(db, disputeId);
+  if (!ev) throw aiError('dispute_not_found', 404);
+  if (ev.dispute.status !== 'open') throw aiError('dispute_not_open', 409);
+  if (ev.disputeEvidence.length === 0) throw aiError('evidence_not_on_server', 422);
+  const version = evidenceCount(ev);
+  // Daily run cap (free-tier quota guard, rolling 24h).
+  const dayCount = await db.queryOne(
+    "SELECT count(*)::int AS n FROM ai_runs WHERE created_at >= now() - interval '24 hours'");
+  if (dayCount && dayCount.n >= AI_MAX_RUNS_PER_DAY) throw aiError('ai_rate_limited', 429);
+  // One completed run per evidence version (unless the admin forces a re-run).
+  const last = await latestRun(db, disputeId);
+  if (last && (last.status === 'ready' || last.status === 'unsure') &&
+      Number((last.summary || {}).evidenceVersion) === version && !force) {
+    const e = aiError('ai_already_run', 409);
+    e.existingRun = last;
+    throw e;
+  }
+  // A forced re-run is an explicit admin order: at most 2 extra attempts
+  // per dispute (1 initial run + 2 forced = ai_attempts < 3).
+  if (force && Number(ev.dispute.ai_attempts || 0) >= 3) {
+    throw aiError('ai_attempts_exceeded', 409);
+  }
+  const summary = newRunSummary(version, force);
+  const rid = runId();
+  const created = await db.withTx(async function (tx) {
+    const locked = await tx.queryOne('SELECT * FROM disputes WHERE id = $1 FOR UPDATE', [disputeId]);
+    if (!locked || locked.status !== 'open') throw aiError('dispute_not_open', 409);
+    const row = await tx.queryOne(
+      'INSERT INTO ai_runs (dispute_id, run_id, model, status, summary, cost_usd_estimate) ' +
+      'VALUES ($1, $2, $3, $4, $5, 0) RETURNING *',
+      [disputeId, rid, cfg.model, 'running', JSON.stringify(summary)]);
+    await tx.query(
+      'UPDATE disputes SET ai_status = $2, ai_evidence_version = $3, ' +
+      'ai_attempts = ai_attempts + 1, ai_error = NULL, updated_at = now() WHERE id = $1',
+      [disputeId, 'running', version]);
+    return row;
+  });
+  return publicState(created, ev.dispute, false);
+}
+
+// --- one step ------------------------------------------------------------------
+async function advanceAiRun(opts) {
+  const runIdValue = opts.runId;
+  const row0 = await db.queryOne('SELECT * FROM ai_runs WHERE run_id = $1', [runIdValue]);
+  if (!row0) throw aiError('ai_job_not_found', 404);
+  const run = row0;
+  const summary = run.summary || {};
+  if (run.status !== 'running') {
+    const d = await db.queryOne('SELECT * FROM disputes WHERE id = $1', [run.dispute_id]);
+    const ev0 = await loadEvidence(db, run.dispute_id);
+    return publicState(run, d || {}, ev0 ? evidenceCount(ev0) !== Number(summary.evidenceVersion) : false);
+  }
+  const step = summary.step || 'prepare';
+  const dispute = await db.queryOne('SELECT * FROM disputes WHERE id = $1', [run.dispute_id]);
+  if (!dispute) throw aiError('dispute_not_found', 404);
+  // The dispute closed while the run was in flight: cancel the run, never
+  // write a recommendation onto a decided dispute.
+  if (dispute.status !== 'open') {
+    await db.withTx(async function (tx) {
+      await tx.query("UPDATE ai_runs SET status = 'failed', summary = summary || $2::jsonb, updated_at = now() WHERE id = $1",
+        [run.id, JSON.stringify({ step: step, error: 'dispute_closed' })]);
+      await tx.query("UPDATE disputes SET ai_status = 'failed', ai_error = 'dispute_closed', updated_at = now() WHERE id = $1",
+        [run.dispute_id]);
+    });
+    const fresh = await db.queryOne('SELECT * FROM ai_runs WHERE id = $1', [run.id]);
+    return publicState(fresh, dispute, false);
+  }
+  if (Number(summary.stepAttempts || 0) >= AI_MAX_ATTEMPTS_PER_STEP) {
+    return failRun(run, dispute, 'step_failed_max_attempts');
+  }
+  const isProviderStep = step !== 'prepare';
+  if (isProviderStep) {
+    const gap = Date.now() - Number(summary.lastCallAt || 0);
+    if (gap < AI_MIN_CALL_GAP_MS) {
+      const st = publicState(run, dispute, false);
+      st.retryAfterMs = AI_MIN_CALL_GAP_MS - gap;
+      return st;
+    }
+    if (Number(summary.calls || 0) >= AI_MAX_CALLS_PER_RUN) {
+      return failRun(run, dispute, 'call_budget_exceeded');
+    }
+  }
+  const cfg = aiConfigured();
+  if (isProviderStep && !cfg.ok) {
+    return failRun(run, dispute, cfg.reason);
+  }
+
+  // Load everything the step needs BEFORE any provider call, outside a
+  // transaction (a provider call must never hold DB locks).
+  const ev = await loadEvidence(db, run.dispute_id);
+  if (!ev) throw aiError('dispute_not_found', 404);
+
+  try {
+    if (step === 'prepare') {
+      const manifest = {
+        sellerPhotos: ev.listingMedia.filter(function (m) { return m.kind === 'photo'; }).length,
+        sellerVideo: ev.listingMedia.some(function (m) { return m.kind === 'video'; }),
+        sellerDiag: ev.listingMedia.some(function (m) { return m.kind === 'diagnostic'; }),
+        disputePhotos: ev.disputeEvidence.filter(function (m) { return m.kind === 'photo'; }).length,
+        disputeVideo: ev.disputeEvidence.some(function (m) { return m.kind === 'video'; }),
+        disputeDiag: ev.disputeEvidence.some(function (m) { return m.kind === 'device_care'; }),
+        receiptPhotos: ev.receiptEvidence.filter(function (m) { return m.kind === 'photo'; }).length,
+        receiptVideo: ev.receiptEvidence.some(function (m) { return m.kind === 'video'; }),
+      };
+      if (manifest.disputePhotos === 0 && !manifest.disputeVideo) {
+        return failRun(run, dispute, 'evidence_not_on_server');
+      }
+      const evidenceMap = {};
+      ev.listingMedia.forEach(function (m, i) {
+        const n = ev.listingMedia.filter(function (x) { return x.kind === m.kind; }).indexOf(m) + 1;
+        evidenceMap[(m.kind === 'photo' ? 'listing_photo_' + n : m.kind === 'video' ? 'listing_video' : 'listing_diag')] = m.id;
+      });
+      ev.disputeEvidence.forEach(function (m) {
+        const n = ev.disputeEvidence.filter(function (x) { return x.kind === m.kind; }).indexOf(m) + 1;
+        evidenceMap[(m.kind === 'photo' ? 'dispute_photo_' + n : m.kind === 'video' ? 'dispute_video' : m.kind === 'device_care' ? 'dispute_diag' : 'dispute_text_' + n)] = m.id;
+      });
+      ev.receiptEvidence.forEach(function (m) {
+        const n = ev.receiptEvidence.filter(function (x) { return x.kind === m.kind; }).indexOf(m) + 1;
+        evidenceMap[(m.kind === 'photo' ? 'receipt_photo_' + n : m.kind === 'video' ? 'receipt_video' : 'receipt_diag')] = m.id;
+      });
+      const next = Object.assign({}, summary, {
+        step: 'analyze_seller', stepAttempts: 0, manifest: manifest,
+        evidenceMap: evidenceMap, error: null,
+      });
+      await saveRunStep(run, next);
+      const fresh = await db.queryOne('SELECT * FROM ai_runs WHERE id = $1', [run.id]);
+      return publicState(fresh, dispute, false);
+    }
+
+    if (step === 'analyze_seller') {
+      const parts = [{ text: buildSellerPrompt(ev) }];
+      const limitations = [];
+      ev.listingMedia.forEach(function (m, i) {
+        const n = ev.listingMedia.filter(function (x) { return x.kind === m.kind; }).indexOf(m) + 1;
+        const ref = m.kind === 'photo' ? 'listing_photo_' + n : m.kind === 'video' ? 'listing_video' : 'listing_diag';
+        const part = mediaPart(m.storage_ref);
+        if (!part) { limitations.push(ref + ': unreadable or too large, skipped'); return; }
+        parts.push({ text: '--- ' + ref + ' ---' });
+        parts.push(part);
+      });
+      const out = await callGemini({
+        model: run.model, systemText: SYSTEM_EVIDENCE,
+        parts: parts, jsonSchema: analyzeSchema(),
+      });
+      const analysis = validAnalysis(out.json);
+      if (!analysis) throw aiError('provider_bad_json', 502);
+      if (limitations.length) analysis.limitations = limitations;
+      const next = Object.assign({}, summary, {
+        step: 'analyze_buyer', stepAttempts: 0,
+        calls: Number(summary.calls || 0) + 1, lastCallAt: Date.now(),
+        sellerAnalysis: analysis, error: null,
+      });
+      await saveRunStep(run, next);
+      const fresh = await db.queryOne('SELECT * FROM ai_runs WHERE id = $1', [run.id]);
+      return publicState(fresh, dispute, false);
+    }
+
+    if (step === 'analyze_buyer') {
+      const parts = [{ text: buildBuyerPrompt(ev) }];
+      const limitations = [];
+      ev.disputeEvidence.concat(ev.receiptEvidence).forEach(function (m) {
+        const inDispute = ev.disputeEvidence.indexOf(m) >= 0;
+        const arr = inDispute ? ev.disputeEvidence : ev.receiptEvidence;
+        const n = arr.filter(function (x) { return x.kind === m.kind; }).indexOf(m) + 1;
+        const prefix = inDispute ? 'dispute' : 'receipt';
+        const ref = m.kind === 'photo' ? prefix + '_photo_' + n
+          : m.kind === 'video' ? prefix + '_video'
+          : prefix + '_diag';
+        const part = mediaPart(m.storage_ref);
+        if (!part) { limitations.push(ref + ': unreadable or too large, skipped'); return; }
+        parts.push({ text: '--- ' + ref + ' ---' });
+        parts.push(part);
+      });
+      const out = await callGemini({
+        model: run.model, systemText: SYSTEM_EVIDENCE,
+        parts: parts, jsonSchema: analyzeSchema(),
+      });
+      const analysis = validAnalysis(out.json);
+      if (!analysis) throw aiError('provider_bad_json', 502);
+      if (limitations.length) analysis.limitations = limitations;
+      const next = Object.assign({}, summary, {
+        step: 'compare', stepAttempts: 0,
+        calls: Number(summary.calls || 0) + 1, lastCallAt: Date.now(),
+        buyerAnalysis: analysis, error: null,
+      });
+      await saveRunStep(run, next);
+      const fresh = await db.queryOne('SELECT * FROM ai_runs WHERE id = $1', [run.id]);
+      return publicState(fresh, dispute, false);
+    }
+
+    if (step === 'compare') {
+      const totalPi = Number(ev.order.amount_total_pi);
+      const sellerPi = Number(ev.order.amount_seller_pi);
+      const parts = [{ text: buildComparePrompt(ev, summary.sellerAnalysis, summary.buyerAnalysis, totalPi, sellerPi) }];
+      // Key images only (design §2.1: at most 6): 2 listing photos, 2
+      // dispute photos, 1 receipt photo, 1 diagnostic.
+      const picks = [];
+      ev.listingMedia.filter(function (m) { return m.kind === 'photo'; }).slice(0, 2)
+        .forEach(function (m, i) { picks.push({ ref: 'listing_photo_' + (i + 1), storage: m.storage_ref }); });
+      ev.disputeEvidence.filter(function (m) { return m.kind === 'photo'; }).slice(0, 2)
+        .forEach(function (m, i) { picks.push({ ref: 'dispute_photo_' + (i + 1), storage: m.storage_ref }); });
+      const rp = ev.receiptEvidence.filter(function (m) { return m.kind === 'photo'; })[0];
+      if (rp) picks.push({ ref: 'receipt_photo_1', storage: rp.storage_ref });
+      const dg = ev.listingMedia.filter(function (m) { return m.kind === 'diagnostic'; })[0] ||
+        ev.disputeEvidence.filter(function (m) { return m.kind === 'device_care'; })[0];
+      if (dg) picks.push({ ref: 'diag', storage: dg.storage_ref });
+      picks.slice(0, MAX_IMAGES_PER_CALL).forEach(function (p) {
+        const part = mediaPart(p.storage);
+        if (!part) return;
+        parts.push({ text: '--- ' + p.ref + ' ---' });
+        parts.push(part);
+      });
+      const out = await callGemini({
+        model: run.model, systemText: SYSTEM_EVIDENCE,
+        parts: parts, jsonSchema: compareSchema(),
+      });
+      const rec = validComparison(out.json, totalPi, sellerPi);
+      if (!rec) throw aiError('invalid_ai_output', 502);
+      const unsure = rec.recommendation === 'unclear' || rec.confidence < 0.5;
+      const finalStatus = unsure ? 'unsure' : 'ready';
+      const next = Object.assign({}, summary, {
+        step: 'done', stepAttempts: 0,
+        calls: Number(summary.calls || 0) + 1, lastCallAt: Date.now(),
+        recommendation: rec, error: null,
+      });
+      // Terminal write: run + disputes.ai_* + per-item notes, one tx.
+      await db.withTx(async function (tx) {
+        const locked = await tx.queryOne('SELECT * FROM ai_runs WHERE id = $1 FOR UPDATE', [run.id]);
+        if (!locked || locked.status !== 'running' ||
+            String((locked.summary || {}).step) !== 'compare') {
+          throw aiError('ai_race', 409);
+        }
+        await tx.query(
+          "UPDATE ai_runs SET status = $2, summary = $3::jsonb, cost_usd_estimate = 0, updated_at = now() WHERE id = $1",
+          [run.id, finalStatus, JSON.stringify(next)]);
+        await tx.query(
+          'UPDATE disputes SET ai_status = $2, ai_recommendation = $3, ' +
+          'ai_recommendation_release_pi = $4, ai_recommendation_refund_pi = $5, ' +
+          'ai_reason = $6, ai_summary = $7::jsonb, ai_compared_at = now(), ' +
+          'ai_model = $8, ai_error = NULL, updated_at = now() WHERE id = $1',
+          [run.dispute_id, finalStatus,
+           unsure ? null : rec.recommendation,
+           unsure ? null : rec.release_pi,
+           unsure ? null : rec.refund_pi,
+           rec.verdict_reason_ar, JSON.stringify(rec), run.model]);
+        // Per-item AI notes land on the dispute_evidence rows they describe.
+        const allNotes = []
+          .concat((summary.sellerAnalysis && summary.sellerAnalysis.items) || [])
+          .concat((next.buyerAnalysis && next.buyerAnalysis.items) || []);
+        const map = summary.evidenceMap || {};
+        for (const it of allNotes) {
+          const rowId = map[it.ref];
+          if (!rowId) continue;
+          await tx.query(
+            'UPDATE dispute_evidence SET ai_analysis = $2::jsonb WHERE id = $1',
+            [rowId, JSON.stringify(it)]);
+        }
+      });
+      const fresh = await db.queryOne('SELECT * FROM ai_runs WHERE id = $1', [run.id]);
+      const d2 = await db.queryOne('SELECT * FROM disputes WHERE id = $1', [run.dispute_id]);
+      return publicState(fresh, d2 || dispute, false);
+    }
+
+    throw aiError('provider_error', 502);
+  } catch (err) {
+    if (err && err.code === 'ai_race') {
+      // Another advance won the race; report the fresh state, no failure.
+      const fresh = await db.queryOne('SELECT * FROM ai_runs WHERE id = $1', [run.id]);
+      const d = await db.queryOne('SELECT * FROM disputes WHERE id = $1', [run.dispute_id]);
+      return publicState(fresh, d || dispute, false);
+    }
+    // A failed step attempt: count it, keep the run 'running' so the next
+    // poll / cron sweep retries the same step (up to the attempt limit).
+    // Provider errors never fail the dispute itself.
+    const code = (err && err.code) || 'provider_error';
+    const next = Object.assign({}, summary, {
+      stepAttempts: Number(summary.stepAttempts || 0) + 1,
+      calls: isProviderStep ? Number(summary.calls || 0) + 1 : Number(summary.calls || 0),
+      lastCallAt: isProviderStep ? Date.now() : Number(summary.lastCallAt || 0),
+      error: code,
+    });
+    try { await saveRunStep(run, next); } catch (e2) { /* keep the original error */ }
+    const fresh = await db.queryOne('SELECT * FROM ai_runs WHERE id = $1', [run.id]);
+    const st = publicState(fresh || run, dispute, false);
+    st.error = code;
+    return st;
+  }
+}
+
+async function saveRunStep(run, nextSummary) {
+  await db.withTx(async function (tx) {
+    const locked = await tx.queryOne('SELECT * FROM ai_runs WHERE id = $1 FOR UPDATE', [run.id]);
+    if (!locked || locked.status !== 'running') throw aiError('ai_race', 409);
+    await tx.query(
+      'UPDATE ai_runs SET summary = $2::jsonb, updated_at = now() WHERE id = $1',
+      [run.id, JSON.stringify(nextSummary)]);
+  });
+}
+
+async function failRun(run, dispute, code) {
+  await db.withTx(async function (tx) {
+    await tx.query(
+      "UPDATE ai_runs SET status = 'failed', summary = summary || $2::jsonb, updated_at = now() WHERE id = $1",
+      [run.id, JSON.stringify({ error: code })]);
+    await tx.query(
+      "UPDATE disputes SET ai_status = 'failed', ai_error = $2, updated_at = now() WHERE id = $1",
+      [run.dispute_id, code]);
+  });
+  const fresh = await db.queryOne('SELECT * FROM ai_runs WHERE id = $1', [run.id]);
+  const st = publicState(fresh, dispute, false);
+  st.error = code;
+  return st;
+}
+
+// --- public status -------------------------------------------------------------
+async function aiRunStatus(opts) {
+  const disputeId = opts.disputeId;
+  const runIdValue = opts.runId;
+  let run = null;
+  if (runIdValue) {
+    run = await db.queryOne('SELECT * FROM ai_runs WHERE run_id = $1', [runIdValue]);
+  } else if (disputeId && UUID_RE.test(String(disputeId))) {
+    run = await latestRun(db, disputeId);
+  }
+  if (!run) throw aiError('ai_job_not_found', 404);
+  const dispute = await db.queryOne('SELECT * FROM disputes WHERE id = $1', [run.dispute_id]);
+  if (!dispute) throw aiError('dispute_not_found', 404);
+  let stale = false;
+  if (run.status === 'ready' || run.status === 'unsure') {
+    const ev = await loadEvidence(db, run.dispute_id);
+    stale = !!ev && evidenceCount(ev) !== Number((run.summary || {}).evidenceVersion);
+  }
+  return publicState(run, dispute, stale);
+}
+
+// --- cron sweeper ----------------------------------------------------------------
+async function sweepStuckRuns(opts) {
+  const maxRuns = (opts && opts.maxRuns) || 2;
+  const cfg = aiConfigured();
+  if (!cfg.ok) return { swept: 0, advanced: 0, failed: 0, skipped: cfg.reason };
+  const rows = await db.query(
+    "SELECT run_id FROM ai_runs WHERE status = 'running' " +
+    "AND updated_at < now() - ($1 || ' minutes')::interval " +
+    'ORDER BY updated_at ASC LIMIT $2',
+    [String(AI_STUCK_MINUTES), maxRuns]);
+  let advanced = 0, failed = 0;
+  for (const r of rows) {
+    try {
+      const st = await advanceAiRun({ runId: r.run_id });
+      if (st.status === 'running') advanced += 1;
+      else if (st.status === 'failed') failed += 1;
+      else advanced += 1;
+    } catch (e) {
+      failed += 1;
+    }
+  }
+  return { swept: rows.length, advanced: advanced, failed: failed, skipped: null };
+}
+
+module.exports = {
+  AI_MODEL: AI_MODEL,
+  AI_STEPS: AI_STEPS,
+  AI_MAX_RUNS_PER_DAY: AI_MAX_RUNS_PER_DAY,
+  aiConfigured: aiConfigured,
+  startAiRun: startAiRun,
+  advanceAiRun: advanceAiRun,
+  aiRunStatus: aiRunStatus,
+  sweepStuckRuns: sweepStuckRuns,
+  // Exposed for the harness only (the provider client stays swappable):
+  _callGemini: callGemini,
+  _validAnalysis: validAnalysis,
+  _validComparison: validComparison,
+  _parseDataUrl: parseDataUrl,
+};
