@@ -28,7 +28,10 @@
 //     sharing one fake server = two phones):
 //     - publish posts the full listing (photos as plain data-URL strings);
 //       a demo listing is never posted
-//     - one-tap sync publishes pre-existing local listings, skips demos
+//     - one-tap sync publishes pre-existing local listings WITH a video,
+//       and skips demos AND video-less listings (F11: a re-publish is a
+//       publish — a video-less listing stays on the device until the
+//       seller adds a video; the summary toast reports the skipped count)
 //     - a second device (fresh boot, empty localStorage) fetching the feed
 //       sees the listing with its photo, can open it (home grid + product
 //       page), and the product page lazily fetches the full media (video)
@@ -538,14 +541,16 @@ async function runFrontendSection() {
     assert(r === false, 'sync resolved false for demo');
     eq(postsTo('/api/listings', DEMO_UUID).length, 0, 'no POST for the demo uuid');
   });
-  await test('UI: one-tap sync publishes pre-existing local listings, skips demos', async () => {
+  await test('UI: one-tap sync publishes pre-existing local listings WITH video, skips demos and video-less listings (F11)', async () => {
     winA.syncMyListingsToServer(null);
     await flush();
     const posts = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/listings');
     const uuids = posts.map((c) => c.body.uuid);
     assert(uuids.indexOf(LISTING_A) >= 0, 'listing A posted by one-tap sync');
-    assert(uuids.indexOf(LISTING_C) >= 0, 'pre-existing listing C posted by one-tap sync');
+    assert(uuids.indexOf(LISTING_C) < 0, 'video-less listing C NOT posted by one-tap sync (F11 re-publish gate)');
     assert(uuids.indexOf(DEMO_UUID) < 0, 'demo never posted by one-tap sync');
+    const toastEl = winA.document.getElementById('toast');
+    assert(toastEl && toastEl.textContent.indexOf('(1/2)') >= 0, 'summary toast reports 1 of 2 published, got: ' + (toastEl ? toastEl.textContent : ''));
   });
 
   // ---- Device B: the buyer's phone (fresh boot, empty localStorage) --------
@@ -560,7 +565,10 @@ async function runFrontendSection() {
   await test('UI: second device fetching the feed sees the listing with its photo and can open it', async () => {
     await winB.fetchServerListings();
     await flush();
-    assert(winB.serverListings.length >= 2, 'server listings merged (got ' + winB.serverListings.length + ')');
+    // F11: only listing A (with video) synced — the video-less listing C
+    // stayed on device A, so device B sees exactly one server listing.
+    assert(winB.serverListings.length >= 1, 'server listings merged (got ' + winB.serverListings.length + ')');
+    assert(!winB.serverListings.some((x) => x.uuid === LISTING_C), 'video-less listing C never reached the second device');
     const l = winB.listingById(LISTING_A);
     assert(l, 'listingById finds the server listing');
     eq(l.title, 'Test Camera', 'title');
@@ -575,7 +583,7 @@ async function runFrontendSection() {
     winB.renderView();
     await flush();
     assert(docB.body.textContent.indexOf('Test Camera') >= 0, 'home grid shows the server listing title');
-    assert(docB.body.textContent.indexOf('Old Lens') >= 0, 'home grid shows the second server listing');
+    assert(docB.body.textContent.indexOf('Old Lens') === -1, 'home grid does NOT show the video-less listing (never synced, F11)');
   });
   await test('UI: product page lazily fetches the full media (video) for a server listing', async () => {
     const negId = winB.listingById(LISTING_A).id;

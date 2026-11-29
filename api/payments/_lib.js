@@ -362,6 +362,8 @@ const RATE_LIMITS = {
   orders: { windowMs: 60000, max: 30 },
   release: { windowMs: 60000, max: 20 },
   ratings: { windowMs: 60000, max: 30 },
+  disputes: { windowMs: 60000, max: 30 },
+  extensions: { windowMs: 60000, max: 30 },
   sign: { windowMs: 60000, max: 30 },
 };
 const rateBuckets = new Map(); // key -> {count, resetAt}
