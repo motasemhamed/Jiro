@@ -19,8 +19,11 @@ module.exports = async (req, res) => {
   if (req.method !== 'POST') {
     return lib.genericError(res, 405, 'method_not_allowed', reqId);
   }
-  // F9 (P6): fail hard on Vercel without KV env.
-  if (lib.kvRequired(res, reqId)) return;
+  // F9 (P6): fail hard on Vercel without KV env — unless the DB is
+  // enabled (Plan B): the completed payments live in the payments table
+  // (listMyCompletedPaymentIds/getCompletedRecord are DB-backed) and KV
+  // is needed only for the rate-limit counters (which fail open).
+  if (!lib.dbEnabled() && lib.kvRequired(res, reqId)) return;
   // F5: rate limiting (per endpoint + client IP; 429 + Retry-After).
   if (await lib.checkRateLimit(req, res, 'mine')) return;
   try {

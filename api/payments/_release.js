@@ -1,0 +1,433 @@
+// Jiro — shared DB-backed payout routine (Plan B, integration).
+// api/payments/_release.js — NEW FILE (not in the F1–F10 push list).
+//
+// The ONE routine that moves escrow money on the DB path. Used by:
+//   - api/payments/release.js — every payout kind (release / refund /
+//     partial_seller / partial_buyer / insurance / a2u).
+//   - api/cron/auto-release.js — the 5-day sweep (via releaseOrderFromDb).
+// It never touches KV: the payouts row IS the release registry and
+// transition_order() IS the state gate (C2). The F10 KV gate in release.js
+// is skipped on the DB path.
+//
+// Flow (claim -> pay -> finalize), mirroring the Phase 1 cron routine:
+//   1. Claim (one transaction, order row locked FOR UPDATE): the order must
+//      exist, be on this network, pass the caller's status/window/dispute
+//      requirements, pass the transition probe (can_transition — the edge
+//      table of transition_order, checked BEFORE money moves), have no
+//      in-flight or completed payout for this (kind, listing) scope, and
+//      the ledger cap must hold. Then the payouts row is inserted as
+//      'processing' with the caller's idempotency key.
+//   2. Pay with Pi (outside any transaction; Pi calls are slow): the
+//      shared payViaPi (create -> submit -> complete, 5s per call, a stuck
+//      ongoing payment is resumed instead of failing). On failure the
+//      payout row is marked 'failed'.
+//   3. Finalize (one transaction): the payout row -> 'completed' with the
+//      Pi ids + the full result (JSONB, so a replay returns exactly what
+//      the first call returned), transition_order() moves the order, and
+//      an escrow_events row is written. If the finalize fails after the
+//      money moved, the Pi ids are recorded on the row (status stays
+//      'processing') and the next run's stale-row path flags
+//      payout_needs_review — the money is NEVER paid twice.
+//
+// Outcomes (never throws for expected business outcomes; throws only on
+// unexpected DB errors): { outcome: 'released', paymentId, txid, result }
+// on success; { outcome: 'skipped', reason } when nothing was paid
+// (not_delivered / too_early / dispute_open / wrong_network /
+// invalid_transition / already_paid / in_flight); { outcome: 'failed',
+// reason } when the payout was refused or failed (order_not_found /
+// payout_exceeds_remaining / payout_needs_review / pi_payment_failed /
+// finalize_failed: ... / bad_payout_request).
+//
+// A2U (no order): the claim writes orig_payment_id as
+// 'a2u-pending:<attemptId>' (the column is NOT NULL and an A2U payout has
+// no original escrow); the finalize rewrites it to the A2U payment's own
+// Pi identifier. The ledger cap does not apply (the admin-only endpoint
+// caps the amount per call instead).
+'use strict';
+
+const crypto = require('crypto');
+const db = require('./_db');
+const lib = require('./_lib');
+
+const STALE_PROCESSING_MINUTES = 10;
+const BATCH_LIMIT = 10;
+const TIME_BUDGET_MS = 8000; // stop starting new orders after 8s of a 10s budget
+
+// --- batch selection (the cron's query, moved here) ---------------------------
+// Runs inside withTx so FOR UPDATE SKIP LOCKED applies. The locks are held
+// only for the selection transaction; the real guard against two runs
+// paying the same order is the claim in executeDbPayout + idempotency.
+async function selectDueOrders(tx, networkName, limit) {
+  return tx.query(
+    `SELECT id, server_order_id, seller_uid, amount_seller_pi,
+            amount_total_pi, pi_payment_id
+       FROM orders
+      WHERE status = 'delivered'
+        AND network = $1
+        AND release_at <= now()
+        AND NOT EXISTS (
+          SELECT 1 FROM disputes
+           WHERE order_id = orders.id AND status = 'open')
+      ORDER BY release_at ASC
+      LIMIT $2
+      FOR UPDATE SKIP LOCKED`,
+    [networkName, limit]
+  );
+}
+
+// --- Pi payout -----------------------------------------------------------------
+// payViaPi(spec) — create -> submit -> complete, 5s timeout per Pi call.
+// spec: { amount, memo, metadata, uid, kind, serverOrderId, origPaymentId,
+//   listingId, orderId, attemptId, order? } — when spec.order (an orders
+// row) is present and amount/memo/metadata/uid are absent, they are taken
+// from the order (the cron's shape: the whole seller share to the seller).
+// A stuck ongoing payment is resumed (submit + complete) instead of
+// failing the call; the resumed payment is returned only when its metadata
+// matches this call (lib.resumeIncompletePayment).
+async function payViaPi(spec) {
+  const apiKey = process.env.PI_API_KEY;
+  const seed = process.env.APP_WALLET_SEED;
+  if (!apiKey || !seed) throw new Error('pi_credentials_missing');
+  // eslint-disable-next-line global-require
+  const mod = require('pi-backend');
+  const PiNetwork = mod.Pi || mod.default || mod;
+  const pi = new PiNetwork(apiKey, seed);
+
+  const order = spec.order || null;
+  const amount = (spec.amount != null)
+    ? Number(spec.amount)
+    : (order ? Number(order.amount_seller_pi) : NaN);
+  const memo = spec.memo || (order ? ('Jiro escrow release ' + order.server_order_id) : '');
+  const uid = spec.uid || (order ? order.seller_uid : null);
+  const metadata = spec.metadata || (order ? {
+    kind: 'release',
+    orderId: order.id,
+    serverOrderId: order.server_order_id,
+    origPaymentId: order.pi_payment_id,
+  } : { kind: spec.kind || 'release' });
+  if (!Number.isFinite(amount) || amount <= 0 || !uid || !memo) {
+    throw new Error('bad_payout_request');
+  }
+
+  let paymentId;
+  try {
+    paymentId = await lib.withTimeout(
+      pi.createPayment({ amount, memo, metadata, uid }),
+      5000,
+      'pi-create'
+    );
+  } catch (createErr) {
+    const respData = createErr && createErr.response && createErr.response.data;
+    if (!respData || respData.error !== 'ongoing_payment_found') throw createErr;
+    const resumed = await lib.resumeIncompletePayment(pi, {
+      kind: spec.kind || 'release',
+      serverOrderId: spec.serverOrderId || (order ? order.server_order_id : null),
+      origPaymentId: spec.origPaymentId || (order ? order.pi_payment_id : null),
+      listingId: spec.listingId || null,
+      uid: uid,
+      amount: amount,
+      memo: memo,
+      orderId: spec.orderId || (order ? order.id : null),
+      attemptId: spec.attemptId,
+    });
+    if (resumed.matched) {
+      return { paymentId: resumed.payment.identifier, txid: resumed.txid };
+    }
+    paymentId = await lib.withTimeout(
+      pi.createPayment({ amount, memo, metadata, uid }),
+      5000,
+      'pi-create'
+    );
+  }
+  const txid = await lib.withTimeout(pi.submitPayment(paymentId), 5000, 'pi-submit');
+  const completed = await lib.withTimeout(
+    pi.completePayment(paymentId, txid),
+    5000,
+    'pi-complete'
+  );
+  const st = (completed && completed.status) || {};
+  if (!st.transaction_verified || !st.developer_completed) {
+    throw new Error('payout_not_verified');
+  }
+  return { paymentId, txid };
+}
+
+// --- the shared payout ---------------------------------------------------------
+// executeDbPayout(opts):
+//   orderId | serverOrderId — the order (one of them; ignored for kind a2u)
+//   kind — 'release' | 'refund' | 'partial_seller' | 'partial_buyer' |
+//     'insurance' | 'a2u'
+//   amount — Pi to move (null for a release: the whole seller share)
+//   recipientUid — who gets it (null for a release: the order's seller)
+//   memo — the Pi memo (null for a release: 'Jiro escrow release <server id>')
+//   listingId — per-listing payouts (release/partial/refund of one cart line)
+//   attemptId — optional nonce (a2u)
+//   idemKey — optional explicit idempotency key (release.js passes its own)
+//   toStatus — the orders status after finalize (null = no transition:
+//     insurance, a2u, and a refund that only cancels escrow_paid — the
+//     caller picks 'cancelled' vs 'refunded' from the order's status)
+//   actorUid / actorRole — recorded in the escrow event + transition
+//   requireStatus — e.g. 'delivered' (the sweep only)
+//   requireReleaseAt — the 5-day window must have passed (mode 'auto' only)
+//   requireNoOpenDispute — no open dispute (the sweep only)
+//   pay — optional pay stub: (paySpec) => { paymentId, txid } (tests)
+async function executeDbPayout(opts) {
+  const kind = opts.kind;
+  const network = db.network();
+  const attemptId = opts.attemptId || crypto.randomUUID();
+  const payFn = opts.pay || payViaPi;
+  const actorUid = opts.actorUid || 'system';
+  const actorRole = opts.actorRole || 'system';
+  const listingId = opts.listingId ? String(opts.listingId) : null;
+
+  // Step 1 — claim.
+  let claim;
+  try {
+    claim = await db.withTx(async (tx) => {
+      let order = null;
+      if (opts.serverOrderId) {
+        order = await tx.queryOne('SELECT * FROM orders WHERE server_order_id = $1 FOR UPDATE', [opts.serverOrderId]);
+      } else if (opts.orderId) {
+        order = await tx.queryOne('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [opts.orderId]);
+      }
+      if (kind !== 'a2u' && !order) return { outcome: 'failed', reason: 'order_not_found' };
+
+      let amount = (opts.amount != null) ? lib.round2(Number(opts.amount)) : null;
+      let recipientUid = opts.recipientUid || null;
+      let memo = opts.memo || null;
+      if (order) {
+        if (order.network !== network) {
+          return { outcome: 'skipped', reason: 'wrong_network', status: order.status };
+        }
+        if (opts.requireStatus && order.status !== opts.requireStatus) {
+          return { outcome: 'skipped', reason: 'not_delivered', status: order.status };
+        }
+        if (opts.requireReleaseAt && order.release_at && new Date(order.release_at).getTime() > Date.now()) {
+          return { outcome: 'skipped', reason: 'too_early' };
+        }
+        if (opts.requireNoOpenDispute) {
+          const openDispute = await tx.queryOne(
+            'SELECT id FROM disputes WHERE order_id = $1 AND status = $2 LIMIT 1',
+            [order.id, 'open']
+          );
+          if (openDispute) return { outcome: 'skipped', reason: 'dispute_open' };
+        }
+        // Defaults from the order (a release: the whole seller share).
+        if (amount == null) amount = lib.round2(Number(order.amount_seller_pi));
+        if (!recipientUid) recipientUid = order.seller_uid;
+        if (!memo) memo = 'Jiro escrow release ' + order.server_order_id;
+        // The C2 gate, probed BEFORE money moves: can_transition() is the
+        // edge table of transition_order(). The full gate (actor, window,
+        // dispute) runs again in the finalize — a race there lands on the
+        // payout_needs_review path, never on a second payment.
+        if (opts.toStatus) {
+          const can = await db.canTransition(tx, order.status, opts.toStatus);
+          if (!can) {
+            return { outcome: 'skipped', reason: 'invalid_transition', status: order.status, detail: order.status + ' -> ' + opts.toStatus };
+          }
+        }
+        // Dedup: the latest processing/completed payout for this (order,
+        // kind) in this listing's scope (whole-order when no listingId —
+        // the sweep's key carries no listing, and a stale row written
+        // under any key must still be found).
+        const keyPattern = listingId ? (kind + ':' + order.server_order_id + ':' + listingId + '%') : null;
+        const existing = keyPattern
+          ? await tx.queryOne(
+            'SELECT id, status, created_at, pi_payment_id, txid FROM payouts WHERE order_id = $1 AND kind = $2 AND status IN ($3, $4) AND idempotency_key LIKE $5 ORDER BY created_at DESC LIMIT 1',
+            [order.id, kind, 'processing', 'completed', keyPattern])
+          : await tx.queryOne(
+            'SELECT id, status, created_at, pi_payment_id, txid FROM payouts WHERE order_id = $1 AND kind = $2 AND status IN ($3, $4) ORDER BY created_at DESC LIMIT 1',
+            [order.id, kind, 'processing', 'completed']);
+        if (existing) {
+          if (existing.status === 'completed') {
+            return { outcome: 'skipped', reason: 'already_paid', paymentId: existing.pi_payment_id, txid: existing.txid };
+          }
+          const ageMs = Date.now() - new Date(existing.created_at).getTime();
+          if (ageMs < STALE_PROCESSING_MINUTES * 60 * 1000) {
+            return { outcome: 'skipped', reason: 'in_flight' };
+          }
+          // Stale 'processing' row (e.g. an invocation killed mid-Pi-call).
+          // If Pi ids are already recorded, the money MOVED but the
+          // finalize never committed: NEVER retry automatically.
+          if (existing.pi_payment_id || existing.txid) {
+            return { outcome: 'failed', reason: 'payout_needs_review', paymentId: existing.pi_payment_id, txid: existing.txid };
+          }
+          // No Pi ids recorded: the Pi call never returned. Mark this
+          // attempt failed and proceed — payViaPi resumes any stuck Pi
+          // payment via ongoing_payment_found instead of creating a
+          // second one.
+          await tx.query(
+            "UPDATE payouts SET status = 'failed' WHERE id = $1 AND status = 'processing'",
+            [existing.id]
+          );
+        }
+        // Ledger cap: the payouts for this original payment must never
+        // exceed what the buyer paid.
+        const ledger = await tx.queryOne('SELECT payout_ledger_total($1, $2) AS total', [order.pi_payment_id, network]);
+        if (Number(ledger.total || 0) + amount > Number(order.amount_total_pi) + 0.001) {
+          return { outcome: 'failed', reason: 'payout_exceeds_remaining' };
+        }
+      }
+      if (amount == null || !(amount > 0) || !recipientUid) {
+        return { outcome: 'failed', reason: 'bad_payout_request' };
+      }
+      const idemKey = opts.idemKey || (kind === 'a2u'
+        ? ('a2u:' + recipientUid + ':' + amount + ':' + (memo || '') + (opts.attemptId ? ':' + opts.attemptId : ''))
+        : (kind + ':' + (order ? order.server_order_id : '') + ':' + (listingId || '') + (opts.attemptId ? ':' + opts.attemptId : '')));
+      const metadata = opts.metadata || (order ? {
+        kind: kind,
+        orderId: order.id,
+        serverOrderId: order.server_order_id,
+        origPaymentId: order.pi_payment_id,
+        listingId: listingId,
+      } : { kind: kind });
+      const inserted = await tx.query(
+        'INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid, idempotency_key, status, attempt_id, network) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id',
+        [
+          order ? order.id : null,
+          order ? order.pi_payment_id : ('a2u-pending:' + attemptId),
+          kind, amount, recipientUid, idemKey, 'processing', attemptId, network,
+        ]
+      );
+      return {
+        outcome: 'claimed', order: order, payoutId: inserted[0].id, attemptId: attemptId,
+        amount: amount, recipientUid: recipientUid, memo: memo, metadata: metadata, idemKey: idemKey,
+      };
+    });
+  } catch (e) {
+    // A duplicate idempotency key racing the claim: the other attempt owns
+    // this payout — report it as already paid, never as a 500.
+    if (String((e && e.message) || '').indexOf('duplicate key') !== -1) {
+      return { outcome: 'skipped', reason: 'already_paid' };
+    }
+    throw e;
+  }
+
+  if (claim.outcome !== 'claimed') return claim;
+
+  // Step 2 — pay with Pi (outside any transaction; Pi calls are slow).
+  const paySpec = {
+    order: claim.order, attemptId: claim.attemptId,
+    amount: claim.amount, memo: claim.memo, metadata: claim.metadata,
+    uid: claim.recipientUid, kind: kind,
+    serverOrderId: claim.order ? claim.order.server_order_id : (opts.serverOrderId || null),
+    origPaymentId: claim.order ? claim.order.pi_payment_id : null,
+    listingId: listingId, orderId: claim.order ? claim.order.id : null,
+  };
+  let paid;
+  try {
+    paid = await payFn(paySpec);
+  } catch (payErr) {
+    await db.withTx(async (tx) => {
+      await tx.query(
+        "UPDATE payouts SET status = 'failed' WHERE id = $1 AND status = 'processing'",
+        [claim.payoutId]
+      );
+    });
+    return { outcome: 'failed', reason: (payErr && payErr.message) || 'pi_payment_failed' };
+  }
+
+  // Step 3 — finalize: mark the payout completed + transition the order +
+  // write the escrow event, all in ONE transaction.
+  const result = {
+    kind: kind,
+    orderId: claim.order ? String(claim.order.id) : null,
+    serverOrderId: claim.order ? claim.order.server_order_id : null,
+    paymentId: paid.paymentId,
+    txid: paid.txid,
+    amount: claim.amount,
+    uid: claim.recipientUid,
+    memo: claim.memo,
+    attemptId: claim.attemptId,
+  };
+  try {
+    await db.withTx(async (tx) => {
+      const updated = await tx.query(
+        'UPDATE payouts SET status = $1, pi_payment_id = $2, txid = $3, result = $4::jsonb WHERE id = $5 AND status = $6 RETURNING id',
+        ['completed', paid.paymentId, paid.txid, JSON.stringify(result), claim.payoutId, 'processing']
+      );
+      if (!updated.length) throw new Error('payout_already_finalized');
+      if (kind === 'a2u') {
+        // The claim wrote a placeholder orig_payment_id (the column is
+        // NOT NULL and an A2U payout has no original escrow); the A2U
+        // payment's own Pi identifier is the honest value.
+        await tx.query(
+          'UPDATE payouts SET orig_payment_id = $1 WHERE id = $2',
+          [paid.paymentId, claim.payoutId]
+        );
+      }
+      if (claim.order && opts.toStatus) {
+        await db.transitionOrder(tx, {
+          orderId: claim.order.id,
+          toStatus: opts.toStatus,
+          actorUid: actorUid,
+          actorRole: actorRole,
+          detail: { payoutId: claim.payoutId, paymentId: paid.paymentId },
+        });
+      }
+      if (claim.order && kind !== 'a2u') {
+        const evType = kind === 'release' ? 'released'
+          : (kind === 'refund' || kind === 'insurance') ? 'refunded' : 'partial';
+        await tx.query(
+          'INSERT INTO escrow_events (order_id, event_type, amount_pi, actor_uid, actor_role, network) VALUES ($1, $2, $3, $4, $5, $6)',
+          [claim.order.id, evType, claim.amount, actorUid, actorRole, network]
+        );
+      }
+    });
+  } catch (finalErr) {
+    // The money moved at Pi but the DB finalize failed: record the Pi ids
+    // on the row (status stays 'processing') so the next run's stale-row
+    // path flags payout_needs_review instead of paying twice.
+    try {
+      await db.withTx(async (tx) => {
+        await tx.query(
+          'UPDATE payouts SET pi_payment_id = $1, txid = $2, result = $3::jsonb WHERE id = $4 AND status = $5',
+          [paid.paymentId, paid.txid, JSON.stringify(result), claim.payoutId, 'processing']
+        );
+      });
+    } catch (_) { /* the row may already be finalized; ignore */ }
+    return {
+      outcome: 'failed',
+      reason: 'finalize_failed: ' + ((finalErr && finalErr.message) || 'unknown'),
+      paymentId: paid.paymentId,
+      txid: paid.txid,
+    };
+  }
+
+  return { outcome: 'released', paymentId: paid.paymentId, txid: paid.txid, result: result };
+}
+
+// --- the 5-day sweep's release (the cron's shape) ------------------------------
+// Whole-order, single seller, only from 'delivered' after the window, no
+// open dispute. Kept so api/cron/auto-release.js (and the test suite) keep
+// calling releaseOrderFromDb({ orderId, pay? }).
+async function releaseOrderFromDb(opts) {
+  const r = await executeDbPayout({
+    orderId: opts.orderId,
+    kind: 'release',
+    toStatus: 'released',
+    actorUid: 'cron',
+    actorRole: 'cron',
+    requireStatus: 'delivered',
+    requireReleaseAt: true,
+    requireNoOpenDispute: true,
+    pay: opts.pay,
+  });
+  // The sweep's vocabulary: a completed payout for this order is
+  // 'already_released' (the test accepts it or 'not_delivered').
+  if (r.outcome === 'skipped' && r.reason === 'already_paid') {
+    return { outcome: 'skipped', reason: 'already_released', paymentId: r.paymentId, txid: r.txid };
+  }
+  return r;
+}
+
+module.exports = {
+  executeDbPayout,
+  releaseOrderFromDb,
+  selectDueOrders,
+  payViaPi,
+  BATCH_LIMIT,
+  TIME_BUDGET_MS,
+  STALE_PROCESSING_MINUTES,
+};

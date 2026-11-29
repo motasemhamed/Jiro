@@ -679,6 +679,509 @@ async function storeSet(map, mapKey, kvKey, value) {
   return true;
 }
 
+// ---- Plan B (Postgres): DB-backed registries --------------------------------
+// When DATABASE_URL is set (Neon linked in Vercel), the registries below
+// live in Postgres via ./_db.js. When it is absent, the KV behaviour above
+// is unchanged; without KV either, the in-memory Maps. The cutover is
+// flipping DATABASE_URL on: no code change. Removing it rolls back to KV
+// (rows written to the DB stay there; the phase-2 KV import script covers
+// pre-cutover KV rows). Rate-limit counters ALWAYS stay in KV (F10 P5).
+// _db.js is required lazily — its driver loads only when a DB call runs,
+// so this file stays loadable without the driver installed.
+function dbEnabled() { return !!process.env.DATABASE_URL; }
+function dbm() { return require('./_db.js'); }
+function dbMs(v) {
+  if (!v) return null;
+  if (v instanceof Date) return v.getTime();
+  const n = Date.parse(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+// Upsert a users row (FK target for orders/listings/payments). The username
+// is optional (a seller's username may be unknown at payment time) — never
+// overwrite a known username with NULL.
+async function dbUpsertUser(uid, username) {
+  if (!uid) return;
+  await dbm().query(
+    'INSERT INTO users (pi_uid, pi_username, last_seen_at) VALUES ($1, $2, now()) ' +
+    'ON CONFLICT (pi_uid) DO UPDATE SET pi_username = COALESCE(EXCLUDED.pi_username, users.pi_username), last_seen_at = now()',
+    [String(uid), username ? String(username) : null]
+  );
+}
+
+// Map an orders row (+ its order_items) to the order-record shape the
+// endpoints already use. Per-listing confirmed/refunded flags are derived
+// from the order status for single-listing orders; for carts the payouts
+// rows are the per-line truth and release.js uses transition_order (not
+// these flags) on the DB path. Returns null when the payment has no order
+// row and no approved payments row.
+async function dbOrderRecord(paymentId) {
+  const db = dbm();
+  const o = await db.queryOne(
+    'SELECT o.*, p.completed_at AS pay_completed_at FROM orders o ' +
+    'LEFT JOIN payments p ON p.pi_payment_id = o.pi_payment_id ' +
+    'WHERE o.pi_payment_id = $1',
+    [paymentId]
+  );
+  if (o) {
+    const items = await db.query(
+      'SELECT listing_id, seller_uid, display_price_pi, qty FROM order_items WHERE order_id = $1',
+      [o.id]
+    );
+    const sellersByListing = {};
+    const sellerAmounts = {};
+    for (const it of items) {
+      sellersByListing[String(it.listing_id)] = String(it.seller_uid);
+      const dp = round2(Number(it.display_price_pi) * Math.max(1, Number(it.qty) || 1));
+      const k = String(it.seller_uid);
+      sellerAmounts[k] = round2((sellerAmounts[k] || 0) + dp);
+    }
+    if (!items.length) {
+      // No order_items (numeric legacy listing id, which cannot go in the
+      // UUID order_items table): fall back to the approved payments row's
+      // order payload — the approve-time truth.
+      const pay0 = await db.queryOne('SELECT order_payload FROM payments WHERE pi_payment_id = $1', [paymentId]);
+      if (pay0 && pay0.order_payload) {
+        const ord0 = (typeof pay0.order_payload === 'string') ? JSON.parse(pay0.order_payload) : pay0.order_payload;
+        const tmp = orderRecordFrom(paymentId, o.buyer_uid, ord0, Number(o.amount_total_pi));
+        for (const k of Object.keys(tmp.sellersByListing || {})) sellersByListing[k] = tmp.sellersByListing[k];
+        for (const k of Object.keys(tmp.sellerAmounts || {})) sellerAmounts[k] = tmp.sellerAmounts[k];
+      }
+    }
+    if (!Object.keys(sellersByListing).length && o.listing_id) {
+      sellersByListing[String(o.listing_id)] = String(o.seller_uid);
+      sellerAmounts[String(o.seller_uid)] = round2(Number(o.amount_seller_pi) * 1.05 / 0.95);
+    }
+    const vals = Object.keys(sellersByListing).map(function (k) { return sellersByListing[k]; });
+    const confirmedListings = {};
+    const refundedListings = {};
+    if (o.listing_id) {
+      if (o.status === 'released') confirmedListings[listingIdNorm(o.listing_id)] = true;
+      if (o.status === 'refunded') refundedListings[listingIdNorm(o.listing_id)] = true;
+    }
+    return {
+      paymentId: paymentId,
+      buyerUid: o.buyer_uid,
+      sellerUid: vals.length === 1 ? vals[0] : (o.seller_uid || null),
+      sellersByListing: sellersByListing,
+      sellerAmounts: sellerAmounts,
+      amount: round2(Number(o.amount_total_pi)),
+      createdAt: dbMs(o.created_at) || Date.now(),
+      completedAt: dbMs(o.pay_completed_at),
+      status: o.status,
+      serverOrderId: o.server_order_id,
+      confirmed: o.status === 'released',
+      confirmedListings: confirmedListings,
+      refundedListings: refundedListings,
+      refundedFull: o.status === 'refunded',
+    };
+  }
+  // Pre-complete: the order lives in the approved payments row's payload.
+  const pay = await db.queryOne(
+    'SELECT pi_payment_id, payer_uid, amount_pi, status, order_payload, created_at FROM payments WHERE pi_payment_id = $1',
+    [paymentId]
+  );
+  if (!pay || !pay.order_payload) return null;
+  const ord = (typeof pay.order_payload === 'string') ? JSON.parse(pay.order_payload) : pay.order_payload;
+  const rec = orderRecordFrom(paymentId, pay.payer_uid, ord, Number(pay.amount_pi));
+  rec.status = pay.status;
+  rec.createdAt = dbMs(pay.created_at) || Date.now();
+  return rec;
+}
+
+// One payments row (+ the order's server id when it exists).
+async function dbGetPaymentRow(paymentId) {
+  return dbm().queryOne(
+    'SELECT p.*, o.server_order_id AS ord_server_order_id FROM payments p ' +
+    'LEFT JOIN orders o ON o.pi_payment_id = p.pi_payment_id WHERE p.pi_payment_id = $1',
+    [paymentId]
+  );
+}
+
+// Listing registry (UUID ids only — the listings.id column is UUID; legacy
+// numeric ids keep the KV/memory path). A sign-time row is a REGISTRY STUB:
+// title '' + legacy_stub + status 'removed', so the listing-media gate
+// (active listings only) never fires and it never appears in any listing.
+// The display cutover (real listings with media) is a later phase.
+function dbIsUuidListingId(v) {
+  return typeof v === 'string' && UUID_RE.test(String(v).trim());
+}
+async function dbGetListingRow(kind, listingId) {
+  if (!dbIsUuidListingId(listingId)) return null;
+  const row = await dbm().queryOne(
+    'SELECT id, seller_uid, price_pi, display_price_pi FROM listings WHERE id = $1',
+    [String(listingId).trim()]
+  );
+  if (!row) return null;
+  return { kind: kind, listingId: String(listingId).trim(), price: round2(Number(row.display_price_pi)), uid: String(row.seller_uid), sig: null, at: null };
+}
+async function dbUpsertListingStub(kind, listingId) {
+  if (!dbIsUuidListingId(listingId)) return false;
+  const mapKey = kind + ':' + listingIdNorm(listingId);
+  const entry = listingPriceRegistry.get(mapKey);
+  if (!entry) return false;
+  await dbUpsertUser(entry.uid, null);
+  const displayPrice = round2(Number(entry.price));
+  const listPrice = round2(displayPrice / 1.05);
+  await dbm().query(
+    'INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, legacy_stub, status) ' +
+    'VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7) ' +
+    'ON CONFLICT (id) DO UPDATE SET seller_uid = EXCLUDED.seller_uid, price_pi = EXCLUDED.price_pi, display_price_pi = EXCLUDED.display_price_pi',
+    [String(listingId).trim(), String(entry.uid), '', listPrice, displayPrice, dbm().network(), 'removed']
+  );
+  return true;
+}
+
+// The payouts row IS the release registry on the DB path. State mapping:
+// pending -> created, processing -> submitted (txid) / created (no txid),
+// completed -> done, failed -> failed. The full result object is stored in
+// payouts.result (JSONB) so a replay returns exactly what the first call
+// returned; when it is absent the result is rebuilt from the row.
+function dbReleaseState(status, hasTxid) {
+  if (status === 'completed') return 'done';
+  if (status === 'failed') return 'failed';
+  if (status === 'processing') return hasTxid ? 'submitted' : 'created';
+  return 'created';
+}
+function dbParseA2uKey(key) {
+  // a2u:<uid>:<amount>:<memo>[:<attemptId>] — memo may itself contain ':'.
+  const parts = String(key || '').split(':');
+  if (parts[0] !== 'a2u' || parts.length < 4) return null;
+  return { uid: parts[1], amount: Number(parts[2]), memo: parts.slice(3).join(':') };
+}
+async function dbGetReleaseEntry(key) {
+  const row = await dbm().queryOne(
+    'SELECT * FROM payouts WHERE idempotency_key = $1',
+    [String(key)]
+  );
+  if (!row) return null;
+  let result = row.result;
+  if (typeof result === 'string') { try { result = JSON.parse(result); } catch (_) { result = null; } }
+  if (!result) {
+    result = {
+      kind: row.kind,
+      orderId: row.order_id ? String(row.order_id) : null,
+      serverOrderId: null,
+      paymentId: row.pi_payment_id || null,
+      txid: row.txid || null,
+      amount: Number(row.amount_pi),
+      uid: String(row.recipient_uid),
+      memo: '',
+    };
+    // The order-kind key embeds the server order id: kind:<serverOrderId>:<listingId>.
+    const kp = String(key).split(':');
+    if (kp.length >= 2 && kp[0] !== 'a2u' && UUID_RE.test(kp[1] || '')) result.serverOrderId = kp[1];
+    if (kp[0] === 'a2u') { const a = dbParseA2uKey(key); if (a) result.memo = a.memo; }
+  }
+  return { state: dbReleaseState(row.status, !!row.txid), paymentId: row.pi_payment_id || null, txid: row.txid || null, result: result };
+}
+async function dbSetReleaseEntry(key, entry) {
+  const db = dbm();
+  const k = String(key);
+  const state = entry.state || 'created';
+  const status = state === 'done' ? 'completed' : state === 'failed' ? 'failed' : state === 'submitted' ? 'processing' : 'pending';
+  if (entry.result) {
+    // Full result: upsert the whole row. A2U keys carry everything; order
+    // keys resolve the order via the server order id in the key/result.
+    // Never regress a completed row (a stale retry must not reopen it).
+    const r = entry.result;
+    let orderId = null;
+    let origPaymentId = r.paymentId || entry.paymentId || null;
+    let kind = r.kind || (k.split(':')[0] || 'release');
+    if (k.split(':')[0] === 'a2u') {
+      kind = 'a2u';
+    } else if (r.serverOrderId) {
+      const o = await db.queryOne('SELECT id, pi_payment_id FROM orders WHERE server_order_id = $1', [r.serverOrderId]);
+      if (o) { orderId = o.id; origPaymentId = o.pi_payment_id; }
+    }
+    const amount = Number(r.amount) || 0;
+    const uid = r.uid || '';
+    if (!uid || !(amount > 0) || !origPaymentId) return false;
+    await db.query(
+      'INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid, idempotency_key, pi_payment_id, txid, status, attempt_id, network, result) ' +
+      'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb) ' +
+      'ON CONFLICT (idempotency_key) DO UPDATE SET status = EXCLUDED.status, pi_payment_id = COALESCE(EXCLUDED.pi_payment_id, payouts.pi_payment_id), txid = COALESCE(EXCLUDED.txid, payouts.txid), result = EXCLUDED.result WHERE payouts.status <> $13',
+      [orderId, origPaymentId, kind, amount, uid, k, r.paymentId || entry.paymentId || null, r.txid || entry.txid || null, status, (r.attemptId || null), db.network(), JSON.stringify(r), 'completed']
+    );
+    return true;
+  }
+  const a = dbParseA2uKey(k);
+  if (a) {
+    // A2U step state: the key carries uid/amount/memo; the row is created
+    // here (order_id NULL; orig_payment_id is the A2U payment itself —
+    // an A2U payout has no original escrow to draw from).
+    await db.query(
+      'INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid, idempotency_key, pi_payment_id, txid, status, network) ' +
+      'VALUES (NULL, $1, $2, $3, $4, $5, $6, $7, $8, $9) ' +
+      'ON CONFLICT (idempotency_key) DO UPDATE SET status = EXCLUDED.status, pi_payment_id = COALESCE(EXCLUDED.pi_payment_id, payouts.pi_payment_id), txid = COALESCE(EXCLUDED.txid, payouts.txid) WHERE payouts.status <> $10',
+      [entry.paymentId || '', 'a2u', a.amount, a.uid, k, entry.paymentId || null, entry.txid || null, status, db.network(), 'completed']
+    );
+    return true;
+  }
+  // Order kinds, state-only: update the existing row (created by the payout
+  // routine via recordPayout). No row yet = nothing to update.
+  await db.query(
+    'UPDATE payouts SET status = $2, pi_payment_id = COALESCE($3, pi_payment_id), txid = COALESCE($4, txid) WHERE idempotency_key = $1 AND status <> $5',
+    [k, status, entry.paymentId || null, entry.txid || null, 'completed']
+  );
+  return true;
+}
+
+// Coupons (DB): the claim is atomic at complete time via the
+// coupon_redemptions PK — no approve-time reservation row exists (the
+// table has no TTL). Two concurrent approves both pass the reserve check
+// and the loser is refused at complete, before any money moves.
+async function dbCouponUsed(code, uid, ownPaymentId) {
+  if (!code || !uid) return false;
+  const row = await dbm().queryOne(
+    'SELECT payment_id FROM coupon_redemptions WHERE code = $1 AND user_uid = $2',
+    [String(code).toUpperCase(), String(uid)]
+  );
+  if (!row) return false;
+  // payment_id is the payments ROW id (UUID); ownPaymentId is the Pi identifier.
+  const pay = await dbm().queryOne('SELECT id FROM payments WHERE pi_payment_id = $1', [String(ownPaymentId || '')]);
+  return !(pay && String(pay.id) === String(row.payment_id));
+}
+async function dbCouponReserve(code, uid, paymentId) {
+  if (!code || !uid || !paymentId) return false;
+  const row = await dbm().queryOne(
+    'SELECT payment_id FROM coupon_redemptions WHERE code = $1 AND user_uid = $2',
+    [String(code).toUpperCase(), String(uid)]
+  );
+  if (!row) return true;
+  const pay = await dbm().queryOne('SELECT id FROM payments WHERE pi_payment_id = $1', [String(paymentId)]);
+  return !!(pay && String(pay.id) === String(row.payment_id));
+}
+async function dbClaimCoupon(code, uid, paymentId) {
+  if (!code || !uid || !paymentId) return false;
+  const db = dbm();
+  const pay = await db.queryOne('SELECT id FROM payments WHERE pi_payment_id = $1', [String(paymentId)]);
+  if (!pay) return false;
+  try {
+    await db.query(
+      'INSERT INTO coupon_redemptions (code, user_uid, payment_id) VALUES ($1, $2, $3)',
+      [String(code).toUpperCase(), String(uid), pay.id]
+    );
+    return true;
+  } catch (e) {
+    // Duplicate key: claimed already — true only when it is OUR claim.
+    const row = await db.queryOne(
+      'SELECT payment_id FROM coupon_redemptions WHERE code = $1 AND user_uid = $2',
+      [String(code).toUpperCase(), String(uid)]
+    );
+    return !!(row && String(row.payment_id) === String(pay.id));
+  }
+}
+
+// Verified sellers (DB): the flag on users.is_verified_seller. admin.js
+// writes the verifications row + the flag in one transaction; this is the
+// plain flag read/write used everywhere else.
+async function dbIsVerifiedSeller(uid) {
+  if (!uid) return false;
+  const row = await dbm().queryOne('SELECT is_verified_seller FROM users WHERE pi_uid = $1', [String(uid)]);
+  return !!(row && row.is_verified_seller);
+}
+async function dbSetVerifiedSeller(uid, on) {
+  if (!uid) return false;
+  await dbUpsertUser(uid, null);
+  await dbm().query('UPDATE users SET is_verified_seller = $2 WHERE pi_uid = $1', [String(uid), on !== false]);
+  return true;
+}
+
+// Verify / unverify a seller (DB): writes the verifications audit row
+// (status approved/rejected, decided_by_uid, decided_at) AND the users
+// flag, in ONE transaction. The flag is the live state; the rows are the
+// history. Returns true on success.
+async function dbSetVerification(uid, approved, decidedByUid) {
+  if (!uid) return false;
+  const db = dbm();
+  await db.withTx(async (tx) => {
+    await tx.query(
+      'INSERT INTO users (pi_uid, last_seen_at) VALUES ($1, now()) ON CONFLICT (pi_uid) DO UPDATE SET last_seen_at = now()',
+      [String(uid)]
+    );
+    await tx.query(
+      'INSERT INTO verifications (user_uid, status, decided_by_uid, decided_at) VALUES ($1, $2, $3, now())',
+      [String(uid), approved ? 'approved' : 'rejected', decidedByUid ? String(decidedByUid) : null]
+    );
+    await tx.query(
+      'UPDATE users SET is_verified_seller = $2 WHERE pi_uid = $1',
+      [String(uid), approved !== false]
+    );
+  });
+  return true;
+}
+
+// C16 (staff permissions, DB only): the owner (ADMIN_PI_USERNAMES) always
+// passes via isAdminUsername in the caller; anyone else needs an active
+// staff row carrying the named permission. Without a DB there are no staff
+// rows, so only the owner authorizes.
+async function hasStaffPermission(uid, permission) {
+  if (!uid || !permission || !dbEnabled()) return false;
+  const row = await dbm().queryOne(
+    'SELECT 1 AS x FROM staff_permissions sp JOIN staff s ON s.id = sp.staff_id ' +
+    'WHERE s.pi_uid = $1 AND s.is_active AND sp.permission = $2 LIMIT 1',
+    [String(uid), String(permission)]
+  );
+  return !!row;
+}
+
+// Load an order for a payout: by server order id or by original payment id.
+// Returns the orders row + its items + the computed ledger total, or null.
+async function dbLoadOrderForPayout(opts) {
+  const db = dbm();
+  const o = opts.serverOrderId
+    ? await db.queryOne('SELECT * FROM orders WHERE server_order_id = $1', [opts.serverOrderId])
+    : await db.queryOne('SELECT * FROM orders WHERE pi_payment_id = $1', [opts.origPaymentId]);
+  if (!o) return null;
+  const items = await db.query(
+    'SELECT listing_id, seller_uid, display_price_pi, qty FROM order_items WHERE order_id = $1',
+    [o.id]
+  );
+  const ledger = await db.payoutLedgerTotal(o.pi_payment_id);
+  return {
+    id: o.id, serverOrderId: o.server_order_id, piPaymentId: o.pi_payment_id,
+    buyerUid: o.buyer_uid, sellerUid: o.seller_uid, listingId: o.listing_id,
+    status: o.status, network: o.network,
+    amountTotal: Number(o.amount_total_pi), amountSeller: Number(o.amount_seller_pi),
+    shippedAt: o.shipped_at, deliveredAt: o.delivered_at, releaseAt: o.release_at,
+    items: items.map(function (it) {
+      return { listingId: String(it.listing_id), sellerUid: String(it.seller_uid), displayPrice: Number(it.display_price_pi), qty: Number(it.qty) || 1 };
+    }),
+    ledgerTotal: ledger,
+  };
+}
+// Seller share for one listing of a loaded order: 95% of the seller's list
+// price (display / 1.05 x 0.95), from the order_items line; for a
+// single-listing order without items, from amount_seller_pi.
+function dbSellerShareForOrder(order, sellerUid, listingId) {
+  if (!order) return null;
+  const items = order.items || [];
+  const lid = listingId ? String(listingId) : '';
+  if (lid) {
+    for (const it of items) {
+      if (String(it.listingId) === lid) {
+        if (String(it.sellerUid) !== String(sellerUid)) return null;
+        return round2(round2(it.displayPrice * it.qty) * 0.95 / 1.05);
+      }
+    }
+    if (!items.length && order.listingId && String(order.listingId) === lid && String(order.sellerUid) === String(sellerUid)) {
+      return round2(Number(order.amountSeller));
+    }
+    return null;
+  }
+  if (!items.length) {
+    return String(order.sellerUid) === String(sellerUid) ? round2(Number(order.amountSeller)) : null;
+  }
+  let sum = 0;
+  let found = false;
+  for (const it of items) {
+    if (String(it.sellerUid) === String(sellerUid)) { found = true; sum = round2(sum + round2(it.displayPrice * it.qty) * 0.95 / 1.05); }
+  }
+  return found ? round2(sum) : null;
+}
+// Seller uid for one listing of a loaded order (cart-aware).
+function dbOrderSellerUid(order, listingId) {
+  if (!order) return null;
+  const lid = listingId ? String(listingId) : '';
+  if (lid) {
+    for (const it of (order.items || [])) {
+      if (String(it.listingId) === lid) return String(it.sellerUid);
+    }
+    if (order.listingId && String(order.listingId) === lid) return String(order.sellerUid);
+    return null;
+  }
+  return String(order.sellerUid);
+}
+
+
+// Create the orders row (+ order_items + the 'paid' escrow event) for a
+// payment that just completed at Pi — the DB path of complete.js. All in
+// ONE transaction; idempotent on pi_payment_id (a replayed complete finds
+// the existing row and returns its server order id). The listings stub is
+// ensured first: orders.listing_id is a FK to listings(id), and a listing
+// signed before the cutover (KV era) has no DB row yet — the stub is
+// harmless (title '' + legacy_stub + status 'removed', never displayed).
+// amount_total_pi is the Pi payment amount; amount_seller_pi is the sum
+// of the per-seller shares (display x qty x 0.95 / 1.05). For a cart the
+// orders row carries the FIRST seller (the column is NOT NULL) and
+// listing_id NULL; order_items carries the per-line truth.
+async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrderId) {
+  const db = dbm();
+  const rec = orderRecordFrom(paymentId, buyerUid, order, amount);
+  const total = round2(Number(amount) || 0);
+  const sellers = Object.keys(rec.sellersByListing || {});
+  let sellerShare = 0;
+  for (const su of Object.keys(rec.sellerAmounts || {})) {
+    sellerShare = round2(sellerShare + round2(Number(rec.sellerAmounts[su]) * 0.95 / 1.05));
+  }
+  // order_items lines (UUID listing ids only — numeric legacy ids cannot
+  // go in the UUID column; their seller info stays in the payments row's
+  // order payload, which dbOrderRecord reads as a fallback).
+  const lines = [];
+  if (Array.isArray(order.items) && order.items.length) {
+    for (const it of order.items) {
+      if (!it || it.id == null || !it.sellerUid) continue;
+      if (!dbIsUuidListingId(String(it.id))) continue;
+      lines.push({
+        listingId: String(it.id).trim(),
+        sellerUid: String(it.sellerUid),
+        displayPrice: round2(Number(it.displayPrice) || 0),
+        qty: Math.max(1, Math.floor(Number(it.qty) || 1)),
+      });
+    }
+  } else if (order.listingId && order.sellerUid && dbIsUuidListingId(String(order.listingId))) {
+    lines.push({
+      listingId: String(order.listingId).trim(),
+      sellerUid: String(order.sellerUid),
+      displayPrice: round2(Number(order.displayPrice) || 0),
+      qty: 1,
+    });
+  }
+  const singleListingId = (lines.length === 1 && sellers.length <= 1) ? lines[0].listingId : null;
+  const sellerUid = sellers.length === 1 ? sellers[0] : (lines.length ? lines[0].sellerUid : (rec.sellerUid || null));
+  if (!sellerUid) return null;
+  const shipping = round2(Number(order.shipping) || 0);
+  const insurance = round2(Number(order.insFee) || 0);
+  const couponCode = order.coupon ? String(order.coupon).toUpperCase() : null;
+  return db.withTx(async (tx) => {
+    await dbUpsertUser(buyerUid, null);
+    for (const su of sellers) await dbUpsertUser(su, null);
+    // Ensure the listings stub exists for the single listing (FK).
+    if (singleListingId) {
+      const line = lines[0];
+      await tx.query(
+        'INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, legacy_stub, status) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7) ON CONFLICT (id) DO NOTHING',
+        [singleListingId, line.sellerUid, '', round2(line.displayPrice / 1.05), line.displayPrice, db.network(), 'removed']
+      );
+    }
+    const inserted = await tx.query(
+      'INSERT INTO orders (buyer_uid, seller_uid, listing_id, status, network, pi_payment_id, amount_total_pi, amount_seller_pi, shipping_pi, insurance_pi, coupon_code, server_order_id) ' +
+      'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ' +
+      'ON CONFLICT (pi_payment_id) DO NOTHING RETURNING id, server_order_id',
+      [buyerUid, sellerUid, singleListingId, 'escrow_paid', db.network(), paymentId, total, sellerShare, shipping, insurance, couponCode, serverOrderId]
+    );
+    let orderRow = inserted[0] || null;
+    if (!orderRow) {
+      orderRow = await tx.queryOne('SELECT id, server_order_id FROM orders WHERE pi_payment_id = $1', [paymentId]);
+      if (!orderRow) return null;
+      return { orderId: orderRow.id, serverOrderId: orderRow.server_order_id, replayed: true };
+    }
+    for (const ln of lines) {
+      await tx.query(
+        'INSERT INTO order_items (order_id, listing_id, seller_uid, display_price_pi, qty) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING',
+        [orderRow.id, ln.listingId, ln.sellerUid, ln.displayPrice, ln.qty]
+      );
+    }
+    await tx.query(
+      "INSERT INTO escrow_events (order_id, event_type, amount_pi, actor_uid, actor_role, network) VALUES ($1, 'paid', $2, $3, 'buyer', $4)",
+      [orderRow.id, total, buyerUid, db.network()]
+    );
+    return { orderId: orderRow.id, serverOrderId: orderRow.server_order_id, replayed: false };
+  });
+}
+
 const approvedPayments = new Map(); // paymentId -> approved record
 const orderRecords = new Map(); // paymentId -> server order record
 const payoutLedger = new Map(); // origPaymentId -> cumulative paid (fallback only)
@@ -712,8 +1215,19 @@ function orderRecordFrom(paymentId, buyerUid, order, amount) {
   }
   return { paymentId, buyerUid: buyerUid || null, sellerUid, sellersByListing, sellerAmounts, amount: round2(Number(amount) || 0), createdAt: Date.now() };
 }
-async function storeOrderRecord(paymentId, rec) { return storeSet(orderRecords, paymentId, 'jiro:order:' + paymentId, rec); }
+async function storeOrderRecord(paymentId, rec) {
+  // DB: the order record lives in the payments row (pre-complete, with the
+  // order payload) or the orders row (post-complete) — see dbOrderRecord.
+  // storeApprovedRecord already wrote the payments row at approve time, so
+  // there is nothing more to store here.
+  if (dbEnabled()) {
+    const r = await dbOrderRecord(paymentId);
+    return !!r;
+  }
+  return storeSet(orderRecords, paymentId, 'jiro:order:' + paymentId, rec);
+}
 async function getOrderRecord(paymentId) {
+  if (dbEnabled()) return dbOrderRecord(paymentId);
   const v = await storeGet(orderRecords, paymentId, 'jiro:order:' + paymentId);
   return v === undefined ? null : v;
 }
@@ -722,17 +1236,48 @@ async function getOrderRecord(paymentId) {
 // Returns false when there is no record (pre-F4 order) — the caller
 // then skips the gate instead of inventing state.
 async function markOrderState(paymentId, patch) {
+  // DB: escrow state lives in orders.status (transition_order records every
+  // change) — there are no KV flags to patch. True when the order exists.
+  if (dbEnabled()) return !!(await dbOrderRecord(paymentId));
   const rec = await getOrderRecord(paymentId);
   if (!rec) return false;
   await storeOrderRecord(paymentId, Object.assign({}, rec, patch));
   return true;
 }
-async function storeApprovedRecord(paymentId, rec) { return storeSet(approvedPayments, paymentId, 'jiro:approved:' + paymentId, rec); }
+async function storeApprovedRecord(paymentId, rec) {
+  if (dbEnabled()) {
+    if (!rec || !rec.buyerUid) return false;
+    await dbUpsertUser(rec.buyerUid, null);
+    await dbm().query(
+      'INSERT INTO payments (pi_payment_id, payer_uid, amount_pi, status, network, order_payload) VALUES ($1, $2, $3, $4, $5, $6::jsonb) ' +
+      'ON CONFLICT (pi_payment_id) DO UPDATE SET status = EXCLUDED.status, order_payload = EXCLUDED.order_payload, amount_pi = EXCLUDED.amount_pi WHERE payments.status <> $7',
+      [paymentId, rec.buyerUid, round2(Number(rec.amount) || 0), 'approved', dbm().network(), rec.order ? JSON.stringify(rec.order) : null, 'completed']
+    );
+    return true;
+  }
+  return storeSet(approvedPayments, paymentId, 'jiro:approved:' + paymentId, rec);
+}
 async function getApprovedRecord(paymentId) {
+  if (dbEnabled()) {
+    const row = await dbGetPaymentRow(paymentId);
+    if (!row || row.status !== 'approved') return null;
+    const ord = row.order_payload ? ((typeof row.order_payload === 'string') ? JSON.parse(row.order_payload) : row.order_payload) : null;
+    return { paymentId: paymentId, amount: Number(row.amount_pi), order: ord, buyerUid: row.payer_uid, approvedAt: dbMs(row.created_at) || Date.now() };
+  }
   const v = await storeGet(approvedPayments, paymentId, 'jiro:approved:' + paymentId);
   return v === undefined ? null : v;
 }
 async function storeCompletedRecord(paymentId, verified) {
+  if (dbEnabled()) {
+    const v = verified || {};
+    if (!v.user_uid) return false;
+    await dbm().query(
+      'INSERT INTO payments (pi_payment_id, payer_uid, amount_pi, status, network, txid, completed_at) VALUES ($1, $2, $3, $4, $5, $6, now()) ' +
+      'ON CONFLICT (pi_payment_id) DO UPDATE SET status = EXCLUDED.status, txid = COALESCE(EXCLUDED.txid, payments.txid), completed_at = COALESCE(payments.completed_at, now())',
+      [paymentId, v.user_uid, round2(Number(v.amount) || 0), 'completed', dbm().network(), v.txid || null]
+    );
+    return true;
+  }
   await storeSet(completedPayments, paymentId, 'jiro:completed:' + paymentId, verified);
   if (kvEnabled() && verified && verified.user_uid) {
     try { await kvCmd('SADD', 'jiro:mine:' + verified.user_uid, paymentId); } catch (e) { kvWarn(e); }
@@ -740,10 +1285,28 @@ async function storeCompletedRecord(paymentId, verified) {
   return true;
 }
 async function getCompletedRecord(paymentId) {
+  if (dbEnabled()) {
+    const row = await dbGetPaymentRow(paymentId);
+    if (!row || row.status !== 'completed') return null;
+    return {
+      identifier: paymentId, amount: Number(row.amount_pi), user_uid: row.payer_uid,
+      memo: '', direction: 'user_to_app', network: row.network || dbm().network(),
+      txid: row.txid || null,
+      status: { developer_approved: true, transaction_verified: true, developer_completed: true, cancelled: false },
+      serverOrderId: row.ord_server_order_id || null,
+    };
+  }
   const v = await storeGet(completedPayments, paymentId, 'jiro:completed:' + paymentId);
   return v === undefined ? null : v;
 }
 async function listMyCompletedPaymentIds(uid) {
+  if (dbEnabled()) {
+    const rows = await dbm().query(
+      'SELECT pi_payment_id FROM payments WHERE payer_uid = $1 AND status = $2 ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 200',
+      [String(uid), 'completed']
+    );
+    return rows.map(function (r) { return r.pi_payment_id; });
+  }
   if (kvEnabled()) {
     try {
       const members = await kvCmd('SMEMBERS', 'jiro:mine:' + uid);
@@ -755,11 +1318,16 @@ async function listMyCompletedPaymentIds(uid) {
   return ids;
 }
 async function getReleaseEntry(key) {
+  if (dbEnabled()) return dbGetReleaseEntry(key);
   const v = await storeGet(releaseRegistry, key, 'jiro:release:' + key);
   return v === undefined ? null : v;
 }
-async function setReleaseEntry(key, entry) { return storeSet(releaseRegistry, key, 'jiro:release:' + key, entry); }
+async function setReleaseEntry(key, entry) {
+  if (dbEnabled()) return dbSetReleaseEntry(key, entry);
+  return storeSet(releaseRegistry, key, 'jiro:release:' + key, entry);
+}
 async function persistListingRecord(kind, listingId) {
+  if (dbEnabled()) return dbUpsertListingStub(kind, listingId);
   const mapKey = kind + ':' + listingIdNorm(listingId);
   const entry = listingPriceRegistry.get(mapKey);
   if (!entry) return false;
@@ -767,6 +1335,11 @@ async function persistListingRecord(kind, listingId) {
   return true;
 }
 async function getListingRecord(kind, listingId) {
+  if (dbEnabled()) {
+    const row = await dbGetListingRow(kind, listingId);
+    if (row) return row;
+    // No DB row (numeric legacy id, or never signed): fall through to KV/memory.
+  }
   const mapKey = kind + ':' + listingIdNorm(listingId);
   const v = await storeGet(listingPriceRegistry, mapKey, 'jiro:listing:' + mapKey);
   return v === undefined ? null : v;
@@ -778,6 +1351,10 @@ async function getListingRecord(kind, listingId) {
 // was created at all. Never decide from the Map when KV is enabled —
 // another isolate may have debited the ledger since this one cached it.
 async function ledgerAdd(origPaymentId, delta) {
+  // DB: the ledger is the computed SUM over payouts — there is no counter
+  // to reserve/release. Returns the current total; the payout routines
+  // own the payouts rows (the reservation IS the row).
+  if (dbEnabled()) return round2(await dbm().payoutLedgerTotal(origPaymentId));
   const key = 'jiro:ledger:' + origPaymentId;
   if (kvEnabled()) {
     try {
@@ -798,6 +1375,7 @@ async function ledgerRelease(origPaymentId, amount) {
   return ledgerAdd(origPaymentId, -amount);
 }
 async function ledgerTotal(origPaymentId) {
+  if (dbEnabled()) return round2(await dbm().payoutLedgerTotal(origPaymentId));
   const key = 'jiro:ledger:' + origPaymentId;
   if (kvEnabled()) {
     try { const v = await kvCmd('GET', key); const n = Number(v); if (Number.isFinite(n)) return n; } catch (e) { kvWarn(e); }
@@ -854,6 +1432,7 @@ function orderCouponOf(order) {
 // approve -> complete flow does not reject its own coupon.
 async function couponUsed(code, uid, ownPaymentId) {
   if (!code || !uid) return false;
+  if (dbEnabled()) return dbCouponUsed(code, uid, ownPaymentId);
   const mapKey = String(code).toUpperCase() + ':' + String(uid);
   if (kvEnabled()) {
     try {
@@ -871,6 +1450,10 @@ async function couponUsed(code, uid, ownPaymentId) {
 // already-held), false when another paymentId holds it.
 async function couponReserve(code, uid, paymentId) {
   if (!code || !uid || !paymentId) return false;
+  // DB: no approve-time reservation row (the table has no TTL). The atomic
+  // claim at complete time (PK) is the guarantee; the loser is refused at
+  // complete, before any money moves.
+  if (dbEnabled()) return dbCouponReserve(code, uid, paymentId);
   const mapKey = String(code).toUpperCase() + ':' + String(uid);
   if (kvEnabled()) {
     try {
@@ -888,6 +1471,7 @@ async function couponReserve(code, uid, paymentId) {
 }
 async function markCouponUsed(code, uid, paymentId) {
   if (!code || !uid) return false;
+  if (dbEnabled()) return dbClaimCoupon(code, uid, paymentId);
   const mapKey = String(code).toUpperCase() + ':' + String(uid);
   if (kvEnabled()) {
     try {
@@ -949,6 +1533,7 @@ function incompletePaymentKey(p) {
 }
 async function isVerifiedSeller(uid) {
   if (!uid) return false;
+  if (dbEnabled()) return dbIsVerifiedSeller(uid);
   if (kvEnabled()) {
     try { const v = await kvCmd('SISMEMBER', 'jiro:verified:sellers', String(uid)); return v === 1 || v === '1'; }
     catch (e) { kvWarn(e); return false; }
@@ -956,7 +1541,9 @@ async function isVerifiedSeller(uid) {
   return false;
 }
 async function setVerifiedSeller(uid, on) {
-  if (!uid || !kvEnabled()) return false;
+  if (!uid) return false;
+  if (dbEnabled()) return dbSetVerifiedSeller(uid, on);
+  if (!kvEnabled()) return false;
   try { await kvCmd(on === false ? 'SREM' : 'SADD', 'jiro:verified:sellers', String(uid)); return true; }
   catch (e) { kvWarn(e); return false; }
 }
@@ -1058,6 +1645,9 @@ const sellerSales = new Map(); // sellerUid -> total Pi sold (fallback/cache)
 const recordedSales = new Set(); // paymentIds already counted (fallback)
 async function recordSellerSale(paymentId, order) {
   if (!paymentId || !order || typeof order !== 'object' || order.boost === true) return;
+  // DB: the orders row inserted at complete IS the record — sellerTotalSales
+  // derives from it. Nothing more to write.
+  if (dbEnabled()) return;
   const rows = [];
   if (Array.isArray(order.items) && order.items.length > 0) {
     for (const it of order.items) {
@@ -1093,6 +1683,7 @@ async function recordSellerSale(paymentId, order) {
 }
 async function sellerTotalSales(uid) {
   if (!uid) return 0;
+  if (dbEnabled()) return dbm().sellerTotalSalesDb(uid);
   if (kvEnabled()) {
     try {
       const raw = await kvCmd('GET', 'jiro:sales:' + String(uid));
@@ -1198,4 +1789,7 @@ module.exports = {
   orderRecords,
   payoutLedger,
   couponUsage,
+  dbEnabled, hasStaffPermission, dbUpsertUser, dbCreateOrderRecord,
+  dbSetVerification, dbLoadOrderForPayout, dbSellerShareForOrder,
+  dbOrderSellerUid,
 };
