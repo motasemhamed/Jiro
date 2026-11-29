@@ -29,8 +29,10 @@ module.exports = async (req, res) => {
   if (req.method !== 'POST') {
     return lib.genericError(res, 405, 'method_not_allowed', reqId);
   }
-  // F9 (P6): fail hard on Vercel without KV env.
-  if (lib.kvRequired(res, reqId)) return;
+  // F9 (P6): fail hard on Vercel without KV env — unless the DB is
+  // enabled (Plan B): then the registries live in Postgres and KV is
+  // needed only for the rate-limit counters (which fail open).
+  if (!lib.dbEnabled() && lib.kvRequired(res, reqId)) return;
   // F5: rate limiting (per endpoint + client IP; 429 + Retry-After).
   if (await lib.checkRateLimit(req, res, 'incomplete')) return;
   try {
@@ -131,9 +133,22 @@ module.exports = async (req, res) => {
     }
     const fresh = await lib.piGetPayment(apiKey, identifier);
     const verified = lib.verifiedView(fresh || v.payment);
-    const serverOrderId = lib.newServerOrderId();
+    let serverOrderId = lib.newServerOrderId();
     verified.serverOrderId = serverOrderId;
     await lib.storeCompletedRecord(identifier, verified);
+    // Plan B: the orders row (+ items + 'paid' event) — same as
+    // complete.js. A failure here after Pi completed is a 502 (the buyer
+    // still recovers locally via mine.js).
+    if (lib.dbEnabled()) {
+      const created = await lib.dbCreateOrderRecord(identifier, me.uid, apprRec.order, verified.amount, serverOrderId);
+      if (!created) {
+        return lib.genericError(res, 502, 'db_order_create_failed', reqId);
+      }
+      if (created.serverOrderId !== serverOrderId) {
+        serverOrderId = created.serverOrderId;
+        verified.serverOrderId = serverOrderId;
+      }
+    }
     const orderRec = lib.orderRecordFrom(identifier, me.uid, apprRec.order, verified.amount);
     await lib.storeOrderRecord(identifier, Object.assign({}, orderRec, { status: 'completed', serverOrderId, completedAt: Date.now() }));
     await lib.recordSellerSale(identifier, apprRec.order);

@@ -58,6 +58,7 @@
 // interoperate. resumeIncompletePayment now lives in _lib.js (shared).
 
 const lib = require('./_lib.js');
+const releaseDb = require('./_release.js'); // Plan B: the shared DB payout routine
 
 const KINDS = ['release', 'refund', 'partial_seller', 'partial_buyer', 'a2u', 'insurance'];
 
@@ -114,8 +115,10 @@ module.exports = async (req, res) => {
   if (req.method !== 'POST') {
     return lib.genericError(res, 405, 'method_not_allowed', reqId);
   }
-  // F9 (P6): fail hard on Vercel without KV env.
-  if (lib.kvRequired(res, reqId)) return;
+  // F9 (P6): fail hard on Vercel without KV env — unless the DB is
+  // enabled (Plan B): the registries live in Postgres (executeDbPayout)
+  // and KV is needed only for the rate-limit counters (which fail open).
+  if (!lib.dbEnabled() && lib.kvRequired(res, reqId)) return;
   // F5: rate limiting (per endpoint + client IP; 429 + Retry-After).
   if (await lib.checkRateLimit(req, res, 'release')) return;
   // F4: hoisted so the catch can gate Pi error detail to the admin only.
@@ -290,7 +293,15 @@ module.exports = async (req, res) => {
     if (kind !== 'a2u') {
       gateRec = await lib.getOrderRecord(origPaymentId);
     }
-    if (gateRec) {
+    // Plan B: on the DB path the F10 KV-flag gate is SKIPPED —
+    // transition_order() is the C2 gate (state machine + actor + window),
+    // probed in the payout claim before money moves and enforced again
+    // in the finalize. Consequences (by design): a refund from
+    // 'delivered' is refused (invalid_transition, 409) — the buyer opens
+    // a dispute and the arbitrator decides the refund; a release after
+    // confirmation/refund is refused the same way ('released'/'refunded'
+    // are terminal). gateRec is still used below for the toStatus pick.
+    if (!lib.dbEnabled() && gateRec) {
       const lid = listingId ? lib.listingIdNorm(listingId) : '';
       const confirmedListings = gateRec.confirmedListings || {};
       const refundedListings = gateRec.refundedListings || {};
@@ -320,6 +331,45 @@ module.exports = async (req, res) => {
 
     // 4) Execute, serialised (one A2U at a time).
     const payout = await lib.runA2UExclusive(async () => {
+      // Plan B (DB path): one shared routine for every kind — the claim
+      // (ledger + transition probe + dedup), the Pi pay, and the finalize
+      // (payout row + transition_order + escrow event) live in _release.js.
+      if (lib.dbEnabled()) {
+        // toStatus from the order's current status: a refund that cancels
+        // an unshipped order ends 'cancelled' (refund-first is satisfied
+        // by the payout row the finalize writes first); a dispute refund
+        // ends 'refunded'; partials end 'resolved_partial'. Insurance and
+        // a2u move no order state.
+        let toStatus = null;
+        if (kind === 'release') toStatus = 'released';
+        else if (kind === 'refund') toStatus = (gateRec && gateRec.status === 'escrow_paid') ? 'cancelled' : 'refunded';
+        else if (kind === 'partial_seller' || kind === 'partial_buyer') toStatus = 'resolved_partial';
+        const r = await releaseDb.executeDbPayout({
+          orderId: orderId || null,
+          serverOrderId: serverOrderId || null,
+          kind: kind,
+          amount: amount,
+          recipientUid: uid,
+          memo: memo,
+          listingId: listingId || null,
+          attemptId: attemptId,
+          idemKey: key,
+          toStatus: toStatus,
+          actorUid: me.uid,
+          actorRole: isAdmin ? 'admin' : 'buyer',
+          requireReleaseAt: mode === 'auto',
+        });
+        if (r.outcome === 'released') return r.result;
+        if (r.outcome === 'skipped' && r.reason === 'already_paid') {
+          // The replay check at the top should have caught this (the row
+          // is 'done'); re-read it once before failing.
+          const again = await lib.getReleaseEntry(key);
+          if (again && again.state === 'done' && again.result) return again.result;
+        }
+        const e = new Error(r.reason || 'payout_failed');
+        e.dbOutcome = r;
+        throw e;
+      }
       const entry = await lib.getReleaseEntry(key);
       const pi = getPi();
       if (!pi) throw new Error('payout_not_configured');
@@ -426,7 +476,10 @@ module.exports = async (req, res) => {
     // covers several); confirmed is order-level and set only for
     // single-listing orders; refundedFull only when the refund returned
     // the whole original payment.
-    try {
+    // DB: the order state already moved via transition_order() in the
+    // finalize — there are no KV flags to patch (markOrderState is a
+    // no-op on the DB path).
+    if (!lib.dbEnabled()) try {
       if (kind !== 'a2u' && gateRec && orig) {
         if (kind === 'release') {
           const patch = { confirmedListings: Object.assign({}, gateRec.confirmedListings || {}) };
@@ -450,6 +503,21 @@ module.exports = async (req, res) => {
 
     return res.status(200).json({ ok: true, payout });
   } catch (err) {
+    // Plan B: the DB routine's business outcomes carry dbOutcome.
+    if (err && err.dbOutcome) {
+      const o = err.dbOutcome;
+      if (o.reason === 'payout_exceeds_remaining') return lib.genericError(res, 422, 'payout_exceeds_remaining', reqId);
+      if (o.reason === 'order_not_found') return lib.genericError(res, 422, 'order_not_found', reqId);
+      if (o.reason === 'invalid_transition') return lib.genericError(res, 409, 'invalid_transition', reqId);
+      if (o.reason === 'payout_needs_review') return lib.genericError(res, 409, 'payout_needs_review', reqId);
+      if (o.reason === 'in_flight') return lib.genericError(res, 409, 'payout_in_flight', reqId);
+      if (o.reason === 'too_early') return lib.genericError(res, 422, 'release_too_early', reqId);
+      if (o.reason === 'wrong_network') return lib.genericError(res, 422, 'wrong_network', reqId);
+      if (o.reason === 'not_delivered') return lib.genericError(res, 422, 'not_delivered', reqId);
+      if (o.reason === 'dispute_open') return lib.genericError(res, 422, 'dispute_open', reqId);
+      if (o.reason === 'bad_payout_request') return lib.genericError(res, 400, 'bad_payout_request', reqId);
+      // finalize_failed / pi_payment_failed / others: fall through to the 502 below.
+    }
     // The ledger refused: the cumulative payout would exceed the original
     // payment. This is a client error, not a payout failure.
     if (err && err.code === 'payout_exceeds_remaining') {

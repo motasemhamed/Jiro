@@ -19,8 +19,11 @@ module.exports = async (req, res) => {
   if (req.method !== 'POST') {
     return lib.genericError(res, 405, 'method_not_allowed', reqId);
   }
-  // F9 (P6): fail hard on Vercel without KV env.
-  if (lib.kvRequired(res, reqId)) return;
+  // F9 (P6): fail hard on Vercel without KV env — unless the DB is
+  // enabled (Plan B): verification lives in the verifications table +
+  // the users flag (dbSetVerification) and KV is needed only for the
+  // rate-limit counters (which fail open).
+  if (!lib.dbEnabled() && lib.kvRequired(res, reqId)) return;
   // F5: rate limiting (per endpoint + client IP; 429 + Retry-After).
   if (await lib.checkRateLimit(req, res, 'admin')) return;
   try {
@@ -38,12 +41,23 @@ module.exports = async (req, res) => {
     if (!me) {
       return lib.genericError(res, 401, 'invalid_access_token', reqId);
     }
-    if (!lib.isAdminUsername(me.username)) {
+    // Plan B (C16): the owner always authorizes; anyone else needs an
+    // active staff row carrying the 'users' permission. The staff table
+    // is empty today, so only the owner authorizes — no behaviour change
+    // for the owner.
+    const isOwner = lib.isAdminUsername(me.username);
+    const isStaff = !isOwner && lib.dbEnabled() && (await lib.hasStaffPermission(me.uid, 'users'));
+    if (!isOwner && !isStaff) {
       return lib.genericError(res, 403, 'admin_only', reqId);
     }
-    const ok = await lib.setVerifiedSeller(uid, action === 'verify-seller');
-    if (!ok) {
-      return lib.genericError(res, 503, 'kv_not_configured', reqId);
+    if (lib.dbEnabled()) {
+      // DB: the verifications audit row + the users flag, one transaction.
+      await lib.dbSetVerification(uid, action === 'verify-seller', me.uid);
+    } else {
+      const ok = await lib.setVerifiedSeller(uid, action === 'verify-seller');
+      if (!ok) {
+        return lib.genericError(res, 503, 'kv_not_configured', reqId);
+      }
     }
     return res.status(200).json({ ok: true, action: action, uid: uid, verified: action === 'verify-seller', requestId: reqId });
   } catch (err) {

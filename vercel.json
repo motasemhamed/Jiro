@@ -9,5 +9,12 @@
         }
       ]
     }
-  ]
+  ],
+  "schedules": {
+    "jiro-auto-release": {
+      "path": "/api/cron/auto-release",
+      "schedule": "*/15 * * * *",
+      "timezone": "Africa/Cairo"
+    }
+  }
 }

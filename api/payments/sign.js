@@ -25,8 +25,11 @@ module.exports = async (req, res) => {
   if (req.method !== 'POST') {
     return lib.genericError(res, 405, 'method_not_allowed', reqId);
   }
-  // F9 (P6): fail hard on Vercel without KV env.
-  if (lib.kvRequired(res, reqId)) return;
+  // F9 (P6): fail hard on Vercel without KV env — unless the DB is
+  // enabled (Plan B): then the listing registry lives in Postgres
+  // (persistListingRecord upserts the listings stub for UUID ids) and KV
+  // is needed only for the rate-limit counters (which fail open).
+  if (!lib.dbEnabled() && lib.kvRequired(res, reqId)) return;
   // F5: rate limiting (per endpoint + client IP; 429 + Retry-After).
   if (await lib.checkRateLimit(req, res, 'sign')) return;
   try {
@@ -85,7 +88,7 @@ module.exports = async (req, res) => {
       }
     }
     const sig = lib.signListingPrice(apiKey, kind, listingId, price, me.uid);
-    await lib.persistListingRecord(kind, listingId); // F4 (C2): KV ownership record
+    await lib.persistListingRecord(kind, listingId); // F4 (C2): ownership record (DB stub for UUID ids, KV otherwise)
     return res.status(200).json({ ok: true, sig, uid: me.uid, kind, listingId, price });
   } catch (err) {
     try { console.error('sign error [' + reqId + ']:', String((err && err.message) || err)); } catch (e) {}
