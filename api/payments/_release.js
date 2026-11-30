@@ -333,9 +333,9 @@ async function executeDbPayout(opts) {
     listingId: listingId, orderId: claim.order ? claim.order.id : null,
   };
   // Plan B seed (test orders): NO Pi payment exists behind this order,
-  // so there is nothing to pay out — and paying the 95 Pi seller share
-  // from the app wallet for a test would drain it (95 out with no
-  // 105.6 in). A test payout is a DRY RUN: payViaPi is NEVER called
+  // so there is nothing to pay out — and paying the 98 Pi seller share
+  // from the app wallet for a test would drain it (98 out with no
+  // 102.6 in). A test payout is a DRY RUN: payViaPi is NEVER called
   // (no paymentId, no txid), the order still transitions and the
   // payout decision is still recorded (status 'completed', result
   // dryRun:true, migrated_from='test-seed' at claim time so the ledger

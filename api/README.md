@@ -115,9 +115,9 @@ console checklist item `process_transaction` flips to true.
 
 ## F1 (2026-11-27) — commission math + price signatures
 
-- Buyer total: the display price already includes the 5% buyer commission, so
-  the buyer pays display + shipping + tax only (a 100 Pi item: 105.6 Pi with
-  shipping). The seller receives list price x 0.95 (95 Pi). No second 5% is
+- Buyer total: the display price already includes the 2% buyer commission, so
+  the buyer pays display + shipping + tax only (a 100 Pi item: 102.6 Pi with
+  shipping). The seller receives list price x 0.98 (98 Pi). No second 2% is
   added anywhere (frontend `breakdown()`, `expectedCartTotal`,
   `expectedSingleTotal`, `expectedOrderTotal`).
 - Demo (seeded, ids 1-42) listings are NOT purchasable: any order for a
@@ -354,7 +354,7 @@ console checklist item `process_transaction` flips to true.
 - **C3 release amount bound to the seller share** (`release.js` + `_lib.js`
   `orderRecordFrom`): the order record now persists `sellerAmounts`
   (display-price subtotal per sellerUid). A release / partial_seller over
-  `round2(sellerAmounts[sellerUid] * 0.95 / 1.05)` is refused with 422
+  `round2(sellerAmounts[sellerUid] * 0.98 / 1.02)` is refused with 422
   `amount_exceeds_seller_share`; legacy orders without `sellerAmounts`
   fall back to the listing registry price, else 422 `seller_share_unknown`.
 - **P1 re-sign updates the price** (`signListingPrice`): a same-owner

@@ -61,7 +61,7 @@ module.exports = async (req, res) => {
     }
     if (action === 'seed-test-order') {
       // Plan B seed (live purchase test, 2026-11-29): create a TEST
-      // order (100 Pi, buyer total 105.6, seller payout 95, shipping
+      // order (100 Pi, buyer total 102.6, seller payout 98, shipping
       // 0.6) directly in the DB — no Pi payment, no second person —
       // so the owner can exercise the full lifecycle (ship -> deliver
       // -> confirm -> released, plus dispute / extension / rating
@@ -101,23 +101,23 @@ module.exports = async (req, res) => {
           [ownerUid, me.username || null]);
         await tx.query(
           'INSERT INTO listings (id, seller_uid, title, description, category, condition, price_pi, display_price_pi, defects, has_video, has_diagnostic, photo_count, status, is_demo, legacy_stub, network, migrated_from, migrated_at) ' +
-          "VALUES ($1, $2, $3, $4, 'other', 'used', 100, 105, $5, FALSE, FALSE, 0, 'removed', TRUE, FALSE, 'testnet', 'test-seed', now())",
+          "VALUES ($1, $2, $3, $4, 'other', 'used', 100, 102, $5, FALSE, FALSE, 0, 'removed', TRUE, FALSE, 'testnet', 'test-seed', now())",
           [listingId, ownerUid, 'TEST — Test order item (100 π)',
            'Test listing created by the admin seed action. Not a real item — never sold, never shown in the store.',
            'Test listing — not a real item.']);
         const orderRow = await tx.queryOne(
           'INSERT INTO orders (server_order_id, buyer_uid, seller_uid, listing_id, status, network, pi_payment_id, amount_total_pi, amount_seller_pi, shipping_pi, buyer_fee_pi, insurance_pi, discount_pi, migrated_from, migrated_at) ' +
-          "VALUES ($1, $2, $3, $4, 'escrow_paid', 'testnet', $5, 105.60, 95.00, 0.60, 0, 0, 0, 'test-seed', now()) RETURNING id",
+          "VALUES ($1, $2, $3, $4, 'escrow_paid', 'testnet', $5, 102.60, 98.00, 0.60, 0, 0, 0, 'test-seed', now()) RETURNING id",
           [serverOrderId, ownerUid, ownerUid, listingId, paymentId]);
         await tx.query(
-          'INSERT INTO order_items (order_id, listing_id, seller_uid, display_price_pi, qty) VALUES ($1, $2, $3, 105.00, 1)',
+          'INSERT INTO order_items (order_id, listing_id, seller_uid, display_price_pi, qty) VALUES ($1, $2, $3, 102.00, 1)',
           [orderRow.id, listingId, ownerUid]);
         await tx.query(
-          'INSERT INTO payments (pi_payment_id, order_id, network, payer_uid, amount_pi, status, txid, completed_at, order_payload) VALUES ($1, $2, $3, $4, 105.60, $5, NULL, now(), $6::jsonb)',
+          'INSERT INTO payments (pi_payment_id, order_id, network, payer_uid, amount_pi, status, txid, completed_at, order_payload) VALUES ($1, $2, $3, $4, 102.60, $5, NULL, now(), $6::jsonb)',
           [paymentId, orderRow.id, 'testnet', ownerUid, 'completed',
-           JSON.stringify({ test: true, kind: 'seed-test-order', listingId: listingId, serverOrderId: serverOrderId, amounts: { display: 100, buyerTotal: 105.6, sellerPayout: 95, shipping: 0.6 } })]);
+           JSON.stringify({ test: true, kind: 'seed-test-order', listingId: listingId, serverOrderId: serverOrderId, amounts: { display: 100, buyerTotal: 102.6, sellerPayout: 98, shipping: 0.6 } })]);
         await tx.query(
-          "INSERT INTO escrow_events (order_id, event_type, amount_pi, actor_uid, actor_role, network) VALUES ($1, 'paid', 105.60, $2, 'buyer', 'testnet')",
+          "INSERT INTO escrow_events (order_id, event_type, amount_pi, actor_uid, actor_role, network) VALUES ($1, 'paid', 102.60, $2, 'buyer', 'testnet')",
           [orderRow.id, ownerUid]);
         return { orderId: orderRow.id };
       });
@@ -129,7 +129,7 @@ module.exports = async (req, res) => {
         orderId: String(created.orderId),
         listingId: listingId,
         paymentId: paymentId,
-        amounts: { display: 100, buyerTotal: 105.6, sellerPayout: 95, shipping: 0.6 },
+        amounts: { display: 100, buyerTotal: 102.6, sellerPayout: 98, shipping: 0.6 },
         requestId: reqId,
       });
     }

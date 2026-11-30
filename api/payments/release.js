@@ -62,19 +62,19 @@ const releaseDb = require('./_release.js'); // Plan B: the shared DB payout rout
 
 const KINDS = ['release', 'refund', 'partial_seller', 'partial_buyer', 'a2u', 'insurance'];
 
-// F9 (C3): the server-computed seller share for a release — 95% of the
-// seller's list price (display / 1.05 x 0.95). From the order record's
+// F9 (C3): the server-computed seller share for a release — 98% of the
+// seller's list price (display / 1.02 x 0.98). From the order record's
 // sellerAmounts when present; else the listing registry price for a
 // single-listing order; null when neither is available (the payout is
 // then refused with seller_share_unknown).
 async function sellerShareFor(origPaymentId, sellerUid, listingId) {
   const rec = await lib.getOrderRecord(origPaymentId);
   if (rec && rec.sellerAmounts && Number.isFinite(Number(rec.sellerAmounts[sellerUid]))) {
-    return lib.round2(Number(rec.sellerAmounts[sellerUid]) * 0.95 / 1.05);
+    return lib.round2(Number(rec.sellerAmounts[sellerUid]) * 0.98 / 1.02);
   }
   if (listingId) {
     const lr = (await lib.getListingRecord('listing', listingId)) || (await lib.getListingRecord('agreed', listingId));
-    if (lr && Number(lr.price) > 0) return lib.round2(Number(lr.price) * 0.95 / 1.05);
+    if (lr && Number(lr.price) > 0) return lib.round2(Number(lr.price) * 0.98 / 1.02);
   }
   return null;
 }
@@ -262,8 +262,8 @@ module.exports = async (req, res) => {
         }
       }
       // F9 (C3): the release amount is bound to the SERVER-computed
-      // seller share — 95% of the seller's list price (display / 1.05
-      // x 0.95). The caller can no longer drain the whole pot (shipping
+      // seller share — 98% of the seller's list price (display / 1.02
+      // x 0.98). The caller can no longer drain the whole pot (shipping
       // + buyer commission included) to one seller, or pay seller A the
       // cart's total while seller B gets nothing.
       if (kind === 'release' || kind === 'partial_seller') {

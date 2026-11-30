@@ -11,9 +11,9 @@
 //   still needed for production — see the fix log).
 // - M35: coupons are validated server-side from this table.
 // F1 (reviewer report 2026-11-27):
-// - #11: the buyer total no longer adds a second 5% — the display price
-//   already includes it. A 100 Pi item now expects exactly 105.6 Pi
-//   (105 + 0.6 shipping); the seller is paid 95 (see release.js / F2).
+// - #11: the buyer total no longer adds a second 2% — the display price
+//   already includes it. A 100 Pi item now expects exactly 102.6 Pi
+//   (102 + 0.6 shipping); the seller is paid 98 (see release.js / F2).
 // - #7: demo (seeded) listings are NOT purchasable — any order for a catalog
 //   id is rejected outright.
 // - Missed gap: user-listing prices are verified by an HMAC signature
@@ -86,7 +86,7 @@ const APP_SLUG = 'jiro-gzyr';
 const SEED_CATALOG = {1:[14.5,"Nile Tech Store"],2:[6.5,"Youssef K."],3:[7.8,"Style Hub"],4:[4.2,"Dina W."],5:[185,"Nile Tech Store"],6:[79,"Ahmed T."],7:[34.5,"Home Plus"],8:[23,"Mahmoud E."],9:[62,"Book Corner"],10:[42,"Mona R."],11:[18,"Book Corner"],12:[9.5,"Salma H."],13:[98.5,"Nile Phones"],14:[65,"Karim S."],15:[56,"Office Mart"],16:[28.5,"Tarek N."],17:[139,"Nile Tech Store"],18:[89,"Omar F."],19:[11.5,"Style Hub"],20:[6.8,"Nour E."],21:[21,"Sport Zone"],22:[9.5,"Peter G."],23:[6.2,"Kids Land"],24:[3.4,"Heba S."],25:[9.5,"Sara M."],26:[4.8,"Rania K."],27:[7.4,"Delta Market"],28:[3.9,"Delta Market"],29:[68,"Damietta Woodworks"],30:[49,"Wael D."],31:[169,"Home Plus"],32:[115,"Hassan A."],33:[39,"Kids Land"],34:[14.5,"Fady M."],35:[64,"Sport Zone"],36:[11.5,"Gym Outlet"],37:[7.2,"Book Corner"],38:[3.8,"Mostafa A."],39:[17.5,"Pixel Store"],40:[11,"Pixel Store"],41:[12.9,"Auto Care"],42:[8.7,"Samy R."]};
 
 const COUPONS = { JIRO10: 10, WELCOME5: 5 };
-const COMMISSION_RATE = 0.05; // flat 5% per side
+const COMMISSION_RATE = 0.02; // flat 2% per side
 const SHIPPING_PI = 0.6; // once per cart / per single order
 const BUNDLE_RATE = 0.05; // 5% off a seller's items when buying 2+ from them
 const BOOST_PRICE_PI = 2.5; // flat boost fee (F1): no commission, no shipping
@@ -235,10 +235,10 @@ function expectedCartTotal(items, couponCode, payerUid, apiKey) {
   const couponDisc = pct ? round2((itemsTotal - bundleDisc) * pct / 100) : 0;
   // F9 (C22): the combined bundle + coupon discount is capped at 10% of
   // the display subtotal — above that the platform loses money on the sale
-  // (the seller is still paid price x 0.95). The frontend caps the same
+  // (the seller is still paid price x 0.98). The frontend caps the same
   // way, so a legitimate checkout never hits this rejection.
   if (round2(bundleDisc + couponDisc) > round2(itemsTotal * 0.10) + 0.001) return { invalid: true, code: 'discount_exceeds_cap' };
-  const buyerFee = 0; // F1 (#11): the 5% buyer commission is inside the display prices
+  const buyerFee = 0; // F1 (#11): the 2% buyer commission is inside the display prices
   let grand = round2(itemsTotal - bundleDisc - couponDisc + SHIPPING_PI);
   if (grand < 0) grand = 0;
   return { grand, itemsTotal, buyerFee, shipping: SHIPPING_PI, bundleDisc, couponDisc };
@@ -247,7 +247,7 @@ function expectedCartTotal(items, couponCode, payerUid, apiKey) {
 // Single-item / agreed-price total (same math as frontend breakdown()).
 function expectedSingleTotal(pricePi) {
   const dp = displayPriceOf(pricePi);
-  return round2(dp + SHIPPING_PI); // F1 (#11): no second 5% — it is inside dp
+  return round2(dp + SHIPPING_PI); // F1 (#11): no second 2% — it is inside dp
 }
 
 // Expected total for an order payload. The payload must now PROVE its price:
@@ -527,7 +527,7 @@ async function piGetPayment(apiKey, paymentId) {
 }
 
 // F9 (P2): per-seller sale amounts for an order payload (list price /
-// 1.05, qty-aware for carts) — the same math recordSellerSale uses, so
+// 1.02, qty-aware for carts) — the same math recordSellerSale uses, so
 // the cap check at approve/complete matches what completion records.
 function orderSellerAmounts(order) {
   const amounts = {};
@@ -537,12 +537,12 @@ function orderSellerAmounts(order) {
       const dp = round2(Number(it.displayPrice));
       if (it.sellerUid && dp > 0) {
         const k = String(it.sellerUid);
-        amounts[k] = round2((amounts[k] || 0) + round2(dp / 1.05) * Math.max(1, Math.floor(Number(it.qty) || 1)));
+        amounts[k] = round2((amounts[k] || 0) + round2(dp / 1.02) * Math.max(1, Math.floor(Number(it.qty) || 1)));
       }
     }
   } else if (order.listingId && order.sellerUid) {
     const dp = round2(Number(order.displayPrice));
-    if (dp > 0) amounts[String(order.sellerUid)] = round2(dp / 1.05);
+    if (dp > 0) amounts[String(order.sellerUid)] = round2(dp / 1.02);
   }
   return amounts;
 }
@@ -775,7 +775,7 @@ async function dbOrderRecord(paymentId) {
     }
     if (!Object.keys(sellersByListing).length && o.listing_id) {
       sellersByListing[String(o.listing_id)] = String(o.seller_uid);
-      sellerAmounts[String(o.seller_uid)] = round2(Number(o.amount_seller_pi) * 1.05 / 0.95);
+      sellerAmounts[String(o.seller_uid)] = round2(Number(o.amount_seller_pi) * 1.02 / 0.98);
     }
     const vals = Object.keys(sellersByListing).map(function (k) { return sellersByListing[k]; });
     const confirmedListings = {};
@@ -847,7 +847,7 @@ async function dbUpsertListingStub(kind, listingId) {
   if (!entry) return false;
   await dbUpsertUser(entry.uid, null);
   const displayPrice = round2(Number(entry.price));
-  const listPrice = round2(displayPrice / 1.05);
+  const listPrice = round2(displayPrice / 1.02);
   await dbm().query(
     'INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, legacy_stub, status) ' +
     'VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7) ' +
@@ -1076,8 +1076,8 @@ async function dbLoadOrderForPayout(opts) {
     ledgerTotal: ledger,
   };
 }
-// Seller share for one listing of a loaded order: 95% of the seller's list
-// price (display / 1.05 x 0.95), from the order_items line; for a
+// Seller share for one listing of a loaded order: 98% of the seller's list
+// price (display / 1.02 x 0.98), from the order_items line; for a
 // single-listing order without items, from amount_seller_pi.
 function dbSellerShareForOrder(order, sellerUid, listingId) {
   if (!order) return null;
@@ -1087,7 +1087,7 @@ function dbSellerShareForOrder(order, sellerUid, listingId) {
     for (const it of items) {
       if (String(it.listingId) === lid) {
         if (String(it.sellerUid) !== String(sellerUid)) return null;
-        return round2(round2(it.displayPrice * it.qty) * 0.95 / 1.05);
+        return round2(round2(it.displayPrice * it.qty) * 0.98 / 1.02);
       }
     }
     if (!items.length && order.listingId && String(order.listingId) === lid && String(order.sellerUid) === String(sellerUid)) {
@@ -1101,7 +1101,7 @@ function dbSellerShareForOrder(order, sellerUid, listingId) {
   let sum = 0;
   let found = false;
   for (const it of items) {
-    if (String(it.sellerUid) === String(sellerUid)) { found = true; sum = round2(sum + round2(it.displayPrice * it.qty) * 0.95 / 1.05); }
+    if (String(it.sellerUid) === String(sellerUid)) { found = true; sum = round2(sum + round2(it.displayPrice * it.qty) * 0.98 / 1.02); }
   }
   return found ? round2(sum) : null;
 }
@@ -1128,7 +1128,7 @@ function dbOrderSellerUid(order, listingId) {
 // signed before the cutover (KV era) has no DB row yet — the stub is
 // harmless (title '' + legacy_stub + status 'removed', never displayed).
 // amount_total_pi is the Pi payment amount; amount_seller_pi is the sum
-// of the per-seller shares (display x qty x 0.95 / 1.05). For a cart the
+// of the per-seller shares (display x qty x 0.98 / 1.02). For a cart the
 // orders row carries the FIRST seller (the column is NOT NULL) and
 // listing_id NULL; order_items carries the per-line truth.
 async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrderId) {
@@ -1138,7 +1138,7 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
   const sellers = Object.keys(rec.sellersByListing || {});
   let sellerShare = 0;
   for (const su of Object.keys(rec.sellerAmounts || {})) {
-    sellerShare = round2(sellerShare + round2(Number(rec.sellerAmounts[su]) * 0.95 / 1.05));
+    sellerShare = round2(sellerShare + round2(Number(rec.sellerAmounts[su]) * 0.98 / 1.02));
   }
   // order_items lines (UUID listing ids only — numeric legacy ids cannot
   // go in the UUID column; their seller info stays in the payments row's
@@ -1178,7 +1178,7 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
       await tx.query(
         'INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, legacy_stub, status) ' +
         'VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7) ON CONFLICT (id) DO NOTHING',
-        [singleListingId, line.sellerUid, '', round2(line.displayPrice / 1.05), line.displayPrice, db.network(), 'removed']
+        [singleListingId, line.sellerUid, '', round2(line.displayPrice / 1.02), line.displayPrice, db.network(), 'removed']
       );
     }
     const inserted = await tx.query(
@@ -1663,7 +1663,7 @@ function runA2UExclusive(fn) {
 // ---- F3 (#12) + F4 (H6): per-seller total sales (server-side backstop
 // for the 200 Pi unverified-seller cap). Recorded at payment completion,
 // keyed by the seller's Pi uid, on the seller's list price (display /
-// 1.05). F4: KV-backed — INCRBYFLOAT is atomic across isolates and a
+// 1.02). F4: KV-backed — INCRBYFLOAT is atomic across isolates and a
 // per-payment NX marker keeps the count idempotent. The Maps are the
 // fallback when KV is absent (local dev only). Boost orders are not sales.
 const sellerSales = new Map(); // sellerUid -> total Pi sold (fallback/cache)
@@ -1677,11 +1677,11 @@ async function recordSellerSale(paymentId, order) {
   if (Array.isArray(order.items) && order.items.length > 0) {
     for (const it of order.items) {
       const dp = round2(Number(it.displayPrice));
-      if (it.sellerUid && dp > 0) rows.push([String(it.sellerUid), round2(dp / 1.05) * Math.max(1, Math.floor(Number(it.qty) || 1))]);
+      if (it.sellerUid && dp > 0) rows.push([String(it.sellerUid), round2(dp / 1.02) * Math.max(1, Math.floor(Number(it.qty) || 1))]);
     }
   } else {
     const dp = round2(Number(order.displayPrice));
-    if (order.sellerUid && dp > 0) rows.push([String(order.sellerUid), round2(dp / 1.05)]);
+    if (order.sellerUid && dp > 0) rows.push([String(order.sellerUid), round2(dp / 1.02)]);
   }
   if (!rows.length) return;
   // Idempotent per payment: first caller wins (KV SET NX / in-memory Set).
