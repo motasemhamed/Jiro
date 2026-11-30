@@ -82,7 +82,7 @@ module.exports = async (req, res) => {
       const verified = isAdmin || (await lib.isVerifiedSeller(me.uid));
       if (!verified) {
         const total = await lib.sellerTotalSales(me.uid);
-        if (total + lib.round2(price / 1.05) > 200) {
+        if (total + lib.round2(price / 1.02) > 200) {
           return lib.genericError(res, 422, 'cap_exceeded', reqId);
         }
       }
