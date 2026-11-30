@@ -70,7 +70,10 @@ const ai = require('./payments/_ai.js');
 const MAX_TRACKING_LEN = 200;
 
 // F11 dispute evidence gate (moved verbatim from api/disputes.js).
-const MAX_EVIDENCE_CHARS = 3000000;
+// 2026-11-30: 3,000,000 -> 4,200,000 chars so one evidence item may be
+// a ~3 MB video as base64 (+ data-URL prefix). Per-item cap for
+// photos/video/diag in handleOpenDispute.
+const MAX_EVIDENCE_CHARS = 4200000;
 const MIN_PHOTOS = 4;
 const MAX_PHOTOS = 6;
 const DISPUTE_DEADLINE_HOURS = 72;
