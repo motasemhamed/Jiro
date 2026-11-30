@@ -145,7 +145,12 @@ async function callGemini(opts) {
   const body = {
     contents: [{ role: 'user', parts: opts.parts }],
     systemInstruction: { parts: [{ text: opts.systemText }] },
-    generationConfig: { temperature: 0.2 },
+    // thinkingLevel 'low': gemini-3.8-flash is a reasoning model and a
+    // default (medium) reply with photos/video usually takes longer than
+    // the 8s per-call timeout below (AI_CALL_TIMEOUT_MS), so every call
+    // would time out. 'low' keeps replies fast enough for the Vercel
+    // Hobby 10s invocation cap; the model itself is unchanged.
+    generationConfig: { temperature: 0.2, thinkingConfig: { thinkingLevel: 'low' } },
   };
   if (opts.jsonSchema) {
     body.generationConfig.responseMimeType = 'application/json';
@@ -444,6 +449,7 @@ function publicState(run, dispute, stale) {
     model: run.model,
     comparedAt: dispute.ai_compared_at || null,
     error: s.error || dispute.ai_error || null,
+    lastStepError: s.lastStepError || null,
     retryAfterMs: s.retryAfterMs || 0,
   };
   if (rec) {
@@ -781,10 +787,18 @@ async function saveRunStep(run, nextSummary) {
 }
 
 async function failRun(run, dispute, code) {
+  // Preserve the last per-attempt error: the fail code alone
+  // ('step_failed_max_attempts') hides whether the provider timed out,
+  // rejected the call, or returned bad JSON — the admin UI shows
+  // lastStepError next to the fail code so the cause stays visible.
+  // disputes.ai_error keeps only the fail code.
+  const prev = ((run.summary || {}).error) || null;
+  const merged = { error: code };
+  if (prev && prev !== code) merged.lastStepError = prev;
   await db.withTx(async function (tx) {
     await tx.query(
       "UPDATE ai_runs SET status = 'failed', summary = summary || $2::jsonb, updated_at = now() WHERE id = $1",
-      [run.id, JSON.stringify({ error: code })]);
+      [run.id, JSON.stringify(merged)]);
     await tx.query(
       "UPDATE disputes SET ai_status = 'failed', ai_error = $2, updated_at = now() WHERE id = $1",
       [run.dispute_id, code]);
