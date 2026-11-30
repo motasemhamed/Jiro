@@ -3903,7 +3903,8 @@ function aiBoxHTML(d){
   if(job.status==='failed'){
     var code = String(job.error || '');
     var msg = code==='ai_not_configured' ? t('xAiNotConfigured') : code==='ai_rate_limited' ? t('xAiRateLimited') : t('xAiFailed');
-    h += '<p style="margin:.5rem 0"><b>' + esc(msg) + '</b>' + (code && code!=='ai_not_configured' && code!=='ai_rate_limited' ? ' <span class="hint">(' + esc(code) + ')</span>' : '') + '</p>';
+    var last = String(job.lastStepError || '');
+    h += '<p style="margin:.5rem 0"><b>' + esc(msg) + '</b>' + (code && code!=='ai_not_configured' && code!=='ai_rate_limited' ? ' <span class="hint">(' + esc(code) + (last ? ' · ' + esc(last) : '') + ')</span>' : '') + '</p>';
     if(d.serverDisputeId) h += '<button type="button" class="obtn obtn-sand" data-ai-start="1" data-force="1" data-did="' + d.id + '">' + esc(t('xAiRetry')) + '</button>';
     h += '</div>';
     return h;
@@ -3961,7 +3962,7 @@ function aiNormalizeJob(j){
     recommendation:j.recommendation||null, confidence:j.confidence, confidenceLabel:j.confidenceLabel||null,
     releasePi:j.releasePi, refundPi:j.refundPi, reasonAr:j.reasonAr||'', reasonEn:j.reasonEn||'',
     checks:j.checks||null, discrepancies:j.discrepancies||null, limitations:j.limitations||null,
-    itemNotes:j.itemNotes||null, error:j.error||null, retryAfterMs:j.retryAfterMs||0 };
+    itemNotes:j.itemNotes||null, error:j.error||null, lastStepError:j.lastStepError||null, retryAfterMs:j.retryAfterMs||0 };
 }
 function aiStartCompare(m, did, force){
   var d = aiFindDispute(did); if(!d || !d.serverDisputeId) return;
