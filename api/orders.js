@@ -129,8 +129,8 @@ async function handleGet(req, res, reqId) {
     const shipping = lib.round2(Number(o.shipping_pi) || 0);
     const insurance = lib.round2(Number(o.insurance_pi) || 0);
     const discount = lib.round2(Number(o.discount_pi) || 0);
-    const pricePi = sellerShare > 0 ? lib.round2(sellerShare / 0.95) : 0;
-    const displayPrice = lib.round2(pricePi * 1.05);
+    const pricePi = sellerShare > 0 ? lib.round2(sellerShare / 0.98) : 0;
+    const displayPrice = lib.round2(pricePi * 1.02);
     const buyerFee = lib.round2(total - displayPrice - shipping - insurance + discount);
     return {
       serverOrderId: String(o.server_order_id),

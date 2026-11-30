@@ -8,7 +8,7 @@
 //   the /v2/me uid, AND an existing row owned by another uid is refused
 //   (403 not_a_party) — a stranger cannot overwrite someone else's
 //   listing by re-posting its uuid. display_price_pi is recomputed
-//   server-side (pricePi * 1.05) so the client cannot smuggle a lower
+//   server-side (pricePi * 1.02) so the client cannot smuggle a lower
 //   display price past the signature check. Photos replace the listing's
 //   listing_media rows wholesale (kind photo; video/diagnostic the same
 //   way when sent). Demo listings are never posted (the frontend refuses
@@ -138,7 +138,7 @@ async function handlePost(req, res, reqId) {
   if (sellerUid !== String(me.uid)) {
     return lib.genericError(res, 403, 'not_a_party', reqId);
   }
-  const displayPrice = lib.round2(pricePi * 1.05);
+  const displayPrice = lib.round2(pricePi * 1.02);
   const description = cleanStr(body.description, MAX_TEXT);
   const defects = cleanStr(body.defects, MAX_TEXT);
   const category = cleanStr(body.category, MAX_STR) || null;
