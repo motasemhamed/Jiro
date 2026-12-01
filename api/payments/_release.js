@@ -121,7 +121,9 @@ async function payViaPi(spec) {
     serverOrderId: order.server_order_id,
     origPaymentId: order.pi_payment_id,
   } : { kind: spec.kind || 'release' });
-  if (!Number.isFinite(amount) || amount <= 0 || !uid || !memo) {
+  // UID validation (2026-12-01, item 7): a malformed recipient uid is a
+  // bad request, never a Pi call.
+  if (!Number.isFinite(amount) || amount <= 0 || !uid || !lib.isValidPiUid(uid) || !memo) {
     throw new Error('bad_payout_request');
   }
 
@@ -293,6 +295,15 @@ async function executeDbPayout(opts) {
       }
       if (amount == null || !(amount > 0) || !recipientUid) {
         return { outcome: 'failed', reason: 'bad_payout_request' };
+      }
+      // UID validation (2026-12-01, item 7): a malformed recipient uid
+      // must never reach Pi or write a payout row. Trim first, then
+      // reject BEFORE the idempotency key is built and the row is
+      // INSERTed — so a bad stored seller uid fails cleanly here and the
+      // cron sweep cannot write a new failed row every 15 minutes.
+      recipientUid = String(recipientUid).trim();
+      if (!lib.isValidPiUid(recipientUid)) {
+        return { outcome: 'failed', reason: 'bad_recipient_uid' };
       }
       const idemKey = opts.idemKey || (kind === 'a2u'
         ? ('a2u:' + recipientUid + ':' + amount + ':' + (memo || '') + (opts.attemptId ? ':' + opts.attemptId : ''))

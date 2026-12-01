@@ -92,7 +92,12 @@ module.exports = async (req, res) => {
     const uid = body.uid;
     const memo = typeof body.memo === 'string' ? body.memo.slice(0, 100) : '';
     let amount = Number(body.amount);
-    if (!lib.isValidPiUid(uid) || !memo) {
+    // UID validation (2026-12-01, item 7): a malformed recipient uid gets
+    // its own code; bad_payout_request is now only for a missing memo.
+    if (!lib.isValidPiUid(uid)) {
+      return lib.genericError(res, 400, 'bad_recipient_uid', reqId);
+    }
+    if (!memo) {
       return lib.genericError(res, 400, 'bad_payout_request', reqId);
     }
     // F9 (C7): A2U per-call cap 1000 Pi (was 10000).
