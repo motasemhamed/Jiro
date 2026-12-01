@@ -104,6 +104,27 @@ async function handlePost(req, res, reqId) {
   if (!isUuid(uuid)) {
     return lib.genericError(res, 400, 'bad_listing_id', reqId);
   }
+  const me = await lib.piGetMe(accessToken);
+  if (!me) {
+    return lib.genericError(res, 401, 'invalid_access_token', reqId);
+  }
+  // Sync Center (PR #33): listing removal syncs too. The owner's outbox
+  // replays a remove when the publish could not reach the server. Only the
+  // listing's own seller may remove it; the feed only serves status='active',
+  // so a removed listing disappears for every other phone. A remove carries
+  // only {uuid, remove:true} — no title, price or media — so it must run
+  // BEFORE the publish validation below, or every remove would 400.
+  if (body.remove === true) {
+    const row = await db.queryOne('SELECT seller_uid FROM listings WHERE id = $1', [uuid]);
+    if (!row) {
+      return lib.genericError(res, 404, 'listing_not_found', reqId);
+    }
+    if (String(row.seller_uid) !== String(me.uid)) {
+      return lib.genericError(res, 403, 'not_a_party', reqId);
+    }
+    await db.query("UPDATE listings SET status = 'removed', updated_at = now() WHERE id = $1", [uuid]);
+    return res.status(200).json({ ok: true, id: uuid, status: 'removed', requestId: reqId });
+  }
   const title = cleanStr(body.title, MAX_STR);
   const pricePi = lib.round2(Number(body.pricePi));
   if (!title || !(pricePi > 0) || pricePi > 10000) {
@@ -129,10 +150,6 @@ async function handlePost(req, res, reqId) {
   // COMMIT is the backstop; this explicit pre-check answers 409 early.
   if (photos.length < 1 || !videoUrl) {
     return lib.genericError(res, 409, 'missing_listing_media', reqId);
-  }
-  const me = await lib.piGetMe(accessToken);
-  if (!me) {
-    return lib.genericError(res, 401, 'invalid_access_token', reqId);
   }
   const sellerUid = typeof body.sellerUid === 'string' ? body.sellerUid.trim() : '';
   if (sellerUid !== String(me.uid)) {

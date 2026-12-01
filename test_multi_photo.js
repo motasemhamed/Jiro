@@ -54,6 +54,11 @@ async function main() {
     if (u.pathname === '/api/listings' && method === 'GET') return okResp({ ok: true, listings: [] });
     if (u.pathname === '/api/listings' && method === 'POST') return okResp({ ok: true });
     if (u.pathname === '/api/orders' && method === 'GET') return okResp({ ok: true, orders: [] });
+    if (u.pathname === '/api/orders' && method === 'POST') {
+      if (body && body.action === 'sync-push') return okResp({ ok: true, applied: (body.items || []).map((it) => ({ collection: it.collection, key: it.key })), skipped: [] });
+      if (body && body.action === 'sync-pull') return okResp({ ok: true, state: [], serverNow: Date.now() });
+      return okResp({ ok: true });
+    }
     if (u.pathname === '/api/payments/sign' && method === 'POST') return okResp({ ok: true, sig: 'sig-test', uid: SELLER });
     return errResp(404, 'not_found');
   }
@@ -223,7 +228,9 @@ async function main() {
     const before = listingsPosts().length;
     q('#sellForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
     await flush();
-    eq(listingsPosts().length, before + 1, 'exactly one POST to /api/listings');
+    eq(listingsPosts().length, before, 'no immediate POST — the publish goes through the Sync Center outbox (PR #33)');
+    await tick(2600); /* the outbox flushes automatically at +1.5s, no button press */
+    eq(listingsPosts().length, before + 1, 'exactly one POST to /api/listings (automatic flush)');
     const post = listingsPosts()[listingsPosts().length - 1];
     eq(post.body.photos.length, 4, 'all 4 photos posted');
     assert(post.body.videoUrl, 'videoUrl posted');
@@ -245,7 +252,9 @@ async function main() {
     const before = listingsPosts().length;
     q('#sellForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
     await flush();
-    eq(listingsPosts().length, before + 1, 'exactly one POST to /api/listings with a 20s video');
+    eq(listingsPosts().length, before, 'no immediate POST — the publish goes through the Sync Center outbox (PR #33)');
+    await tick(2600); /* the outbox flushes automatically at +1.5s, no button press */
+    eq(listingsPosts().length, before + 1, 'exactly one POST to /api/listings with a 20s video (automatic flush)');
     window.__testVideoDuration = 12;
   });
 
