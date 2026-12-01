@@ -193,6 +193,102 @@ async function handleGet(req, res, reqId) {
   return res.status(200).json({ ok: true, orders: out, requestId: reqId });
 }
 
+// Sync Center (PR #33, Plan A — owner decision 2026-12-01): the generic
+// personal-state sync. One table (user_state, migration 004) holds every
+// per-user collection the app keeps in localStorage (cart, wishlist, chat,
+// drafts, settings, ...). Merge rule: last-write-wins by the client's
+// updated_at — a push only overwrites a row when its updated_at is NEWER
+// than the stored one (the upsert's WHERE clause), so a replayed or stale
+// push can never roll the server back. Payloads are capped at 1,000,000
+// chars (media is stripped client-side before sync); collections are
+// allowlisted. Shared data (listings/orders/ratings/disputes) keeps its own
+// endpoints — the outbox calls those where they already exist.
+const SYNC_COLLECTIONS = ['cart', 'wishlist', 'saved', 'compare', 'history', 'messages', 'notifications', 'drafts', 'templates', 'savedSearches', 'offers', 'reports', 'claims', 'qa', 'listingViews', 'settings', 'verification', 'blockedSellers', 'sellDraft'];
+const SYNC_MAX_ITEMS = 50;
+const SYNC_MAX_PAYLOAD_CHARS = 1000000;
+const SYNC_MAX_KEY_LEN = 200;
+
+async function handleSyncPost(req, res, reqId) {
+  const body = req.body || {};
+  const action = body.action;
+  const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!accessToken) {
+    return lib.genericError(res, 401, 'missing_access_token', reqId);
+  }
+  const me = await lib.piGetMe(accessToken);
+  if (!me) {
+    return lib.genericError(res, 401, 'invalid_access_token', reqId);
+  }
+  if (lib.dbEnabled()) {
+    await lib.dbUpsertUser(me.uid, me.username || null);
+  }
+  if (action === 'sync-push') {
+    return await handleSyncPush(req, res, reqId, me);
+  }
+  if (action === 'sync-pull') {
+    return await handleSyncPull(req, res, reqId, me);
+  }
+  return lib.genericError(res, 400, 'bad_action', reqId);
+}
+
+async function handleSyncPush(req, res, reqId, me) {
+  const body = req.body || {};
+  const items = Array.isArray(body.items) ? body.items : [];
+  // A malformed envelope fails the batch; a bad ITEM is skipped (with its
+  // reason) so one poison item can never block the other 49 or retry forever.
+  if (!items.length || items.length > SYNC_MAX_ITEMS) {
+    return lib.genericError(res, 400, 'bad_sync_items', reqId);
+  }
+  const now = Date.now();
+  const clean = [];
+  const skipped = [];
+  for (const it of items) {
+    const bad = (reason) => skipped.push({ collection: (it && typeof it.collection === 'string') ? it.collection : null, key: (it && typeof it.key === 'string') ? it.key : null, reason });
+    if (!it || typeof it !== 'object') { bad('bad_item'); continue; }
+    const collection = String(it.collection || '');
+    const key = String(it.key || '');
+    const updatedAt = Number(it.updatedAt);
+    if (SYNC_COLLECTIONS.indexOf(collection) < 0 || !key || key.length > SYNC_MAX_KEY_LEN) { bad('bad_item'); continue; }
+    if (!isFinite(updatedAt) || updatedAt <= 0 || updatedAt > now + 5 * 60 * 1000) { bad('bad_time'); continue; }
+    if (it.payload === null || typeof it.payload !== 'object' || Array.isArray(it.payload)) { bad('bad_item'); continue; }
+    if (JSON.stringify(it.payload).length > SYNC_MAX_PAYLOAD_CHARS) { bad('too_large'); continue; }
+    clean.push({ collection, key, payload: it.payload, updatedAt: new Date(updatedAt).toISOString() });
+  }
+  const applied = [];
+  if (clean.length) {
+    await db.withTx(async (tx) => {
+      for (const it of clean) {
+        // ON CONFLICT ... WHERE: when the stored updated_at is newer, the
+        // upsert touches nothing and RETURNING yields zero rows — the item
+        // lands in `skipped` as 'stale' instead of rolling the server back.
+        const r = await tx.query(
+          'INSERT INTO user_state (user_uid, collection, item_key, payload, updated_at) VALUES ($1, $2, $3, $4::jsonb, $5) ' +
+          'ON CONFLICT (user_uid, collection, item_key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at ' +
+          'WHERE EXCLUDED.updated_at > user_state.updated_at RETURNING item_key',
+          [String(me.uid), it.collection, it.key, JSON.stringify(it.payload), it.updatedAt]);
+        if (r && r.length) applied.push({ collection: it.collection, key: it.key });
+        else skipped.push({ collection: it.collection, key: it.key, reason: 'stale' });
+      }
+    });
+  }
+  return res.status(200).json({ ok: true, applied, skipped, requestId: reqId });
+}
+
+async function handleSyncPull(req, res, reqId, me) {
+  const body = req.body || {};
+  const since = Number(body.since);
+  const sinceIso = (isFinite(since) && since > 0) ? new Date(since).toISOString() : null;
+  const rows = sinceIso
+    ? await db.query('SELECT collection, item_key, payload, updated_at FROM user_state WHERE user_uid = $1 AND updated_at > $2 ORDER BY updated_at ASC LIMIT 500', [String(me.uid), sinceIso])
+    : await db.query('SELECT collection, item_key, payload, updated_at FROM user_state WHERE user_uid = $1 ORDER BY updated_at ASC LIMIT 500', [String(me.uid)]);
+  return res.status(200).json({
+    ok: true,
+    state: rows.map((r) => ({ collection: r.collection, key: r.item_key, payload: r.payload, updatedAt: new Date(r.updated_at).getTime() })),
+    serverNow: Date.now(),
+    requestId: reqId,
+  });
+}
+
 async function handlePost(req, res, reqId) {
   const body = req.body || {};
   const action = body.action;
@@ -213,6 +309,9 @@ async function handlePost(req, res, reqId) {
   }
   if (action === 'dispute-decide') {
     return await handleDisputeDecide(req, res, reqId);
+  }
+  if (action === 'sync-push' || action === 'sync-pull') {
+    return await handleSyncPost(req, res, reqId);
   }
   const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   if (!accessToken) {
@@ -829,6 +928,7 @@ module.exports = async (req, res) => {
     else if (a === 'extension-request' || a === 'extension-decide' ||
              a === 'extension-escalate' || a === 'extension-support-decide') rateKey = 'extensions';
     else if (a === 'ai-start' || a === 'ai-status') rateKey = 'ai';
+    else if (a === 'sync-push' || a === 'sync-pull') rateKey = 'sync';
   } else if (req.method === 'GET') {
     const q = req.query || {};
     if (q.extensions === '1' || q.extensions === 1) rateKey = 'extensions';
