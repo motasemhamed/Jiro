@@ -1169,6 +1169,10 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
   const shipping = round2(Number(order.shipping) || 0);
   const insurance = round2(Number(order.insFee) || 0);
   const couponCode = order.coupon ? String(order.coupon).toUpperCase() : null;
+  // Pickup handover (migration 002): the checkout payload carries
+  // method 'pickup' | 'shipping'; persist it so the pickup-delivered
+  // transition can gate on it. Anything else defaults to 'ship'.
+  const deliveryMethod = order.method === 'pickup' ? 'pickup' : 'ship';
   return db.withTx(async (tx) => {
     await dbUpsertUser(buyerUid, null);
     for (const su of sellers) await dbUpsertUser(su, null);
@@ -1182,10 +1186,10 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
       );
     }
     const inserted = await tx.query(
-      'INSERT INTO orders (buyer_uid, seller_uid, listing_id, status, network, pi_payment_id, amount_total_pi, amount_seller_pi, shipping_pi, insurance_pi, coupon_code, server_order_id) ' +
-      'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ' +
+      'INSERT INTO orders (buyer_uid, seller_uid, listing_id, status, network, pi_payment_id, amount_total_pi, amount_seller_pi, shipping_pi, insurance_pi, coupon_code, server_order_id, delivery_method) ' +
+      'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ' +
       'ON CONFLICT (pi_payment_id) DO NOTHING RETURNING id, server_order_id',
-      [buyerUid, sellerUid, singleListingId, 'escrow_paid', db.network(), paymentId, total, sellerShare, shipping, insurance, couponCode, serverOrderId]
+      [buyerUid, sellerUid, singleListingId, 'escrow_paid', db.network(), paymentId, total, sellerShare, shipping, insurance, couponCode, serverOrderId, deliveryMethod]
     );
     let orderRow = inserted[0] || null;
     if (!orderRow) {
