@@ -599,6 +599,11 @@ async function runFrontendSection() {
       }
       return err(400, 'bad_action');
     }
+    if (u.pathname === '/api/orders' && method === 'POST') {
+      if (body && body.action === 'sync-push') return ok({ ok: true, applied: (body.items || []).map((it) => ({ collection: it.collection, key: it.key })), skipped: [] });
+      if (body && body.action === 'sync-pull') return ok({ ok: true, state: [], serverNow: Date.now() });
+      return err(404, 'not_found');
+    }
     return err(404, 'not_found');
   }
 
@@ -726,13 +731,20 @@ async function runFrontendSection() {
     const before = listingsPosts().length;
     q('#sellForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
     await flush();
-    eq(listingsPosts().length, before + 1, 'exactly one POST to /api/listings');
+    eq(listingsPosts().length, before, 'no immediate POST — the publish goes through the Sync Center outbox (PR #33)');
+    await tick(2600); /* the outbox flushes automatically at +1.5s, no button press */
+    eq(listingsPosts().length, before + 1, 'exactly one POST to /api/listings (automatic flush)');
     const post = listingsPosts()[listingsPosts().length - 1];
     assert(post.body.photos && post.body.photos.length >= 1, 'POST carries a photo');
     assert(post.body.videoUrl && post.body.videoUrl.indexOf('data:video/mp4;base64,') === 0, 'POST carries the video');
     assert(window.listings.length === 1, 'the listing was published locally');
   });
   await test('UI: a draft saves without media (gate is at publish only)', async () => {
+    /* the previous publish test waited out the 900ms navigate-home timer,
+       so the view is home now — go back to the sell form first. */
+    window.view = { name: 'sell' };
+    window.renderView();
+    await flush();
     const beforePosts = listingsPosts().length;
     const beforeDrafts = (window.drafts || []).length;
     fillSellForm();
@@ -783,7 +795,9 @@ async function runFrontendSection() {
     const before = listingsPosts().length;
     setFiles(inp, [videoFile()]);
     await flush();
-    eq(listingsPosts().length, before + 1, 'exactly one POST to /api/listings');
+    eq(listingsPosts().length, before, 'no immediate POST — the video re-sync goes through the Sync Center outbox (PR #33)');
+    await tick(2600); /* the outbox flushes automatically at +1.5s, no button press */
+    eq(listingsPosts().length, before + 1, 'exactly one POST to /api/listings (automatic flush)');
     const post = listingsPosts()[listingsPosts().length - 1];
     assert(post.body.videoUrl && post.body.videoUrl.indexOf('data:video/mp4;base64,') === 0, 'POST carries the video');
     const l = window.listings.filter((x) => x.id === 12)[0];

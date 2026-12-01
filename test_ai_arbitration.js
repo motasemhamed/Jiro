@@ -39,7 +39,7 @@
 //     - the cron sweeper advances a stuck (>10 min) run by one step
 //     - the daily run cap refuses a further start (429 ai_rate_limited)
 //  B. Frontend (real index.html booted in jsdom, fetch mocked):
-//     - merged i18n: 880 keys/language, all 26 xAi keys present in all 10
+//     - merged i18n: 884 keys/language, all 26 xAi keys present in all 10
 //     - admin disputes view: compare button on a server dispute, human-only
 //       hint on a local-only dispute; clicking compare posts ai-start (with
 //       the starter's UI language) and the box walks running -> ready;
@@ -894,7 +894,7 @@ async function runFrontendSection() {
   const aiPosts = (action) => fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === action);
 
   // ---- merged i18n --------------------------------------------------------
-  await test('UI: merged i18n is 880 keys/language with all 26 xAi keys', async () => {
+  await test('UI: merged i18n is 884 keys/language with all 26 xAi keys', async () => {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const KEYS = ['xAiCompare', 'xAiCompareHint', 'xAiComparing', 'xAiReadyTitle',
@@ -916,7 +916,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 880, 'merged count is 880 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page)');
+    eq(uniq[0], 884, 'merged count is 884 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync)');
   });
 
   // ---- admin disputes view --------------------------------------------------

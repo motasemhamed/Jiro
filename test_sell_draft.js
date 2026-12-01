@@ -56,6 +56,11 @@ async function main() {
     if (u.pathname === '/api/listings' && method === 'GET') return okResp({ ok: true, listings: [] });
     if (u.pathname === '/api/listings' && method === 'POST') return okResp({ ok: true });
     if (u.pathname === '/api/orders' && method === 'GET') return okResp({ ok: true, orders: [] });
+    if (u.pathname === '/api/orders' && method === 'POST') {
+      if (body && body.action === 'sync-push') return okResp({ ok: true, applied: (body.items || []).map((it) => ({ collection: it.collection, key: it.key })), skipped: [] });
+      if (body && body.action === 'sync-pull') return okResp({ ok: true, state: [], serverNow: Date.now() });
+      return okResp({ ok: true });
+    }
     if (u.pathname === '/api/payments/sign' && method === 'POST') return okResp({ ok: true, sig: 'sig-test', uid: SELLER });
     if (u.pathname === '/api/payments/mine' && method === 'POST') return okResp({ ok: true, payments: [] });
     return errResp(404, 'not_found');
@@ -251,9 +256,13 @@ async function main() {
     assert(window.sellVideoData, 'video attached after the wait');
     eq(window.sellVideoPending, 0, 'video no longer pending');
     assert(q('#sell-publish').disabled === false, 'Publish re-enabled after the attach');
+    const beforeListings = window.listings.length;
     q('#sellForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
     await flush();
-    eq(listingsPosts().length, before + 1, 'submit succeeds after the attach completes');
+    eq(window.listings.length, beforeListings + 1, 'submit succeeds after the attach completes (listing published locally)');
+    eq(listingsPosts().length, before, 'no immediate POST — the publish goes through the Sync Center outbox (PR #33)');
+    await tick(2600); /* the outbox flushes automatically at +1.5s, no button press */
+    eq(listingsPosts().length, before + 1, 'the automatic flush posted the listing');
     window.__testVideoDuration = 12;
     await tick(1100); /* the 900ms navigate-home timer */
   });
@@ -413,10 +422,11 @@ async function main() {
     const before = listingsPosts().length;
     q('#sellForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
     await flush();
-    eq(listingsPosts().length, before + 1, 'exactly one POST to /api/listings');
+    eq(listingsPosts().length, before, 'no immediate POST — the publish goes through the Sync Center outbox (PR #33)');
     eq(window.localStorage.getItem(DRAFT_KEY), null, 'draft key removed on publish');
     eq(window.sellDraft, null, 'in-memory draft cleared on publish');
-    await tick(1100); /* the 900ms navigate-home timer */
+    await tick(2600); /* the outbox flushes automatically at +1.5s; the 900ms navigate-home timer fires inside this wait too */
+    eq(listingsPosts().length, before + 1, 'exactly one POST to /api/listings (automatic flush)');
     eq(window.view.name, 'home', 'navigated home after publish');
     await goSell();
     eq(q('#sell-title').value, '', 'next listing: title empty');
@@ -437,10 +447,10 @@ async function main() {
     eq(window.sellDraft, null, 'in-memory draft cleared on sign-out');
   });
 
-  await test('i18n is 880 keys/language (876 + 4 product page)', async () => {
+  await test('i18n is 884 keys/language (880 + 4 Sync Center keys)', async () => {
     const STRINGS = window.STRINGS;
     for (const lang of ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur']) {
-      eq(Object.keys(STRINGS[lang] || {}).length, 880, 'key count in ' + lang);
+      eq(Object.keys(STRINGS[lang] || {}).length, 884, 'key count in ' + lang);
     }
     eq(STRINGS.en.xWaitAttach, 'Please wait a moment — your photos are still being attached.', 'xWaitAttach EN text');
   });
