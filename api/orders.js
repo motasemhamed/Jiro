@@ -25,13 +25,16 @@
 //   every escalated request (the support queue). Cap 50, latest first.
 //   (Moved here verbatim from the former extensions endpoint, same
 //   consolidation.)
-//   action "ai-start" {disputeId, force?} — admin only. Starts one stepped
+//   action "ai-start" {disputeId, force?, lang?} — admin only. Starts one stepped
 //     AI comparison run for an open dispute (Gemini free tier, model
-//     gemini-3.8-flash); returns 202 with the run state. At most one
-//     completed run per evidence version; force=true is an explicit admin
-//     re-run (max 2 extra attempts per dispute). The 72h dispute deadline
-//     is never touched, and the AI never moves money — the owner's
-//     decision buttons remain the only payout path.
+//     gemini-3.8-flash); returns 202 with the run state. lang is the
+//     starter's UI language ('ar' or 'en'; anything else falls back to
+//     English, a missing lang defaults to 'ar') — the AI output follows
+//     it in ONE language per call (Plan A, owner decision 2026-12-01).
+//     At most one completed run per evidence version; force=true is an
+//     explicit admin re-run (max 2 extra attempts per dispute). The 72h
+//     dispute deadline is never touched, and the AI never moves money —
+//     the owner's decision buttons remain the only payout path.
 //   action "ai-status" {disputeId | runId, advance?} — admin only. Returns
 //     the run state; advances AT MOST one step per call (the 4-step job:
 //     prepare -> analyze_seller -> analyze_buyer -> compare). With
@@ -771,7 +774,7 @@ async function handleAiPost(req, res, reqId) {
   const action = body.action;
   try {
     if (action === 'ai-start') {
-      const st = await ai.startAiRun({ disputeId: body.disputeId, force: !!body.force });
+      const st = await ai.startAiRun({ disputeId: body.disputeId, force: !!body.force, lang: body.lang });
       return res.status(202).json({ ok: true, requestId: reqId, job: st });
     }
     if (action === 'ai-status') {
