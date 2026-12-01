@@ -872,14 +872,20 @@ async function runFrontendSection() {
 
   await test('UI: dispute attach accepts 25s / 2.5 MB video, rejects over 3 MB (dispute opts)', async () => {
     const dispOpts = { checkDuration: false, maxMB: 3, tooBigKey: 'xDisputeVideoTooBig' };
+    /* Race fix (2026-12-01): the duration probe runs in parallel and never
+       blocks done, so done's sec is best-effort — the duration is reported
+       via onDuration (possibly after done). Assert it there, after a flush. */
     const attach = (file, dur) => new Promise((resolve) => {
       window.__testVideoDuration = dur;
-      window.attachSellerVideoFile(file, () => {}, (dataUrl, sec) => resolve({ dataUrl, sec }), dispOpts);
+      const rec = { sec: null };
+      const o = Object.assign({}, dispOpts, { onDuration: (s) => { rec.sec = s; } });
+      window.attachSellerVideoFile(file, () => {}, (dataUrl, sec) => resolve({ dataUrl, rec }), o);
     });
     const big = (mb) => new window.File(['x'.repeat(Math.round(mb * 1024 * 1024))], 'clip.mp4', { type: 'video/mp4' });
     const a25 = await attach(videoFile(), 25);
     assert(a25.dataUrl && a25.dataUrl.indexOf('data:video/mp4;base64,') === 0, '25s dispute video accepted');
-    eq(a25.sec, 25, '25s reported');
+    await flush();
+    eq(a25.rec.sec, 25, '25s reported via onDuration');
     const a25mb = await attach(big(2.5), 25);
     assert(a25mb.dataUrl, '2.5 MB dispute video accepted (under the 3 MB cap)');
     const over = await attach(big(3.5), 25);
@@ -891,14 +897,17 @@ async function runFrontendSection() {
     const big = (mb) => new window.File(['x'.repeat(Math.round(mb * 1024 * 1024))], 'clip.mp4', { type: 'video/mp4' });
     const attachListing = (file, dur) => new Promise((resolve) => {
       window.__testVideoDuration = dur;
-      window.attachSellerVideoFile(file, () => {}, (dataUrl, sec) => resolve({ dataUrl, sec }), { checkDuration: false, maxMB: 3 });
+      const rec = { sec: null };
+      window.attachSellerVideoFile(file, () => {}, (dataUrl, sec) => resolve({ dataUrl, rec }), { checkDuration: false, maxMB: 3, onDuration: (s) => { rec.sec = s; } });
     });
     const a20 = await attachListing(videoFile(), 20);
     assert(a20.dataUrl && a20.dataUrl.indexOf('data:video/mp4;base64,') === 0, '20s listing video accepted');
-    eq(a20.sec, 20, '20s reported');
+    await flush();
+    eq(a20.rec.sec, 20, '20s reported via onDuration');
     const a60 = await attachListing(videoFile(), 60);
     assert(a60.dataUrl, '60s listing video accepted');
-    eq(a60.sec, 60, '60s reported');
+    await flush();
+    eq(a60.rec.sec, 60, '60s reported via onDuration');
     const over = await attachListing(big(3.5), 25);
     eq(over.dataUrl, null, '3.5 MB listing video rejected (over the 3 MB cap)');
     assert(toastText().indexOf('3 MB') >= 0, 'too-big toast names the 3 MB cap, got: ' + toastText());
