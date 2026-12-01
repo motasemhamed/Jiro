@@ -27,6 +27,14 @@
 //   A uid with no history returns empty aggregates — the frontend shows
 //   "No trading history yet" and never invents a score.
 //
+// GET  /api/ratings?listingId=<36-char listing uuid>
+//   Public buyer reviews for one listing, no auth (PR #32, Amazon-style
+//   product page): the buyer-side ratings (role buyer_rates_seller)
+//   left on completed orders of that listing, newest first, with the
+//   average + count. A listing with no completed orders / no reviews
+//   returns an empty list — the frontend shows "No reviews for this
+//   product yet" and never invents a score. Seed test orders excluded.
+//
 // GET  /api/ratings?orderId=<server order uuid> + Authorization: Bearer <Pi accessToken>
 //   The caller's rating state for one order: {canRate, reason,
 //   deadlineAt, completedAt, myRating}. Drives the rating form's
@@ -235,6 +243,49 @@ async function handleGetProfile(req, res, reqId) {
   });
 }
 
+async function handleGetListingReviews(req, res, reqId) {
+  // PR #32: public buyer reviews for ONE listing, no auth — the same
+  // public reputation data as the profile, scoped to a listing id
+  // instead of a seller uid. Only buyer-side ratings on completed
+  // orders of that listing, newest first. The profile endpoint cannot
+  // serve this: its latest list is capped at 10 seller-wide and
+  // carries only the listing title, so same-title listings would
+  // share reviews and a listing's reviews could be pushed out.
+  const listingId = req.query.listingId;
+  if (!lib.isValidPiUid(listingId)) {
+    return lib.genericError(res, 400, 'bad_listing_id', reqId);
+  }
+  const rows = await db.query(
+    'SELECT r.stars, r.comment, r.created_at, ' +
+    'u.pi_username AS rater_username, u.display_name AS rater_name ' +
+    'FROM ratings r JOIN orders o ON o.id = r.order_id ' +
+    'LEFT JOIN users u ON u.pi_uid = r.rater_uid ' +
+    "WHERE o.listing_id = $1 AND r.role = 'buyer_rates_seller' " +
+    "AND o.status IN ('released', 'resolved_partial') " +
+    "AND o.pi_payment_id NOT LIKE 'test-seed:%' ORDER BY r.created_at DESC LIMIT 50",
+    [listingId]);
+  const avgRow = await db.queryOne(
+    'SELECT ROUND(AVG(r.stars)::numeric, 1) AS avg, COUNT(*)::int AS n ' +
+    'FROM ratings r JOIN orders o ON o.id = r.order_id ' +
+    "WHERE o.listing_id = $1 AND r.role = 'buyer_rates_seller' " +
+    "AND o.status IN ('released', 'resolved_partial') " +
+    "AND o.pi_payment_id NOT LIKE 'test-seed:%'",
+    [listingId]);
+  return res.status(200).json({
+    ok: true,
+    listingId: listingId,
+    average: avgRow && avgRow.avg !== null ? Number(avgRow.avg) : null,
+    count: avgRow ? avgRow.n : 0,
+    reviews: rows.map((r) => ({
+      stars: r.stars,
+      comment: r.comment || '',
+      raterName: r.rater_username ? ('@' + r.rater_username) : (r.rater_name || null),
+      at: r.created_at ? new Date(r.created_at).toISOString() : null,
+    })),
+    requestId: reqId,
+  });
+}
+
 async function handleGetOrderState(req, res, reqId) {
   const orderId = req.query.orderId;
   if (!lib.isValidPiUid(orderId)) {
@@ -309,6 +360,7 @@ module.exports = async (req, res) => {
     if (req.method === 'GET') {
       const q = req.query || {};
       if (q.orderId) return handleGetOrderState(req, res, reqId);
+      if (q.listingId) return handleGetListingReviews(req, res, reqId);
       if (q.uid) return handleGetProfile(req, res, reqId);
       return lib.genericError(res, 400, 'bad_request', reqId);
     }

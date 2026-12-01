@@ -10,7 +10,7 @@
 //  - quota fallback: text survives when the video/photos are shed
 //  - publish clears the draft — the next listing starts empty
 //  - sign-out clears the draft
-//  - one new i18n key (xWaitAttach, 876/language — the photos-pending wait
+//  - one new i18n key (xWaitAttach, 876/language at the time — the photos-pending wait
 //    message; the video-pending wait reuses xVideoShrinking)
 'use strict';
 
@@ -437,10 +437,10 @@ async function main() {
     eq(window.sellDraft, null, 'in-memory draft cleared on sign-out');
   });
 
-  await test('i18n is 876 keys/language (875 + xWaitAttach)', async () => {
+  await test('i18n is 880 keys/language (876 + 4 product page)', async () => {
     const STRINGS = window.STRINGS;
     for (const lang of ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur']) {
-      eq(Object.keys(STRINGS[lang] || {}).length, 876, 'key count in ' + lang);
+      eq(Object.keys(STRINGS[lang] || {}).length, 880, 'key count in ' + lang);
     }
     eq(STRINGS.en.xWaitAttach, 'Please wait a moment — your photos are still being attached.', 'xWaitAttach EN text');
   });
