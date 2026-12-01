@@ -37,6 +37,18 @@
 //     prepare -> analyze_seller -> analyze_buyer -> compare). With
 //     advance:false it only reads the stored state (staleness check).
 //   Rate key 'ai' (30/min) for both actions.
+//   action "dispute-decide" {disputeId, decision, releasePi, refundPi} —
+//     admin only. Records a MANUAL dispute decision on the server row
+//     (status 'decided', decision 'refund' | 'release' | 'partial', the
+//     two amounts, decided_by_uid, decided_at). §8 (2026-12-01): before
+//     this action the decision buttons only moved money and set the
+//     dispute decided in localStorage — the Neon row stayed 'open' with
+//     decision NULL (proven on dispute #3). This action moves NO money:
+//     the client calls it AFTER the payout succeeds (F2 order: payout
+//     first, decide second). Idempotent: re-deciding with the same
+//     decision and amounts returns 200 alreadyRecorded; a different
+//     decision is 409 already_decided. The note stays local-only —
+//     disputes has no decision_note column. Rate key 'disputes'.
 //
 // Rate limits (api/payments/_lib.js RATE_LIMITS — keys unchanged):
 //   ship/deliver + the orders list use 'orders'; 'open-dispute' uses
@@ -181,6 +193,9 @@ async function handlePost(req, res, reqId) {
   }
   if (action === 'ai-start' || action === 'ai-status') {
     return await handleAiPost(req, res, reqId);
+  }
+  if (action === 'dispute-decide') {
+    return await handleDisputeDecide(req, res, reqId);
   }
   const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   if (!accessToken) {
@@ -598,6 +613,102 @@ async function handleExtensionPost(req, res, reqId) {
   return lib.genericError(res, 400, 'bad_action', reqId);
 }
 
+// §8 (2026-12-01) — record a manual dispute decision on the server.
+// Before this action the admin decision buttons moved money via
+// /api/payments/release and then set the dispute decided in localStorage
+// only, so the Neon row stayed 'open' with decision NULL (proven on
+// dispute #3, 2026-12-01). This handler moves NO money and touches NO
+// order row — the payout finalize already transitions the order, and the
+// state machine accepts the payout while the dispute is 'open' OR after
+// it is 'decided'. The client calls this AFTER the payout succeeds (F2
+// order: payout first, decide second). Idempotent: a re-decide with the
+// same decision and amounts returns 200 alreadyRecorded (a retry after
+// a lost response must succeed); a different decision is 409
+// already_decided. Amounts: 'refund' records refundPi only, 'release'
+// records releasePi only, 'partial' records BOTH (the schema's
+// disputes_partial_needs_amounts constraint requires both non-null).
+async function handleDisputeDecide(req, res, reqId) {
+  const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!accessToken) {
+    return lib.genericError(res, 401, 'missing_access_token', reqId);
+  }
+  const me = await lib.piGetMe(accessToken);
+  if (!me) {
+    return lib.genericError(res, 401, 'invalid_access_token', reqId);
+  }
+  if (!lib.isAdminUsername(me.username)) {
+    return lib.genericError(res, 403, 'not_admin', reqId);
+  }
+  const body = req.body || {};
+  const disputeId = typeof body.disputeId === 'string' ? body.disputeId.trim() : '';
+  const decision = typeof body.decision === 'string' ? body.decision.trim() : '';
+  if (!AI_UUID_RE.test(disputeId)) {
+    return lib.genericError(res, 400, 'bad_dispute_id', reqId);
+  }
+  if (decision !== 'refund' && decision !== 'release' && decision !== 'partial') {
+    return lib.genericError(res, 400, 'bad_decision', reqId);
+  }
+  const rawRelease = (body.releasePi === null || body.releasePi === undefined) ? null : Number(body.releasePi);
+  const rawRefund = (body.refundPi === null || body.refundPi === undefined) ? null : Number(body.refundPi);
+  const badAmount = (v) => v !== null && (!Number.isFinite(v) || v < 0 || v > 10000);
+  if (badAmount(rawRelease) || badAmount(rawRefund)) {
+    return lib.genericError(res, 400, 'bad_decision_amount', reqId);
+  }
+  if (decision === 'partial' && (rawRelease === null || rawRefund === null)) {
+    return lib.genericError(res, 400, 'partial_needs_amounts', reqId);
+  }
+  // Only the deciding side's amount is stored; the other side stays NULL.
+  // (round2(null) is 0, so the null must be preserved BEFORE rounding.)
+  const rel = (decision === 'release' || decision === 'partial') && rawRelease !== null ? lib.round2(rawRelease) : null;
+  const ref = (decision === 'refund' || decision === 'partial') && rawRefund !== null ? lib.round2(rawRefund) : null;
+  if ((decision === 'refund' && ref === null) || (decision === 'release' && rel === null)) {
+    return lib.genericError(res, 400, 'bad_decision_amount', reqId);
+  }
+  // The same-decision check, used both for the plain re-decide and for
+  // the lost-race re-read after the UPDATE below finds no open row.
+  const sameDecision = (row) => row.decision === decision &&
+    lib.round2(Number(row.decision_release_pi) || 0) === lib.round2(rel || 0) &&
+    lib.round2(Number(row.decision_refund_pi) || 0) === lib.round2(ref || 0);
+  const decided = await db.withTx(async (tx) => {
+    const row = await tx.queryOne(
+      'SELECT id, status, decision, decision_release_pi, decision_refund_pi, decided_at FROM disputes WHERE id = $1',
+      [disputeId]);
+    if (!row) return { error: [404, 'dispute_not_found'] };
+    if (row.status === 'decided') {
+      if (!sameDecision(row)) return { error: [409, 'already_decided'] };
+      return { alreadyRecorded: true, decision: row.decision, releasePi: row.decision_release_pi, refundPi: row.decision_refund_pi, decidedAt: row.decided_at };
+    }
+    if (row.status !== 'open') return { error: [409, 'dispute_not_open'] };
+    const updated = await tx.queryOne(
+      'UPDATE disputes SET status = $1, decision = $2, decision_release_pi = $3, decision_refund_pi = $4, decided_by_uid = $5, decided_at = now() ' +
+      'WHERE id = $6 AND status = $7 RETURNING decided_at',
+      ['decided', decision, rel, ref, me.uid, disputeId, 'open']);
+    if (!updated) {
+      // Lost a race with another decide: re-read and apply the same
+      // idempotency rule instead of failing the retry.
+      const again = await tx.queryOne(
+        'SELECT status, decision, decision_release_pi, decision_refund_pi, decided_at FROM disputes WHERE id = $1',
+        [disputeId]);
+      if (again && again.status === 'decided') {
+        if (!sameDecision(again)) return { error: [409, 'already_decided'] };
+        return { alreadyRecorded: true, decision: again.decision, releasePi: again.decision_release_pi, refundPi: again.decision_refund_pi, decidedAt: again.decided_at };
+      }
+      return { error: [409, 'dispute_not_open'] };
+    }
+    return { alreadyRecorded: false, decision: decision, releasePi: rel, refundPi: ref, decidedAt: updated.decided_at };
+  });
+  if (decided.error) {
+    return lib.genericError(res, decided.error[0], decided.error[1], reqId);
+  }
+  return res.status(200).json({
+    ok: true, requestId: reqId, disputeId: disputeId, decision: decided.decision,
+    releasePi: decided.releasePi === null ? null : Number(decided.releasePi),
+    refundPi: decided.refundPi === null ? null : Number(decided.refundPi),
+    alreadyRecorded: !!decided.alreadyRecorded,
+    decidedAt: decided.decidedAt ? new Date(decided.decidedAt).toISOString() : null,
+  });
+}
+
 // F11 AI-assisted arbitration (api/payments/_ai.js). Admin only: the AI
 // recommendation is advisory and arbitrator-only — it is never shown to
 // the buyer or seller, and it never moves money. The handler maps the
@@ -671,7 +782,7 @@ module.exports = async (req, res) => {
   let rateKey = 'orders';
   if (req.method === 'POST') {
     const a = (req.body || {}).action;
-    if (a === 'open-dispute') rateKey = 'disputes';
+    if (a === 'open-dispute' || a === 'dispute-decide') rateKey = 'disputes';
     else if (a === 'extension-request' || a === 'extension-decide' ||
              a === 'extension-escalate' || a === 'extension-support-decide') rateKey = 'extensions';
     else if (a === 'ai-start' || a === 'ai-status') rateKey = 'ai';

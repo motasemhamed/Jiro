@@ -2450,6 +2450,20 @@ function callReleasePayout(o, kind, amount, uid, mode){
     return (r && r.ok) ? {ok:true, payout:r.payout} : {ok:false, reason:"failed"};
   }).catch(function(){ return {ok:false, reason:"failed"}; });
 }
+/* §8 (2026-12-01): record a manual dispute decision on the server.
+   The payout already moved (or was deduped) before this is called;
+   this only writes the disputes row (status decided + decision +
+   amounts + decided_by/at). Local-only disputes (no serverDisputeId)
+   have no server row: resolve ok so the local flow is unchanged.
+   Resolves {ok:true} on success (alreadyRecorded included),
+   {ok:false} on any failure. */
+function callRecordDisputeDecision(d, decision, releasePi, refundPi){
+  if(!d || !d.serverDisputeId) return Promise.resolve({ok:true, localOnly:true});
+  if(!piAccessToken) return Promise.resolve({ok:false, reason:"no_token"});
+  return piBackendPost("/api/orders", {action:"dispute-decide", disputeId:d.serverDisputeId, decision:decision, releasePi:releasePi, refundPi:refundPi}).then(function(r){
+    return (r && r.ok) ? {ok:true, alreadyRecorded:!!r.alreadyRecorded} : {ok:false, reason:"failed"};
+  }).catch(function(){ return {ok:false, reason:"failed"}; });
+}
 /* Release the seller's payout for one delivered order. Returns a promise
    resolving true when the money moved. On failure the order keeps its
    delivered status and carries releasePending (+ releaseAttemptedAt) so
@@ -4439,13 +4453,20 @@ function wireAdmin(m){
         return callReleasePayout(o, "partial_seller", round2((o.sellerPrice-pamt)*0.98), suid);
       }).then(function(res){
         if(!res.ok){ toast(t(res.reason==="no_seller"?"xReleaseNoSeller":"xDisputePayoutFailed")); b.disabled=false; return; }
-        d.status="decided_partial";
-        d.partialRefund=pamt;
-        d.decisionNote = note || ("Arbitration — partial refund: "+fmt(pamt)+" π"+" returns to the buyer and the remaining "+fmt(round2((o.sellerPrice-pamt)*0.98))+" π"+" of the seller's price (less the 2% commission) is released to the seller."); /* F9: the seller is paid (sellerPrice-pamt)*0.98, not sellerPrice-pamt */
-        d.decidedAt=Date.now();
-        if(o){ o.status="partial_refund"; o.partialRefund=pamt; }
-        logEvent("admin","dispute", d.listingTitle+" → "+t("xStatusPartial"));
-        saveState(); renderAdmin(m);
+        /* §8: record the decision on the server (both payouts above
+           already moved, or were deduped). On failure the dispute
+           stays open so the admin can retry; the money is never
+           moved twice. */
+        callRecordDisputeDecision(d, "partial", round2((o.sellerPrice-pamt)*0.98), pamt).then(function(rec){
+          if(!rec.ok){ toast(t("xDisputePayoutFailed")); b.disabled=false; return; }
+          d.status="decided_partial";
+          d.partialRefund=pamt;
+          d.decisionNote = note || ("Arbitration — partial refund: "+fmt(pamt)+" π"+" returns to the buyer and the remaining "+fmt(round2((o.sellerPrice-pamt)*0.98))+" π"+" of the seller's price (less the 2% commission) is released to the seller."); /* F9: the seller is paid (sellerPrice-pamt)*0.98, not sellerPrice-pamt */
+          d.decidedAt=Date.now();
+          if(o){ o.status="partial_refund"; o.partialRefund=pamt; }
+          logEvent("admin","dispute", d.listingTitle+" → "+t("xStatusPartial"));
+          saveState(); renderAdmin(m);
+        });
       });
       return;
     }
@@ -4455,11 +4476,21 @@ function wireAdmin(m){
       b.disabled=true;
       (o ? callReleasePayout(o, "refund", o.totalPi, null) : Promise.resolve({ok:true, payout:null})).then(function(res){
         if(!res.ok){ toast(t("xDisputePayoutFailed")); b.disabled=false; return; }
-        d.status="decided_buyer";
-        d.decisionNote = note || "Arbitration for the buyer: full refund. The buyer returns the item; the money held in escrow is refunded to the buyer.";
-        d.decidedAt=Date.now(); if(o){ o.status="refunded"; o.refunded=true; o.refundTxid=(res.payout&&res.payout.txid)||null; }
-        logEvent("admin","dispute", d.listingTitle+" → "+t("statusBuyerWon"));
-        saveState(); renderAdmin(m);
+        /* §8: record the decision on the server (the refund above
+           already moved, or was deduped). On failure the dispute
+           stays open so the admin can retry; the money is never
+           moved twice. When the local order is missing (o null) the
+           amount is unknown, so the server call is skipped and the
+           decision stays local-only, as before. */
+        var recP = o ? callRecordDisputeDecision(d, "refund", null, o.totalPi) : Promise.resolve({ok:true});
+        recP.then(function(rec){
+          if(!rec.ok){ toast(t("xDisputePayoutFailed")); b.disabled=false; return; }
+          d.status="decided_buyer";
+          d.decisionNote = note || "Arbitration for the buyer: full refund. The buyer returns the item; the money held in escrow is refunded to the buyer.";
+          d.decidedAt=Date.now(); if(o){ o.status="refunded"; o.refunded=true; o.refundTxid=(res.payout&&res.payout.txid)||null; }
+          logEvent("admin","dispute", d.listingTitle+" → "+t("statusBuyerWon"));
+          saveState(); renderAdmin(m);
+        });
       });
       return;
     } else {
@@ -4470,11 +4501,19 @@ function wireAdmin(m){
       var payP=(o && suid2 && samt!==null) ? callReleasePayout(o, "release", samt, suid2) : Promise.resolve(o?{ok:false, reason:"no_seller"}:{ok:true, payout:null});
       payP.then(function(res){
         if(!res.ok){ toast(t(res.reason==="no_seller"?"xReleaseNoSeller":"xDisputePayoutFailed")); b.disabled=false; return; }
-        d.status="decided_seller";
-        d.decisionNote = note || "Arbitration for the seller: the item was compared with the seller's photos and description and matched. The buyer must accept the item; the seller's money is released immediately.";
-        d.decidedAt=Date.now(); if(o){ o.status="released"; o.releaseTxid=(res.payout&&res.payout.txid)||null; }
-        logEvent("admin","dispute", d.listingTitle+" → "+t("statusSellerWon"));
-        saveState(); renderAdmin(m);
+        /* §8: record the decision on the server (the release above
+           already moved, or was deduped). On failure the dispute
+           stays open so the admin can retry; the money is never
+           moved twice. */
+        var recP = (o && samt!==null) ? callRecordDisputeDecision(d, "release", samt, null) : Promise.resolve({ok:true});
+        recP.then(function(rec){
+          if(!rec.ok){ toast(t("xDisputePayoutFailed")); b.disabled=false; return; }
+          d.status="decided_seller";
+          d.decisionNote = note || "Arbitration for the seller: the item was compared with the seller's photos and description and matched. The buyer must accept the item; the seller's money is released immediately.";
+          d.decidedAt=Date.now(); if(o){ o.status="released"; o.releaseTxid=(res.payout&&res.payout.txid)||null; }
+          logEvent("admin","dispute", d.listingTitle+" → "+t("statusSellerWon"));
+          saveState(); renderAdmin(m);
+        });
       });
       return;
     }
