@@ -380,6 +380,13 @@ module.exports = async (req, res) => {
         // dispute decisions (refund / partials) keep the admin role,
         // because dispute_open -> refunded/resolved_partial is
         // arbitrator-or-admin only.
+        // FIX 2026-12-01 (dispute #4): the buyer-wins rule must NOT
+        // apply from 'dispute_open' — that branch is arbitrator-or-
+        // admin only, so a release decided by the admin (who is also
+        // the buyer of the seeded test order) went in as 'buyer' and
+        // the finalize raised 'invalid_actor: buyer cannot decide a
+        // dispute', leaving the payout 'processing' and the dispute
+        // open. From dispute_open the admin falls through to 'admin'.
         let dbOrderForRole = null;
         if (serverOrderId || origPaymentId) {
           try {
@@ -389,7 +396,7 @@ module.exports = async (req, res) => {
             });
           } catch (e) { dbOrderForRole = null; }
         }
-        const releaseActorRole = (kind === 'release' && dbOrderForRole && me.uid === dbOrderForRole.buyerUid)
+        const releaseActorRole = (kind === 'release' && dbOrderForRole && dbOrderForRole.status !== 'dispute_open' && me.uid === dbOrderForRole.buyerUid)
           ? 'buyer'
           : (isAdmin ? 'admin' : 'buyer');
         const r = await releaseDb.executeDbPayout({

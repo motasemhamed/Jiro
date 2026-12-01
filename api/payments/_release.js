@@ -272,8 +272,15 @@ async function executeDbPayout(opts) {
           // attempt failed and proceed — payViaPi resumes any stuck Pi
           // payment via ongoing_payment_found instead of creating a
           // second one.
+          // FIX 2026-12-01 (dispute #4 retry trap): payouts.
+          // idempotency_key is UNIQUE, and the retry INSERTs the same
+          // deterministic key — the failed row would still hold it, so
+          // the INSERT raised a duplicate-key error and the claim
+          // reported a false 'already_paid', and the retry could NEVER
+          // succeed. Free the key by renaming it on the failed row
+          // (the row stays for audit); the retry then INSERTs cleanly.
           await tx.query(
-            "UPDATE payouts SET status = 'failed' WHERE id = $1 AND status = 'processing'",
+            "UPDATE payouts SET status = 'failed', idempotency_key = idempotency_key || ':stale-failed:' || id::text WHERE id = $1 AND status = 'processing'",
             [existing.id]
           );
         }
@@ -349,8 +356,12 @@ async function executeDbPayout(opts) {
       paid = await payFn(paySpec);
     } catch (payErr) {
       await db.withTx(async (tx) => {
+        // Same key-freeing as the stale-row path above: the retry
+        // INSERTs the same deterministic key, so a failed row that
+        // keeps it would raise a duplicate-key error and report a
+        // false 'already_paid' forever. Rename it; the row stays.
         await tx.query(
-          "UPDATE payouts SET status = 'failed' WHERE id = $1 AND status = 'processing'",
+          "UPDATE payouts SET status = 'failed', idempotency_key = idempotency_key || ':stale-failed:' || id::text WHERE id = $1 AND status = 'processing'",
           [claim.payoutId]
         );
       });
