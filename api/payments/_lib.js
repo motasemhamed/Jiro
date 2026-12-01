@@ -385,6 +385,7 @@ const RATE_LIMITS = {
   extensions: { windowMs: 60000, max: 30 },
   ai: { windowMs: 60000, max: 30 },
   sign: { windowMs: 60000, max: 30 },
+  sync: { windowMs: 60000, max: 30 }, /* Sync Center (PR #33): sync-push / sync-pull share one key */
 };
 const rateBuckets = new Map(); // key -> {count, resetAt}
 function clientIp(req) {
