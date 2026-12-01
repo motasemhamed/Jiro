@@ -3291,6 +3291,32 @@ function syncStartTimers(){
   if(syncPullTimer) return;
   syncPullTimer = setInterval(function(){ if(profile && !document.hidden) syncPullAll(); }, SYNC_PULL_EVERY_MS);
 }
+function syncBackfillListings(){
+  /* PR #34: listings published BEFORE the Sync Center existed never entered
+     the outbox — the boot sweep covers personal collections only, so a
+     pre-PR #33 listing stayed local-only forever (the owner's LED Drawing
+     Board: visible on the buyer page from local data, GET /api/listings
+     still []). At sign-in, after the pull (so _synced is fresh), enqueue a
+     publish job for each of MY local listings the server does not have yet
+     — through the SAME outbox path as the publish flow, so coalescing,
+     backoff and the header dot all apply. No new button: the manual one
+     stays as emergency fallback only. */
+  if(!profile || !piAuth || !piAuth.uid) return 0;
+  var serverIds = {};
+  (serverListings || []).forEach(function(s){ if(s){ if(s.uuid) serverIds[s.uuid] = true; if(s.id) serverIds[s.id] = true; } });
+  var n = 0;
+  (listings || []).forEach(function(l){
+    if(!l || !l.uuid) return;
+    if(l.demo) return;
+    if(String(l.sellerUid || l.priceSellerUid || "") !== String(piAuth.uid)) return; /* not mine — admin-added listings have no seller uid at all */
+    if(l._synced) return; /* the pull just marked every listing the server has — never re-enqueue */
+    if(serverIds[l.uuid] || serverIds[l.id]) return; /* belt-and-braces: a server row the merge did not fold in */
+    if(l.sold || l.status === "sold" || l.status === "removed" || l.status === "sunset") return;
+    if(typeof listingIsSunset === "function" && listingIsSunset(l)) return; /* F11: 30-day sunset for old video-less listings */
+    if(queueListingSync(l)) n++; /* the photo+video media gate lives in queueListingSync */
+  });
+  return n;
+}
 function syncAfterSignIn(){
   /* Pull first (server-newer wins), then baseline the merged state, then
      flush whatever the outbox holds. The manual button is never needed. */
@@ -3298,6 +3324,7 @@ function syncAfterSignIn(){
   syncStartTimers();
   return syncPullAll().then(function(){
     syncTakeBaseline();
+    syncBackfillListings(); /* PR #34: pre-Sync-Center listings the server never got */
     return flushSyncOutbox();
   });
 }
@@ -3336,6 +3363,7 @@ if(typeof window !== "undefined"){
     sweep: syncSweep,
     pull: syncPullAll,
     enqueue: syncEnqueue,
+    backfill: syncBackfillListings,
     takeBaseline: syncTakeBaseline,
     setBaselineNeeded: function(v){ syncBaselineNeeded = !!v; }
   };
