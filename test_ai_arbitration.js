@@ -22,8 +22,11 @@
 //       run summary), while disputes.ai_error keeps only the fail code
 //     - every Gemini request asks for thinkingLevel 'low' (a default
 //       reasoning reply usually exceeds the 8s per-call timeout)
-//     - a 429 from the provider is retried, not fatal; the run completes
+//     - a 429 from the provider is retried, not fatal (no step attempt, no call budget); the run completes; three consecutive 429s fail the run (provider_rate_limited)
 //     - the 72h dispute deadline is never touched by a run
+//     - a provider timeout (8s) fails the attempt with provider_timeout and the failure detail {status, elapsedMs, errorName} in the run summary
+//     - Plan A (A1): the run language follows the starter's UI language — an 'en' run writes English only (reasonEn filled, reasonAr ''), an 'ar' run Arabic only; the provider schema asks for one language only
+//     - Plan A (A6): ai-status by runId advances THAT run, not the latest run for the dispute
 //     - closing the dispute mid-run cancels it (dispute_closed) with no
 //       recommendation written
 //     - new evidence makes a run stale; a version bump allows a new run
@@ -36,16 +39,18 @@
 //     - the cron sweeper advances a stuck (>10 min) run by one step
 //     - the daily run cap refuses a further start (429 ai_rate_limited)
 //  B. Frontend (real index.html booted in jsdom, fetch mocked):
-//     - merged i18n: 861 keys/language (830 + 26 xAi + 5 xSeedTest), all 26 xAi keys present in all 10
+//     - merged i18n: 875 keys/language, all 26 xAi keys present in all 10
 //     - admin disputes view: compare button on a server dispute, human-only
-//       hint on a local-only dispute; clicking compare posts ai-start and
-//       the box walks running -> ready; the recommendation, confidence,
-//       reason, discrepancies, limitations, per-item notes and owner note
-//       render; the decision buttons stay present and the partial-amount
-//       input is NEVER auto-filled by the AI
+//       hint on a local-only dispute; clicking compare posts ai-start (with
+//       the starter's UI language) and the box walks running -> ready;
+//       every ai-status poll carries the runId; the recommendation,
+//       confidence, reason, discrepancies, limitations, per-item notes
+//       and owner note render; the decision buttons stay present and the
+//       partial-amount input is NEVER auto-filled by the AI
 //     - the AI box NEVER renders on the buyer/seller disputes view
 //     - opening a dispute via the form stores the server dispute id on the
-//       local dispute object (serverDisputeId)
+//       local dispute object (serverDisputeId); attaching a diagnostic
+//       screenshot to a dispute stores a downscaled data URL
 //     - retry on a failed job posts ai-start with force=true
 //     - a failed job renders the fail code AND the last step error
 //       (step_failed_max_attempts · provider_error) next to it
@@ -141,7 +146,7 @@ function comparisonPayload(mode) {
   if (mode === 'bad-amounts') return Object.assign({}, base, { recommendation: 'release', confidence: 0.9, release_pi: 999, refund_pi: 0, verdict_reason_ar: 'إفراج.', verdict_reason_en: 'Release.' });
   return Object.assign({}, base, { recommendation: 'release', confidence: 0.82, release_pi: 98, refund_pi: 4.6, verdict_reason_ar: 'الأدلة تظهر أن الشاشة مكسورة ولم يذكر البائع ذلك، لكن باقي الجهاز مطابق للإعلان.', verdict_reason_en: 'The evidence shows the screen is cracked and the seller did not declare it, but the rest of the device matches the listing.' });
 }
-const geminiStub = { calls: [], mode: 'release', fail429: 0 };
+const geminiStub = { calls: [], mode: 'release', fail429: 0, hang: false };
 function geminiOk(payload) {
   const text = JSON.stringify(payload);
   return { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text }] } }] }), text: async () => text };
@@ -157,6 +162,7 @@ global.fetch = async (url, opts) => {
   if (!body || !body.generationConfig || !body.generationConfig.thinkingConfig || body.generationConfig.thinkingConfig.thinkingLevel !== 'low') throw new Error('harness fetch: thinkingLevel is not low: ' + JSON.stringify(body && body.generationConfig));
   geminiStub.calls.push({ url: u, body });
   if (geminiStub.fail429 > 0) { geminiStub.fail429 -= 1; return { ok: false, status: 429, json: async () => ({ error: { code: 429 } }), text: async () => '{"error":{"code":429}}' }; }
+  if (geminiStub.hang) return new Promise(function () {}); // never resolves: the 8s call timeout must fire
   const first = body && body.contents && body.contents[0] && body.contents[0].parts && body.contents[0].parts[0] && body.contents[0].parts[0].text;
   if (typeof first !== 'string') throw new Error('harness fetch: no prompt text');
   if (first.indexOf('LISTING') === 0) return geminiOk(SELLER_ANALYSIS);
@@ -248,6 +254,8 @@ async function runApiSection() {
     return res;
   }
   const aiStart = (token, disputeId, force) => call(orders, { method: 'POST', token, body: { action: 'ai-start', disputeId, force: !!force } });
+  const aiStartLang = (token, disputeId, lang) => call(orders, { method: 'POST', token, body: { action: 'ai-start', disputeId, lang } });
+  const aiStatusRun = (token, runId) => call(orders, { method: 'POST', token, body: { action: 'ai-status', runId } });
   const aiStatus = (token, disputeId, advance) => {
     const body = { action: 'ai-status', disputeId };
     if (advance === false) body.advance = false;
@@ -278,8 +286,8 @@ async function runApiSection() {
   // cleanAll() therefore runs at the START of seed() and in cleanup(),
   // with the gate trigger disabled while the rows go away.
   async function cleanAll() {
-    const ids = []; for (let n = 1; n <= 14; n++) ids.push(did(n));
-    const oids = []; for (let n = 1; n <= 14; n++) oids.push(orow(n));
+    const ids = []; for (let n = 1; n <= 19; n++) ids.push(did(n));
+    const oids = []; for (let n = 1; n <= 19; n++) oids.push(orow(n));
     await pool.query('ALTER TABLE listings DISABLE TRIGGER trg_listings_media_gate');
     try {
       await pool.query('DELETE FROM ai_runs WHERE dispute_id = ANY($1)', [ids]);
@@ -300,8 +308,9 @@ async function runApiSection() {
   // Disputes: 1 release happy path, 2 partial, 3 unsure, 4 bad amounts,
   // 5 rate-limit recovery, 6 closed mid-run, 7 stale/version bump,
   // 8 no server evidence, 9 already decided, 10 call-gap, 11 sweeper,
-  // 12a/b/c daily-cap.
-  const WITH_EVIDENCE = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14];
+  // 12a/b/c daily-cap, 15 429-exhaustion, 16 provider timeout,
+  // 17 A1 English run, 18 A1 Arabic run, 19 A6 poll-by-runId.
+  const WITH_EVIDENCE = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
   async function seed() {
     await cleanAll();
     await pool.query('INSERT INTO users (pi_uid, pi_username, display_name, is_verified_seller, created_at) VALUES ($1,$2,$3,$4,now()), ($5,$6,$7,$8,now()), ($9,$10,$11,$12,now()), ($13,$14,$15,$16,now()) ON CONFLICT (pi_uid) DO NOTHING',
@@ -315,7 +324,7 @@ async function runApiSection() {
         await pool.query('INSERT INTO listing_media (listing_id, kind, storage_ref, uploaded_by_uid) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING',
           [LISTING, kind, ref, SELLER]);
       }
-      for (let n = 1; n <= 14; n++) {
+      for (let n = 1; n <= 19; n++) {
         await pool.query(
           'INSERT INTO orders (id, server_order_id, buyer_uid, seller_uid, listing_id, status, network, pi_payment_id, amount_total_pi, amount_seller_pi, tracking_carrier, tracking_number) ' +
           'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (id) DO NOTHING',
@@ -499,6 +508,8 @@ async function runApiSection() {
       eq(job.error, 'invalid_ai_output', 'invalid output recorded');
       job = (await aiStatus('token-admin', did(4))).body.job; // compare attempt 2: invalid
       eq(job.status, 'running', 'still running after attempt 2');
+      job = (await aiStatus('token-admin', did(4))).body.job; // compare attempt 3: invalid (Plan A: 3 attempts now)
+      eq(job.status, 'running', 'still running after attempt 3');
       job = (await aiStatus('token-admin', did(4))).body.job; // attempts exhausted -> failed
       eq(job.status, 'failed', 'run failed after max attempts');
       eq(job.error, 'step_failed_max_attempts', 'failure reason');
@@ -519,10 +530,135 @@ async function runApiSection() {
       let job = (await aiStatus('token-admin', did(5))).body.job; // analyze_seller -> 429
       eq(job.status, 'running', 'still running after 429');
       eq(job.error, 'provider_rate_limited', '429 recorded');
+      // Plan A (A4/A5): a 429 consumes no step attempt and no call budget,
+      // but its detail lands in the run summary.
+      const run5 = await runRow(did(5));
+      eq(Number((run5.summary || {}).stepAttempts || 0), 0, 'a 429 consumes no step attempt');
+      eq(Number((run5.summary || {}).calls || 0), 0, 'a 429 consumes no call budget');
+      const lf5 = (run5.summary || {}).lastFailure || {};
+      eq(lf5.status, 429, 'lastFailure records the 429 status');
+      eq(lf5.errorName, 'HttpError', 'lastFailure records HttpError');
+      assert(typeof lf5.elapsedMs === 'number' && lf5.elapsedMs >= 0, 'lastFailure records elapsedMs');
       job = await driveToTerminal('token-admin', did(5));
       eq(job.status, 'ready', 'run completes after the retry');
       eq(job.recommendation, 'release', 'recommendation after recovery');
       eq(geminiStub.fail429, 0, 'the 429 was consumed once');
+    });
+    await test('API: three consecutive 429s fail the run with provider_rate_limited (Plan A A4)', async () => {
+      geminiStub.fail429 = 3;
+      const r = await aiStart('token-admin', did(15));
+      eq(r.statusCode, 202, 'start ok');
+      await aiStatus('token-admin', did(15)); // prepare
+      let job = (await aiStatus('token-admin', did(15))).body.job; // 429 #1
+      eq(job.status, 'running', 'still running after 429 #1');
+      eq(job.error, 'provider_rate_limited', '429 #1 recorded');
+      job = (await aiStatus('token-admin', did(15))).body.job; // 429 #2
+      eq(job.status, 'running', 'still running after 429 #2');
+      job = (await aiStatus('token-admin', did(15))).body.job; // 429 #3 -> run fails
+      eq(job.status, 'failed', 'run failed after the third consecutive 429');
+      eq(job.error, 'provider_rate_limited', 'failure reason is the true code');
+      const run = await runRow(did(15));
+      eq(Number((run.summary || {}).rateLimitedCount || 0), 3, 'three consecutive 429s counted');
+      eq(Number((run.summary || {}).calls || 0), 0, 'no call budget consumed by 429s');
+      const lf = (run.summary || {}).lastFailure || {};
+      eq(lf.status, 429, 'lastFailure keeps the 429 status on the failed run');
+      eq(lf.errorName, 'HttpError', 'lastFailure keeps HttpError');
+      const d = await disputeRow(15);
+      eq(d.ai_error, 'provider_rate_limited', 'dispute keeps the fail code');
+      eq(geminiStub.fail429, 0, 'all three 429s were consumed');
+    });
+    await test('API: a provider timeout fails the attempt with provider_timeout + failure detail (Plan A A5)', async () => {
+      geminiStub.hang = true;
+      try {
+        const r = await aiStart('token-admin', did(16));
+        eq(r.statusCode, 202, 'start ok');
+        await aiStatus('token-admin', did(16)); // prepare
+        const t0 = Date.now();
+        const job = (await aiStatus('token-admin', did(16))).body.job; // analyze_seller hangs -> 8s timeout
+        const tookMs = Date.now() - t0;
+        assert(tookMs >= 7900, 'the call waited out the 8s timeout (took ' + tookMs + 'ms)');
+        eq(job.status, 'running', 'still running after a timeout — the next poll retries');
+        eq(job.error, 'provider_timeout', 'timeout recorded');
+        const run = await runRow(did(16));
+        eq(Number((run.summary || {}).stepAttempts || 0), 1, 'a timeout consumes one step attempt');
+        eq(Number((run.summary || {}).calls || 0), 1, 'a timeout consumes one call of budget');
+        const lf = (run.summary || {}).lastFailure || {};
+        eq(lf.status, null, 'lastFailure status is null (no HTTP response)');
+        assert(typeof lf.elapsedMs === 'number' && lf.elapsedMs >= 7900, 'lastFailure elapsedMs covers the timeout (got ' + lf.elapsedMs + ')');
+        eq(lf.errorName, 'pi_timeout', 'lastFailure names the timeout');
+      } finally {
+        geminiStub.hang = false;
+      }
+    });
+    // One-language provider requests: find the stubbed calls whose prompt
+    // starts with the given marker and read their responseSchema.
+    const promptCalls = (prefix) => geminiStub.calls.filter((c) => {
+      const parts = c.body && c.body.contents && c.body.contents[0] && c.body.contents[0].parts;
+      const first = parts && parts[0] && parts[0].text;
+      return typeof first === 'string' && first.indexOf(prefix) === 0;
+    });
+    await test('API: Plan A A1 — an English run writes English only (lang=en)', async () => {
+      geminiStub.calls = [];
+      const r = await aiStartLang('token-admin', did(17), 'en');
+      eq(r.statusCode, 202, 'start ok');
+      eq(r.body.job.language, 'en', 'run language recorded as en');
+      const job = await driveToTerminal('token-admin', did(17));
+      eq(job.status, 'ready', 'ready');
+      eq(job.language, 'en', 'job reports en');
+      assert(job.reasonEn && job.reasonEn.length > 0, 'English reason filled');
+      eq(job.reasonAr, '', 'Arabic reason empty on an English run');
+      const run = await runRow(did(17));
+      eq((run.summary || {}).language, 'en', 'run summary records en');
+      const cmp = promptCalls('COMPARE');
+      eq(cmp.length, 1, 'one compare call');
+      const cmpProps = (cmp[0].body.generationConfig.responseSchema || {}).properties || {};
+      assert('verdict_reason_en' in cmpProps, 'compare schema asks for verdict_reason_en');
+      assert(!('verdict_reason_ar' in cmpProps), 'compare schema has no verdict_reason_ar on an English run');
+      const sel = promptCalls('LISTING');
+      eq(sel.length, 1, 'one seller call');
+      const selItemProps = (((sel[0].body.generationConfig.responseSchema || {}).properties || {}).items || {}).items || {};
+      const selProps = selItemProps.properties || {};
+      assert('what_it_shows_en' in selProps, 'seller schema asks for what_it_shows_en');
+      assert(!('what_it_shows_ar' in selProps), 'seller schema has no what_it_shows_ar on an English run');
+      const d = await disputeRow(17);
+      assert(d.ai_reason && d.ai_reason.indexOf('screen is cracked') >= 0, 'stored reason is the English text');
+    });
+    await test('API: Plan A A1 — a run with no lang defaults to Arabic only', async () => {
+      geminiStub.calls = [];
+      const r = await aiStart('token-admin', did(18));
+      eq(r.statusCode, 202, 'start ok');
+      eq(r.body.job.language, 'ar', 'missing lang defaults to ar');
+      const job = await driveToTerminal('token-admin', did(18));
+      eq(job.status, 'ready', 'ready');
+      eq(job.language, 'ar', 'job reports ar');
+      assert(job.reasonAr && job.reasonAr.length > 0, 'Arabic reason filled');
+      eq(job.reasonEn, '', 'English reason empty on an Arabic run');
+      const cmp = promptCalls('COMPARE');
+      eq(cmp.length, 1, 'one compare call');
+      const cmpProps = (cmp[0].body.generationConfig.responseSchema || {}).properties || {};
+      assert('verdict_reason_ar' in cmpProps, 'compare schema asks for verdict_reason_ar');
+      assert(!('verdict_reason_en' in cmpProps), 'compare schema has no verdict_reason_en on an Arabic run');
+      const d = await disputeRow(18);
+      assert(d.ai_reason && d.ai_reason.indexOf('الشاشة مكسورة') >= 0, 'stored reason is the Arabic text');
+    });
+    await test('API: Plan A A6 — ai-status by runId advances THAT run, not the latest run', async () => {
+      const rA = await aiStart('token-admin', did(19));
+      eq(rA.statusCode, 202, 'run A starts');
+      const runAId = rA.body.job.runId;
+      assert(runAId, 'run A has a runId');
+      let jobA = (await aiStatus('token-admin', did(19))).body.job; // run A: prepare done
+      eq(jobA.runId, runAId, 'poll by dispute follows run A while it is latest');
+      eq(jobA.step, 'analyze_seller', 'run A advanced to analyze_seller');
+      const rB = await aiStart('token-admin', did(19), true); // forced run B
+      eq(rB.statusCode, 202, 'forced run B starts');
+      const runBId = rB.body.job.runId;
+      assert(runBId && runBId !== runAId, 'run B has a different runId');
+      jobA = (await aiStatusRun('token-admin', runAId)).body.job; // poll BY run A
+      eq(jobA.runId, runAId, 'poll by runId returns run A, not the latest run');
+      eq(jobA.step, 'analyze_buyer', 'run A advanced its own step (seller analysed)');
+      const jobB = (await aiStatus('token-admin', did(19))).body.job; // poll by dispute -> latest (B)
+      eq(jobB.runId, runBId, 'poll by dispute follows the latest run B');
+      eq(jobB.step, 'analyze_seller', 'run B advanced its own step (prepare done)');
     });
     await test('API: closing the dispute mid-run cancels it without a recommendation', async () => {
       const r = await aiStart('token-admin', did(6));
@@ -758,7 +894,7 @@ async function runFrontendSection() {
   const aiPosts = (action) => fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === action);
 
   // ---- merged i18n --------------------------------------------------------
-  await test('UI: merged i18n is 861 keys/language with all 26 xAi keys', async () => {
+  await test('UI: merged i18n is 875 keys/language with all 26 xAi keys', async () => {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const KEYS = ['xAiCompare', 'xAiCompareHint', 'xAiComparing', 'xAiReadyTitle',
@@ -819,6 +955,7 @@ async function runFrontendSection() {
     await flush();
     eq(aiPosts('ai-start').length, before + 1, 'exactly one ai-start POST');
     eq(aiPosts('ai-start')[aiPosts('ai-start').length - 1].body.disputeId, did(1), 'ai-start carries the server dispute id');
+    eq(aiPosts('ai-start')[aiPosts('ai-start').length - 1].body.lang, 'en', 'ai-start carries the starter UI language (en here)');
     const d = window.disputes.filter((x) => x.id === 601)[0];
     eq(d.aiJob.status, 'running', 'job running after start');
     // Drive the poll manually (the 4s timer is not waited on).
@@ -829,6 +966,10 @@ async function runFrontendSection() {
     }
     try { window.clearTimeout(window.aiPollTimer); } catch (_) {}
     eq(d.aiJob.status, 'ready', 'job ready after polling');
+    // Plan A (A6): every ai-status poll carries the runId of the job it polls.
+    const statusPosts = aiPosts('ai-status');
+    assert(statusPosts.length > 0, 'ai-status was polled');
+    for (const p of statusPosts) eq(p.body.runId, 'job-ai-1', 'every ai-status poll carries the runId');
     eq(d.aiJob.recommendation, 'release', 'recommendation stored on the local dispute');
     const bodyText = q('#viewMain').textContent;
     assert(bodyText.indexOf('Release to the seller') >= 0, 'recommendation label renders');
@@ -847,6 +988,19 @@ async function runFrontendSection() {
     const statusCalls = aiPosts('ai-status').length;
     await flush();
     eq(aiPosts('ai-status').length, statusCalls, 'polling stops once the job is terminal');
+  });
+  await test('UI: ai-start carries lang=ar when the UI language is Arabic', async () => {
+    window.disputes = [mkAdminDispute(601, did(1))];
+    renderAdminDisputes();
+    await flush();
+    window.lang = 'ar';
+    const before = aiPosts('ai-start').length;
+    click(q('[data-ai-start="1"][data-did="601"]'));
+    await flush();
+    eq(aiPosts('ai-start').length, before + 1, 'exactly one ai-start POST');
+    eq(aiPosts('ai-start')[aiPosts('ai-start').length - 1].body.lang, 'ar', 'ai-start carries lang=ar for an Arabic UI');
+    window.lang = 'en';
+    try { window.clearTimeout(window.aiPollTimer); } catch (_) {}
   });
   await test('UI: a failed job shows the fail code AND the last step error', async () => {
     window.disputes = [mkAdminDispute(603, did(5), { aiJob: { status: 'failed', step: 'compare', stepIndex: 3, stepsTotal: 4, error: 'step_failed_max_attempts', lastStepError: 'provider_error' } })];
@@ -909,6 +1063,26 @@ async function runFrontendSection() {
     await flush();
     eq(window.disputes.length, 1, 'one local dispute created');
     eq(window.disputes[0].serverDisputeId, 'd3a00000-0000-4000-8000-000000000001', 'server dispute id stored on the local dispute');
+  });
+  await test('UI: attaching a diagnostic screenshot to a dispute stores a downscaled data URL', async () => {
+    function mkLocalOrder(id, status, serverId) {
+      return { id, listingId: 11, listingTitle: 'Test Camera AI', paymentId: 'pay-local-' + id, createdAt: NOW - D, displayPrice: 102.6, buyerFee: 2.6, shippingPi: 0, taxPi: 0, totalPi: 102.6, status, trackingStage: 3, serverOrderId: serverId || null, buyerName: 'Buyer One', buyerUid: BUYER, sellerUid: SELLER, method: 'shipping', deliveredAt: NOW - D, releaseAt: NOW + 4 * D };
+    }
+    window.profile = { name: 'Buyer One', piUsername: 'buyer-ai', piUid: BUYER, role: 'buyer', authMethod: 'pi', interests: [] };
+    window.piAuth = { uid: BUYER, username: 'buyer-ai', sdk: true };
+    window.piAccessToken = 'token-buyer';
+    window.orders = [mkLocalOrder(301, 'delivered', oid(1))];
+    window.disputes = [];
+    window.view = { name: 'orders' };
+    window.renderView();
+    await flush();
+    click(q('[data-toggledisp="301"]'));
+    await flush();
+    assert(q('#d-diag-301'), 'diagnostic file input present on the dispute form');
+    setFiles(q('#d-diag-301'), [photoFile('diag.jpg')]);
+    await flush();
+    const st = window.dispFormState[301];
+    assert(st && st.diag && st.diag.indexOf('data:image/jpeg;base64,') === 0, 'diag stored as a downscaled data URL');
   });
 
   try { window.close(); } catch (_) {}

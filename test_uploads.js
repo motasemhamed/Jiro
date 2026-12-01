@@ -679,6 +679,7 @@ async function runFrontendSection() {
     const sec = await new Promise((resolve) => window.readVideoDuration(videoFile(), resolve));
     eq(sec, 12, 'duration 12');
     assert(window.videoDurationOk(null) === true, 'unknown duration passes on presence');
+    /* videoDurationOk (15s max) still gates ADMIN/verification videos only — the listing video no longer uses it. */
     assert(window.videoDurationOk(9) === true, '9s passes — no minimum duration');
     assert(window.videoDurationOk(16) === false, '16s fails');
     assert(window.videoDurationOk(15) === true, '15s passes');
@@ -886,12 +887,27 @@ async function runFrontendSection() {
     assert(toastText().indexOf('3 MB') >= 0, 'too-big toast names the 3 MB cap, got: ' + toastText());
     window.__testVideoDuration = 12;
   });
-  await test('UI: listing attach still rejects a 20s video (max 15s, no minimum)', async () => {
+  await test('UI: listing attach accepts 20s and 60s videos, still rejects >3 MB (no duration limit)', async () => {
+    const big = (mb) => new window.File(['x'.repeat(Math.round(mb * 1024 * 1024))], 'clip.mp4', { type: 'video/mp4' });
+    const attachListing = (file, dur) => new Promise((resolve) => {
+      window.__testVideoDuration = dur;
+      window.attachSellerVideoFile(file, () => {}, (dataUrl, sec) => resolve({ dataUrl, sec }), { checkDuration: false, maxMB: 3 });
+    });
+    const a20 = await attachListing(videoFile(), 20);
+    assert(a20.dataUrl && a20.dataUrl.indexOf('data:video/mp4;base64,') === 0, '20s listing video accepted');
+    eq(a20.sec, 20, '20s reported');
+    const a60 = await attachListing(videoFile(), 60);
+    assert(a60.dataUrl, '60s listing video accepted');
+    eq(a60.sec, 60, '60s reported');
+    const over = await attachListing(big(3.5), 25);
+    eq(over.dataUrl, null, '3.5 MB listing video rejected (over the 3 MB cap)');
+    assert(toastText().indexOf('3 MB') >= 0, 'too-big toast names the 3 MB cap, got: ' + toastText());
+    /* default opts (no checkDuration:false) still enforce the 15s max for admin/verification videos */
     window.__testVideoDuration = 20;
-    const out = await new Promise((resolve) => {
+    const adm = await new Promise((resolve) => {
       window.attachSellerVideoFile(videoFile(), () => {}, (dataUrl, sec) => resolve({ dataUrl, sec }));
     });
-    eq(out.dataUrl, null, 'no data URL for a 20s listing video');
+    eq(adm.dataUrl, null, 'no data URL for a 20s video under the default (admin/verification) rule');
     assert(toastText().indexOf('15') >= 0, 'duration toast names the 15s max');
     window.__testVideoDuration = 12;
   });
