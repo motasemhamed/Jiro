@@ -65,6 +65,9 @@
 //     written to the order row BEFORE transition_order() runs — the state
 //     machine reads them from the row and raises missing_tracking without
 //     them (same transaction, so a refused transition rolls the write back).
+//     An optional trackingUrl (http(s), max 500 chars) may be supplied
+//     with the ship call; it is stored on the row and shown to the buyer
+//     as a "Track shipment" link. It never blocks shipping when empty.
 //   action "deliver": shipped -> delivered. Caller must be the order's
 //     seller or an admin. The state machine sets delivered_at and
 //     release_at (delivery + 5 days); the buyer confirm and the cron
@@ -88,6 +91,7 @@ const db = require('./payments/_db.js');
 const ai = require('./payments/_ai.js');
 
 const MAX_TRACKING_LEN = 200;
+const MAX_TRACKING_URL_LEN = 500;
 
 // F11 dispute evidence gate (moved verbatim from api/disputes.js).
 // 2026-11-30: 3,000,000 -> 4,200,000 chars so one evidence item may be
@@ -172,6 +176,7 @@ async function handleGet(req, res, reqId) {
       sellerName: o.seller_username || null,
       trackingCarrier: o.tracking_carrier || null,
       trackingNumber: o.tracking_number || null,
+      trackingUrl: o.tracking_url || null,
       deliveryMethod: o.delivery_method || 'ship',
       trackingRecordedAt: o.tracking_recorded_at ? new Date(o.tracking_recorded_at).toISOString() : null,
       shippedAt: o.shipped_at ? new Date(o.shipped_at).toISOString() : null,
@@ -219,12 +224,16 @@ async function handlePost(req, res, reqId) {
   }
   const carrier = typeof body.carrier === 'string' ? body.carrier.trim() : '';
   const trackingNumber = typeof body.trackingNumber === 'string' ? body.trackingNumber.trim() : '';
+  const trackingUrl = typeof body.trackingUrl === 'string' ? body.trackingUrl.trim() : '';
   if (action === 'ship') {
     if (!carrier || !trackingNumber) {
       return lib.genericError(res, 400, 'missing_tracking', reqId);
     }
     if (carrier.length > MAX_TRACKING_LEN || trackingNumber.length > MAX_TRACKING_LEN) {
       return lib.genericError(res, 400, 'bad_tracking', reqId);
+    }
+    if (trackingUrl && (trackingUrl.length > MAX_TRACKING_URL_LEN || !/^https?:\/\//i.test(trackingUrl))) {
+      return lib.genericError(res, 400, 'bad_tracking_url', reqId);
     }
   }
   const me = await lib.piGetMe(accessToken);
@@ -257,17 +266,17 @@ async function handlePost(req, res, reqId) {
         // row. Same transaction — a refused transition rolls this back.
         await tx.query(
           'UPDATE orders SET tracking_carrier = $1, tracking_number = $2, ' +
-          'tracking_recorded_by_uid = $3, tracking_recorded_at = now() WHERE id = $4',
-          [carrier, trackingNumber, me.uid, order.id]);
+          'tracking_url = $3, tracking_recorded_by_uid = $4, tracking_recorded_at = now() WHERE id = $5',
+          [carrier, trackingNumber, trackingUrl || null, me.uid, order.id]);
         const status = await db.transitionOrder(tx, {
           orderId: order.id,
           toStatus: 'shipped',
           actorUid: me.uid,
           actorRole: actorRole,
-          detail: { carrier: carrier, trackingNumber: trackingNumber },
+          detail: { carrier: carrier, trackingNumber: trackingNumber, trackingUrl: trackingUrl || null },
         });
         const after = await tx.queryOne(
-          'SELECT status, shipped_at, ship_deadline_at, tracking_carrier, tracking_number ' +
+          'SELECT status, shipped_at, ship_deadline_at, tracking_carrier, tracking_number, tracking_url ' +
           'FROM orders WHERE id = $1',
           [order.id]);
         return { status: status, row: after };
@@ -323,6 +332,7 @@ async function handlePost(req, res, reqId) {
     status: result.status,
     carrier: row.tracking_carrier || null,
     trackingNumber: row.tracking_number || null,
+    trackingUrl: row.tracking_url || null,
     shippedAt: row.shipped_at ? new Date(row.shipped_at).toISOString() : null,
     shipDeadlineAt: row.ship_deadline_at ? new Date(row.ship_deadline_at).toISOString() : null,
     deliveredAt: row.delivered_at ? new Date(row.delivered_at).toISOString() : null,

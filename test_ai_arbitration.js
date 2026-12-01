@@ -780,7 +780,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 871, 'merged count is 871 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video)');
+    eq(uniq[0], 875, 'merged count is 875 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link)');
   });
 
   // ---- admin disputes view --------------------------------------------------
