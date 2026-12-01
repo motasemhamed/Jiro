@@ -45,7 +45,9 @@
 //     - dispute form: counter "0 / 4" -> "3 / 4"; photo cap 6; submit
 //       with 3 photos is blocked with the evidence-minimum error and no
 //       POST; 4 photos + 12s video posts to /api/orders (open-dispute) and the
-//       order becomes disputed; an 8s video is rejected at attach
+//       order becomes disputed; dispute video has NO duration limit (25s
+//       accepted at attach and at submit) and a 3 MB cap (2.5 MB accepted,
+//       over 3 MB rejected); dispute photos are downscaled (F10.8 helper)
 //     - extension UI: a shipped server order shows the ship deadline +
 //       "request extra time" button; the request posts the right body;
 //       the buyer sees approve/reject on an incoming pending request and
@@ -219,14 +221,14 @@ async function runApiSection() {
   async function seed() {
     await pool.query('INSERT INTO users (pi_uid, pi_username, display_name, is_verified_seller, created_at) VALUES ($1,$2,$3,$4,now()), ($5,$6,$7,$8,now()), ($9,$10,$11,$12,now()), ($13,$14,$15,$16,now()) ON CONFLICT (pi_uid) DO NOTHING',
       [BUYER, 'buyer1', 'Buyer One', false, SELLER, 'seller1', 'Seller One', true, STRANGER, 'stranger1', 'Stranger One', false, ADMIN_UID, 'motasemhamed', 'Admin', false]);
-    await pool.query('INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, photo_count, has_video) VALUES ($1,$2,$3,100,105,$4,1,true) ON CONFLICT (id) DO NOTHING',
+    await pool.query('INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, photo_count, has_video) VALUES ($1,$2,$3,100,102,$4,1,true) ON CONFLICT (id) DO NOTHING',
       [LISTING, SELLER, 'Test Camera', 'testnet']);
     const mkOrder = async (n, status, opts) => {
       const o = Object.assign({ shippedAt: null, shipDeadlineAt: null, deliveredAt: null, releaseAt: null }, opts || {});
       await pool.query(
         'INSERT INTO orders (id, server_order_id, buyer_uid, seller_uid, listing_id, status, network, pi_payment_id, amount_total_pi, amount_seller_pi, shipped_at, ship_deadline_at, delivered_at, release_at) ' +
         'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (id) DO NOTHING',
-        [orow(n), oid(n), BUYER, SELLER, LISTING, status, 'testnet', 'pay-uploads-' + n, 105.6, 100,
+        [orow(n), oid(n), BUYER, SELLER, LISTING, status, 'testnet', 'pay-uploads-' + n, 102.6, 98,
          o.shippedAt ? iso(o.shippedAt) : null, o.shipDeadlineAt ? iso(o.shipDeadlineAt) : null,
          o.deliveredAt ? iso(o.deliveredAt) : null, o.releaseAt ? iso(o.releaseAt) : null]);
     };
@@ -664,21 +666,20 @@ async function runFrontendSection() {
     assert(out.dataUrl && out.dataUrl.indexOf('data:video/mp4;base64,') === 0, 'data URL returned');
     eq(out.sec, 12, 'duration 12 reported');
   });
-  await test('UI: attachSellerVideoFile rejects an 8s clip with the duration toast', async () => {
+  await test('UI: attachSellerVideoFile accepts an 8s clip (no minimum duration, 2026-12-01)', async () => {
     window.__testVideoDuration = 8;
     const out = await new Promise((resolve) => {
       window.attachSellerVideoFile(videoFile(), () => {}, (dataUrl, sec) => resolve({ dataUrl, sec }));
     });
-    eq(out.dataUrl, null, 'no data URL for an 8s clip');
-    assert(toastText().length > 0, 'a toast was shown');
-    assert(toastText().indexOf('10') >= 0 && toastText().indexOf('15') >= 0, 'toast names the 10-15s range, got: ' + toastText());
+    assert(out.dataUrl && out.dataUrl.indexOf('data:video/mp4;base64,') === 0, 'data URL returned for an 8s clip');
+    eq(out.sec, 8, 'duration 8 reported');
     window.__testVideoDuration = 12;
   });
   await test('UI: readVideoDuration reports the mocked duration (and null is a pass, not a block)', async () => {
     const sec = await new Promise((resolve) => window.readVideoDuration(videoFile(), resolve));
     eq(sec, 12, 'duration 12');
     assert(window.videoDurationOk(null) === true, 'unknown duration passes on presence');
-    assert(window.videoDurationOk(9) === false, '9s fails');
+    assert(window.videoDurationOk(9) === true, '9s passes — no minimum duration');
     assert(window.videoDurationOk(16) === false, '16s fails');
     assert(window.videoDurationOk(15) === true, '15s passes');
   });
@@ -793,7 +794,7 @@ async function runFrontendSection() {
   function mkLocalOrder(id, status, serverId, extra) {
     return Object.assign({
       id, listingId: 11, listingTitle: 'Video-less fresh', paymentId: 'pay-local-' + id,
-      createdAt: NOW - D, displayPrice: 105.6, buyerFee: 5.6, shippingPi: 0, taxPi: 0, totalPi: 105.6,
+      createdAt: NOW - D, displayPrice: 102.6, buyerFee: 2.6, shippingPi: 0, taxPi: 0, totalPi: 102.6,
       status, trackingStage: status === 'delivered' ? 3 : 0, serverOrderId: serverId || null,
       buyerName: 'Buyer One', buyerUid: BUYER, sellerUid: SELLER, method: 'shipping',
       deliveredAt: status === 'delivered' ? NOW - D : null, releaseAt: status === 'delivered' ? NOW + 4 * D : null,
@@ -838,13 +839,13 @@ async function runFrontendSection() {
     const errEl = q('#disp-err-301');
     assert(errEl && errEl.style.display !== 'none' && errEl.textContent.length > 0, 'evidence-minimum error shown');
   });
-  await test('UI: an 8s dispute video is rejected at attach (no video stored)', async () => {
-    window.__testVideoDuration = 8;
+  await test('UI: a 25s dispute video is accepted at attach (no duration limit)', async () => {
+    window.__testVideoDuration = 25;
     setFiles(q('#d-video-301'), [videoFile()]);
     await flush();
     const st = window.dispFormState[301];
-    assert(!st.video, '8s video not stored');
-    assert(toastText().indexOf('10') >= 0 && toastText().indexOf('15') >= 0, 'duration toast shown');
+    assert(st.video && st.video.indexOf('data:video/mp4;base64,') === 0, '25s video stored');
+    eq(st.videoDurationSec, 25, 'duration recorded');
     window.__testVideoDuration = 12;
   });
   await test('UI: 4 photos + 12s video posts to /api/orders (open-dispute) and the order becomes disputed', async () => {
@@ -866,6 +867,78 @@ async function runFrontendSection() {
     eq(posts[posts.length - 1].body.orderId, DORD1, 'POST carries the server order id');
     const o = window.orders.filter((x) => x.id === 301)[0];
     eq(o.status, 'disputed', 'local order is disputed after the server confirms');
+  });
+
+  await test('UI: dispute attach accepts 25s / 2.5 MB video, rejects over 3 MB (dispute opts)', async () => {
+    const dispOpts = { checkDuration: false, maxMB: 3, tooBigKey: 'xDisputeVideoTooBig' };
+    const attach = (file, dur) => new Promise((resolve) => {
+      window.__testVideoDuration = dur;
+      window.attachSellerVideoFile(file, () => {}, (dataUrl, sec) => resolve({ dataUrl, sec }), dispOpts);
+    });
+    const big = (mb) => new window.File(['x'.repeat(Math.round(mb * 1024 * 1024))], 'clip.mp4', { type: 'video/mp4' });
+    const a25 = await attach(videoFile(), 25);
+    assert(a25.dataUrl && a25.dataUrl.indexOf('data:video/mp4;base64,') === 0, '25s dispute video accepted');
+    eq(a25.sec, 25, '25s reported');
+    const a25mb = await attach(big(2.5), 25);
+    assert(a25mb.dataUrl, '2.5 MB dispute video accepted (under the 3 MB cap)');
+    const over = await attach(big(3.5), 25);
+    eq(over.dataUrl, null, '3.5 MB dispute video rejected (over the 3 MB cap)');
+    assert(toastText().indexOf('3 MB') >= 0, 'too-big toast names the 3 MB cap, got: ' + toastText());
+    window.__testVideoDuration = 12;
+  });
+  await test('UI: listing attach still rejects a 20s video (max 15s, no minimum)', async () => {
+    window.__testVideoDuration = 20;
+    const out = await new Promise((resolve) => {
+      window.attachSellerVideoFile(videoFile(), () => {}, (dataUrl, sec) => resolve({ dataUrl, sec }));
+    });
+    eq(out.dataUrl, null, 'no data URL for a 20s listing video');
+    assert(toastText().indexOf('15') >= 0, 'duration toast names the 15s max');
+    window.__testVideoDuration = 12;
+  });
+  await test('UI: dispute submit accepts a 25s video (no duration gate at submit)', async () => {
+    const DORD3 = 'e3000004-0000-4000-8000-000000000004';
+    window.orders = window.orders.concat([mkLocalOrder(304, 'delivered', DORD3)]);
+    window.view = { name: 'orders' };
+    window.renderView();
+    await flush();
+    click(q('[data-toggledisp="304"]'));
+    await flush();
+    setFiles(q('#d-photos-304'), [photoFile('a.jpg'), photoFile('b.jpg'), photoFile('c.jpg'), photoFile('d.jpg')]);
+    await flush();
+    eq(q('#disp-pcount-304').textContent.trim(), '4 / 4', 'counter reads 4 / 4');
+    q('#d-reason-304').value = 'damaged item';
+    q('#d-reason-304').dispatchEvent(new window.Event('input', { bubbles: true }));
+    window.__testVideoDuration = 25;
+    setFiles(q('#d-video-304'), [videoFile()]);
+    await flush();
+    const st = window.dispFormState[304];
+    assert(st.video, '25s video stored on the fresh order');
+    const before = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === 'open-dispute').length;
+    click(q('[data-opendisp="304"]'));
+    await flush();
+    const posts = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === 'open-dispute');
+    eq(posts.length, before + 1, 'exactly one POST to /api/orders (open-dispute)');
+    eq(posts[posts.length - 1].body.orderId, DORD3, 'POST carries the server order id');
+    const o = window.orders.filter((x) => x.id === 304)[0];
+    eq(o.status, 'disputed', 'local order is disputed after the server confirms');
+    window.__testVideoDuration = 12;
+  });
+  await test('UI: downscalePhotoFile re-encodes a big photo through the canvas path', async () => {
+    const origCIB = window.createImageBitmap;
+    const origGC = window.HTMLCanvasElement.prototype.getContext;
+    const origTDU = window.HTMLCanvasElement.prototype.toDataURL;
+    window.createImageBitmap = async () => ({ width: 2000, height: 1500, close() {} });
+    window.HTMLCanvasElement.prototype.getContext = () => ({ drawImage() {} });
+    window.HTMLCanvasElement.prototype.toDataURL = () => 'data:image/jpeg;base64,FAKEDOWNSCALED';
+    try {
+      const bigPhoto = new window.File(['z'.repeat(3 * 1024 * 1024)], 'big.jpg', { type: 'image/jpeg' });
+      const out = await new Promise((resolve) => window.downscalePhotoFile(bigPhoto, resolve));
+      eq(out, 'data:image/jpeg;base64,FAKEDOWNSCALED', 'big photo returns the downscaled data URL');
+    } finally {
+      if (origCIB === undefined) delete window.createImageBitmap; else window.createImageBitmap = origCIB;
+      window.HTMLCanvasElement.prototype.getContext = origGC;
+      window.HTMLCanvasElement.prototype.toDataURL = origTDU;
+    }
   });
 
   // ---- extension UI: seller asks, buyer decides ------------------------------
