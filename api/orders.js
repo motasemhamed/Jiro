@@ -51,7 +51,7 @@
 //     disputes has no decision_note column. Rate key 'disputes'.
 //
 // Rate limits (api/payments/_lib.js RATE_LIMITS — keys unchanged):
-//   ship/deliver + the orders list use 'orders'; 'open-dispute' uses
+//   ship/deliver/pickup-delivered + the orders list use 'orders'; 'open-dispute' uses
 //   'disputes' (30/min); extension actions + the extensions list use
 //   'extensions' (30/min). The key is picked per action in module.exports.
 //
@@ -70,6 +70,14 @@
 //     release_at (delivery + 5 days); the buyer confirm and the cron
 //     release can then run. The seller taps this when the carrier's app
 //     shows delivered.
+//   action "pickup-delivered": escrow_paid -> delivered, PICKUP only
+//     (migration 002, 2026-12-01). Caller must be the order's BUYER or
+//     an admin — never the seller. A pickup order has no carrier/tracking
+//     so it can never ship; the buyer confirms the in-person handover and
+//     the state machine sets delivered_at and release_at (delivery + 5
+//     days), exactly like "deliver". The order's delivery_method column
+//     (persisted from the checkout payload by dbCreateOrderRecord) gates
+//     the transition server-side.
 //   orderId is the order's server_order_id (what the frontend knows from
 //     complete.js).
 //
@@ -164,6 +172,7 @@ async function handleGet(req, res, reqId) {
       sellerName: o.seller_username || null,
       trackingCarrier: o.tracking_carrier || null,
       trackingNumber: o.tracking_number || null,
+      deliveryMethod: o.delivery_method || 'ship',
       trackingRecordedAt: o.tracking_recorded_at ? new Date(o.tracking_recorded_at).toISOString() : null,
       shippedAt: o.shipped_at ? new Date(o.shipped_at).toISOString() : null,
       shipDeadlineAt: o.ship_deadline_at ? new Date(o.ship_deadline_at).toISOString() : null,
@@ -202,7 +211,7 @@ async function handlePost(req, res, reqId) {
     return lib.genericError(res, 401, 'missing_access_token', reqId);
   }
   const orderId = body.orderId;
-  if (action !== 'ship' && action !== 'deliver') {
+  if (action !== 'ship' && action !== 'deliver' && action !== 'pickup-delivered') {
     return lib.genericError(res, 400, 'bad_action', reqId);
   }
   if (!lib.isValidPiUid(orderId)) {
@@ -232,9 +241,17 @@ async function handlePost(req, res, reqId) {
       if (!order) return { error: [404, 'order_not_found'] };
       if (order.network !== db.network()) return { error: [422, 'wrong_network'] };
       const isSeller = order.seller_uid === me.uid;
+      const isBuyer = order.buyer_uid === me.uid;
       const isAdmin = lib.isAdminUsername(me.username);
-      if (!isSeller && !isAdmin) return { error: [403, 'not_a_party'] };
-      const actorRole = isAdmin ? 'admin' : 'seller';
+      // Pickup handover: the BUYER confirms the handover (never the
+      // seller — he must not release money to himself). Ship/deliver
+      // stay seller-or-admin as before.
+      if (action === 'pickup-delivered') {
+        if (!isBuyer && !isAdmin) return { error: [403, 'not_a_party'] };
+      } else if (!isSeller && !isAdmin) {
+        return { error: [403, 'not_a_party'] };
+      }
+      const actorRole = isAdmin ? 'admin' : (action === 'pickup-delivered' ? 'buyer' : 'seller');
       if (action === 'ship') {
         // Write the tracking FIRST: transition_order() reads it from the
         // row. Same transaction — a refused transition rolls this back.
@@ -252,6 +269,19 @@ async function handlePost(req, res, reqId) {
         const after = await tx.queryOne(
           'SELECT status, shipped_at, ship_deadline_at, tracking_carrier, tracking_number ' +
           'FROM orders WHERE id = $1',
+          [order.id]);
+        return { status: status, row: after };
+      }
+      if (action === 'pickup-delivered') {
+        const status = await db.transitionOrder(tx, {
+          orderId: order.id,
+          toStatus: 'delivered',
+          actorUid: me.uid,
+          actorRole: actorRole,
+          detail: { pickup: true },
+        });
+        const after = await tx.queryOne(
+          'SELECT status, delivered_at, release_at FROM orders WHERE id = $1',
           [order.id]);
         return { status: status, row: after };
       }
@@ -776,7 +806,7 @@ module.exports = async (req, res) => {
   }
   // F5: rate limiting (per endpoint + client IP; 429 + Retry-After).
   // Consolidated F11 actions keep their own keys: 'disputes' and
-  // 'extensions' at 30/min each (see RATE_LIMITS); ship/deliver and the
+  // 'extensions' at 30/min each (see RATE_LIMITS); ship/deliver/pickup-delivered and the
   // orders list stay on 'orders'. The key is picked per action, so the
   // consolidation changes no limit.
   let rateKey = 'orders';
