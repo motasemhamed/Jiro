@@ -8,9 +8,9 @@
 //  - the per-photo x button removes one photo
 //  - a large (>400 KB) photo is downscaled (canvas path) before storing
 //  - the downscale dimensions math: 4000x3000 -> 1024x768 (node check)
-//  - video gate: a 5s clip passes, a 20s clip fails (no minimum duration)
+//  - video gate: no duration limit — 5s, 20s and 60s clips all pass the publish gate (3 MB cap only); videoDurationOk (15s) still gates admin/verification videos
 //  - sell form: a 5s video attaches, publish POSTs all 4 photos to /api/listings
-//  - sell form: a 20s video is rejected at attach time
+//  - sell form: a 20s video attaches and publishes
 'use strict';
 
 const fs = require('fs');
@@ -191,15 +191,18 @@ async function main() {
     eq(s2, 1, 'small photo is not upscaled');
   });
 
-  await test('video gate: 5s passes, 20s fails (no minimum duration)', async () => {
+  await test('video gate: no duration limit — 5s, 20s and 60s pass the publish gate', async () => {
+    /* videoDurationOk (15s max) still exists for admin/verification videos only */
     assert(window.videoDurationOk(5) === true, '5s passes');
     assert(window.videoDurationOk(3) === true, '3s passes');
     assert(window.videoDurationOk(15) === true, '15s passes');
-    assert(window.videoDurationOk(20) === false, '20s fails');
+    assert(window.videoDurationOk(20) === false, '20s fails videoDurationOk (admin/verification rule)');
     assert(window.videoDurationOk(null) === true, 'unknown duration passes on presence');
     const base = { imageUrl: 'data:image/jpeg;base64,AAAAPHOTO', videoUrl: 'data:video/mp4;base64,AAAVIDEO', hasVideo: true };
     eq(window.listingPublishMediaOk(Object.assign({}, base, { videoDurationSec: 5 })), null, '5s video passes the publish gate');
-    eq(window.listingPublishMediaOk(Object.assign({}, base, { videoDurationSec: 20 })), 'xVideoDuration', '20s video fails the publish gate');
+    eq(window.listingPublishMediaOk(Object.assign({}, base, { videoDurationSec: 20 })), null, '20s video passes the publish gate (no duration limit)');
+    eq(window.listingPublishMediaOk(Object.assign({}, base, { videoDurationSec: 60 })), null, '60s video passes the publish gate (no duration limit)');
+    eq(window.listingPublishMediaOk(Object.assign({}, base, { videoUrl: null, hasVideo: false })), 'xVideoRequiredAll', 'no video still fails the publish gate');
   });
 
   await test('UI: sell form 5s video attaches and publish posts all 4 photos', async () => {
@@ -228,14 +231,21 @@ async function main() {
     window.__testVideoDuration = 12;
   });
 
-  await test('UI: sell form 20s video is rejected at attach time', async () => {
+  await test('UI: sell form 20s video attaches and publish posts to /api/listings', async () => {
     window.view = { name: 'sell' };
     window.renderView();
     await flush();
     window.__testVideoDuration = 20;
     setFiles(q('#sell-video-file'), [videoFile()]);
     await flush();
-    eq(window.sellVideoData, null, 'no video stored for a 20s clip');
+    assert(window.sellVideoData && window.sellVideoData.indexOf('data:video/mp4;base64,') === 0, '20s video attached');
+    eq(window.sellVideoDurationSec, 20, 'duration 20 recorded');
+    window.sellImageData = 'data:image/jpeg;base64,AAAAPHOTO';
+    fillSellForm();
+    const before = listingsPosts().length;
+    q('#sellForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await flush();
+    eq(listingsPosts().length, before + 1, 'exactly one POST to /api/listings with a 20s video');
     window.__testVideoDuration = 12;
   });
 
