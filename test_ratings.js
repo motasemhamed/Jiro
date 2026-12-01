@@ -156,20 +156,21 @@ async function runApiSection() {
   }
   const post = (token, body) => call({ method: 'POST', token, body });
   const getUid = (uid) => call({ method: 'GET', query: { uid } });
+  const getListing = (listingId) => call({ method: 'GET', query: { listingId } });
   const getOrder = (token, orderId) => call({ method: 'GET', token, query: { orderId } });
 
   // ---- seed ---------------------------------------------------------------
   async function seed() {
     await pool.query('INSERT INTO users (pi_uid, pi_username, display_name, is_verified_seller, created_at) VALUES ($1,$2,$3,$4,now()), ($5,$6,$7,$8,now()), ($9,$10,$11,$12,now()) ON CONFLICT (pi_uid) DO NOTHING',
       [BUYER, 'buyer1', 'Buyer One', false, SELLER, 'seller1', 'Seller One', true, STRANGER, 'stranger1', 'Stranger One', false]);
-    await pool.query('INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, photo_count, has_video) VALUES ($1,$2,$3,100,105,$4,1,true), ($5,$6,$7,50,52.5,$8,1,true) ON CONFLICT (id) DO NOTHING',
+    await pool.query('INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, photo_count, has_video) VALUES ($1,$2,$3,100,102,$4,1,true), ($5,$6,$7,50,52.5,$8,1,true) ON CONFLICT (id) DO NOTHING',
       [LISTING, SELLER, 'Test Camera', 'testnet', LISTING2, SELLER, 'Test Lens', 'testnet']);
     const mkOrder = async (n, status, opts) => {
       const o = Object.assign({ releaseAt: null, deliveredAt: null, completedAt: null, completedTo: 'released', buyer: BUYER, seller: SELLER, listing: LISTING }, opts || {});
       await pool.query(
         'INSERT INTO orders (id, server_order_id, buyer_uid, seller_uid, listing_id, status, network, pi_payment_id, amount_total_pi, amount_seller_pi, release_at, delivered_at) ' +
         'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (id) DO NOTHING',
-        [orow(n), oid(n), o.buyer, o.seller, o.listing, status, 'testnet', 'pay-test-' + n, 105.6, 100, o.releaseAt ? iso(o.releaseAt) : null, o.deliveredAt ? iso(o.deliveredAt) : null]);
+        [orow(n), oid(n), o.buyer, o.seller, o.listing, status, 'testnet', 'pay-test-' + n, 102.6, 98, o.releaseAt ? iso(o.releaseAt) : null, o.deliveredAt ? iso(o.deliveredAt) : null]);
       if (o.completedAt) {
         await pool.query("INSERT INTO order_events (order_id, from_status, to_status, actor_uid, actor_role, created_at) VALUES ($1,'delivered',$2,$3,'system',$4) ON CONFLICT DO NOTHING",
           [orow(n), o.completedTo, o.buyer, iso(o.completedAt)]);
@@ -200,7 +201,7 @@ async function runApiSection() {
       await pool.query(
         'INSERT INTO orders (id, server_order_id, buyer_uid, seller_uid, listing_id, status, network, pi_payment_id, amount_total_pi, amount_seller_pi) ' +
         'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (id) DO NOTHING',
-        [orow(100 + n), oid(100 + n), BUYER, SELLER, LISTING, status, 'testnet', 'pay-test-d' + n, 105.6, 100]);
+        [orow(100 + n), oid(100 + n), BUYER, SELLER, LISTING, status, 'testnet', 'pay-test-d' + n, 102.6, 98]);
     };
     await mkDisputeOrder(1, 'released');
     await mkDisputeOrder(2, 'refunded');
@@ -211,7 +212,7 @@ async function runApiSection() {
       "($1,$2,'damaged','decided','release',$3, $4, $5, NULL, NULL), " +
       "($6,$2,'not as described','decided','refund',$3, $4, $5, NULL, NULL), " +
       "($7,$2,'late','open',NULL,NULL, $4, NULL, NULL, NULL), " +
-      "($8,$2,'partial damage','decided','partial',$3, $4, $5, 50, 55.6) " +
+      "($8,$2,'partial damage','decided','partial',$3, $4, $5, 50, 52.6) " +
       'ON CONFLICT DO NOTHING',
       [orow(101), BUYER, SELLER, iso(NOW + D), iso(NOW - H), orow(102), orow(103), orow(104)]);
   }
@@ -361,6 +362,35 @@ async function runApiSection() {
       const r2 = await call({ method: 'GET', query: {} });
       eq(r2.statusCode, 400, 'no params');
     });
+    await test('API: GET ?listingId= returns only buyer-side reviews for that listing, newest first (PR #32)', async () => {
+      const r = await getListing(LISTING);
+      eq(r.statusCode, 200, 'status'); eq(r.body.ok, true, 'ok');
+      eq(r.body.count, 5, 'five buyer reviews for Test Camera');
+      eq(r.body.average, 4.8, 'average 24/5');
+      eq(r.body.reviews.length, 5, 'five rows');
+      eq(r.body.reviews[0].comment.length, 300, 'newest first (the 300-char rating posted last)');
+      eq(r.body.reviews[4].comment, 'Great seller', 'oldest is the seeded 5-star review');
+      assert(r.body.reviews.every((x) => x.stars >= 1 && x.stars <= 5), 'stars in range');
+      assert(r.body.reviews.every((x) => x.raterName === '@buyer1'), 'all raters are the buyer');
+      assert(!r.body.reviews.some((x) => x.comment === 'Slow to confirm' || x.comment === 'Paid on time'), 'seller-side ratings are excluded');
+    });
+    await test('API: GET ?listingId= for the second listing returns only its own review (PR #32)', async () => {
+      const r = await getListing(LISTING2);
+      eq(r.statusCode, 200, 'status');
+      eq(r.body.count, 1, 'one review'); eq(r.body.average, 4, 'average 4');
+      eq(r.body.reviews[0].comment, 'Good', 'the review');
+      eq(r.body.reviews[0].raterName, '@buyer1', 'rater');
+    });
+    await test('API: GET ?listingId= for a listing with no reviews returns an empty list, never invented (PR #32)', async () => {
+      const r = await getListing('dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+      eq(r.statusCode, 200, 'status');
+      eq(r.body.count, 0, 'count 0'); eq(r.body.average, null, 'average null');
+      eq(r.body.reviews.length, 0, 'reviews empty');
+    });
+    await test('API: GET ?listingId= with a bad id is 400 (PR #32)', async () => {
+      const r = await getListing('not-a-uuid');
+      eq(r.statusCode, 400, 'status'); eq(r.body.error, 'bad_listing_id', 'code');
+    });
   } finally {
     try { await cleanup(); } catch (e) { console.log('cleanup warning: ' + String(e.message)); }
     try { await pool.end(); } catch (_) {}
@@ -444,7 +474,7 @@ async function runFrontendSection() {
   function mkLocalOrder(id, status, serverId) {
     return {
       id, listingId: 1, listingTitle: 'Test Camera', paymentId: 'pay-local-' + id,
-      createdAt: NOW - D, displayPrice: 105.6, buyerFee: 5.6, shippingPi: 0, taxPi: 0, totalPi: 105.6,
+      createdAt: NOW - D, displayPrice: 102.6, buyerFee: 2.6, shippingPi: 0, taxPi: 0, totalPi: 102.6,
       status, trackingStage: (status === 'released' || status === 'partial_refund' || status === 'delivered') ? 3 : 0,
       serverOrderId: serverId || null, buyerName: 'Buyer One', buyerUid: BUYER, method: 'delivery',
       deliveredAt: NOW - D, releaseAt: NOW + 4 * D,
@@ -472,7 +502,7 @@ async function runFrontendSection() {
     mkLocalOrder(102, 'refunded', null),
     mkLocalOrder(103, 'cancelled', null),
     mkLocalOrder(104, 'delivered', null),
-    mkLocalOrder(105, 'released', null), // completed but no server id -> no form
+    mkLocalOrder(102, 'released', null), // completed but no server id -> no form
     mkLocalOrder(106, 'released', S2),
     mkLocalOrder(107, 'released', S3),
   ];
@@ -491,7 +521,7 @@ async function runFrontendSection() {
     assert(box.textContent.indexOf('Rating closes') >= 0, 'deadline hint shown');
   });
   await test('UI: no rating form on refunded / cancelled / delivered / no-server-id orders', async () => {
-    for (const id of [102, 103, 104, 105]) {
+    for (const id of [102, 103, 104, 102]) {
       assert(!document.getElementById('ratebox-' + id), 'ratebox-' + id + ' must not exist');
     }
     eq(qa('.ratebox').length, 3, 'only the three released-with-server-id orders have a box');
