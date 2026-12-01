@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS orders (
   status            TEXT NOT NULL DEFAULT 'escrow_paid' CHECK (status IN (
                       'escrow_paid', 'shipped', 'delivered', 'dispute_open',
                       'released', 'refunded', 'resolved_partial', 'cancelled')),
+  delivery_method   TEXT NOT NULL DEFAULT 'ship' CHECK (delivery_method IN ('ship', 'pickup')),
   network           TEXT NOT NULL CHECK (network IN ('testnet', 'mainnet')),
   pi_payment_id     TEXT UNIQUE NOT NULL,
   amount_total_pi   NUMERIC(12,2) NOT NULL CHECK (amount_total_pi > 0),
@@ -758,13 +759,16 @@ $$ LANGUAGE sql STABLE;
 -- — transition_order() enforces those when it runs). Lets a payout claim
 -- refuse an impossible transition BEFORE any money moves, instead of
 -- failing at finalize after the Pi payment. MUST mirror transition_order()
--- below: delivered -> refunded is deliberately NOT an edge (a refund after
+-- below: escrow_paid -> delivered exists ONLY for pickup orders
+-- (transition_order gates it on delivery_method = 'pickup'); the probe
+-- has no order context, so it reports the edge as allowed.
+-- delivered -> refunded is deliberately NOT an edge (a refund after
 -- delivery goes through a dispute: delivered -> dispute_open -> refunded,
 -- decided by the arbitrator). Added at Plan B integration, 2026-11-28.
 CREATE OR REPLACE FUNCTION can_transition(p_from TEXT, p_to TEXT)
 RETURNS BOOLEAN AS $$
   SELECT p_from IN ('escrow_paid', 'shipped', 'delivered', 'dispute_open') AND (
-    (p_from = 'escrow_paid' AND p_to IN ('shipped', 'cancelled', 'dispute_open')) OR
+    (p_from = 'escrow_paid' AND p_to IN ('shipped', 'cancelled', 'dispute_open', 'delivered')) OR
     (p_from = 'shipped' AND p_to IN ('delivered', 'dispute_open')) OR
     (p_from = 'delivered' AND p_to IN ('released', 'dispute_open')) OR
     (p_from = 'dispute_open' AND p_to IN ('released', 'refunded', 'resolved_partial'))
@@ -789,12 +793,15 @@ DECLARE
   v_delivered_at TIMESTAMPTZ;
   v_tracking_c TEXT;
   v_tracking_n TEXT;
+  v_delivery_method TEXT;
   v_open_dispute BOOLEAN;
 BEGIN
   SELECT status, buyer_uid, seller_uid, shipped_at, ship_deadline_at,
-         release_at, delivered_at, tracking_carrier, tracking_number
+         release_at, delivered_at, tracking_carrier, tracking_number,
+         delivery_method
     INTO v_from, v_buyer, v_seller, v_shipped_at, v_ship_dl,
-         v_release_at, v_delivered_at, v_tracking_c, v_tracking_n
+         v_release_at, v_delivered_at, v_tracking_c, v_tracking_n,
+         v_delivery_method
     FROM orders WHERE id = p_order_id FOR UPDATE;
 
   IF NOT FOUND THEN
@@ -848,6 +855,38 @@ BEGIN
         USING ERRCODE = 'P0001';
     END IF;
     UPDATE orders SET status = 'dispute_open' WHERE id = p_order_id;
+
+  ELSIF v_from = 'escrow_paid' AND p_to_status = 'delivered' THEN
+    -- PICKUP handover (migration 002, 2026-12-01): a pickup order has no
+    -- carrier/tracking, so it can never take escrow_paid -> shipped (the
+    -- ship branch raises missing_tracking) and could never reach
+    -- 'delivered' at all — the order deadlocked at escrow_paid, the cron
+    -- never found it (release_at unset) and confirm-receipt hit
+    -- invalid_transition. The buyer confirms the in-person handover; the
+    -- order lands in 'delivered' with the same 5-day inspection window as
+    -- a shipped order, so confirm-receipt, the dispute window and the
+    -- auto-release cron all work unchanged.
+    -- Actor: the BUYER only (or admin) — never the seller: the seller
+    -- must not be able to release money to himself by marking his own
+    -- handover. Gated on delivery_method = 'pickup'.
+    -- Order of the two checks matters: the method check comes FIRST, so a
+    -- shipping order reports invalid_transition (this transition does not
+    -- exist for it) no matter who calls — that keeps the old 'deliver
+    -- before ship' behaviour (409 invalid_transition) for shipped orders.
+    -- The actor check comes second, so a seller on a pickup order reports
+    -- invalid_actor (the transition exists, but not for him).
+    IF v_delivery_method IS DISTINCT FROM 'pickup' THEN
+      RAISE EXCEPTION 'invalid_transition: escrow_paid -> delivered is pickup-only'
+        USING ERRCODE = 'P0001';
+    END IF;
+    IF p_actor_role NOT IN ('buyer', 'admin') THEN
+      RAISE EXCEPTION 'invalid_actor: % cannot confirm pickup', p_actor_role
+        USING ERRCODE = 'P0001';
+    END IF;
+    UPDATE orders SET status = 'delivered',
+      delivered_at = COALESCE(v_delivered_at, now()),
+      release_at = COALESCE(v_release_at, now() + interval '5 days')
+      WHERE id = p_order_id;
 
   ELSIF v_from = 'shipped' AND p_to_status = 'delivered' THEN
     IF p_actor_role NOT IN ('seller', 'admin', 'system', 'cron') THEN
