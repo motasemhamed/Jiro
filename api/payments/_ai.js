@@ -163,14 +163,34 @@ async function callGemini(opts) {
       body: JSON.stringify(body),
     });
   };
+  const startedAt = Date.now();
   let res;
   try {
     res = await lib.withTimeout(doFetch(), AI_CALL_TIMEOUT_MS, 'gemini');
   } catch (err) {
+    // Log the real failure for Vercel logs: the client only ever sees
+    // the opaque 'provider_error'/'provider_timeout', which hides whether
+    // the call timed out or the network failed. Never log the API key,
+    // the request URL, or any evidence content (the message is sanitized
+    // for a stray key=... fragment just in case).
+    const elapsedMs = Date.now() - startedAt;
+    const msg = String((err && err.message) || '').replace(/key=[^&\s]*/g, 'key=[redacted]');
+    console.error('[jiro-ai] gemini fetch failed elapsedMs=%s timeout=%s error=%s: %s',
+      elapsedMs, elapsedMs >= AI_CALL_TIMEOUT_MS, (err && err.name) || 'Error', msg);
     if (err && err.code === 'pi_timeout') throw aiError('provider_timeout', 502);
     throw aiError('provider_error', 502);
   }
   if (!res) throw aiError('provider_error', 502);
+  if (!res.ok) {
+    // Log the real Google error for Vercel logs: the client only ever
+    // sees the opaque 'provider_error', which hides whether Google
+    // rejected the key (400/403), the quota (429), or something else.
+    // A Google error body never contains the key, the URL, or evidence.
+    let detail = '';
+    try { detail = String(await res.text()).slice(0, 500); } catch (e) { detail = '(unreadable body)'; }
+    console.error('[jiro-ai] gemini non-OK status=%s model=%s elapsedMs=%s body=%s',
+      res.status, model, Date.now() - startedAt, detail);
+  }
   if (res.status === 429) throw aiError('provider_rate_limited', 429);
   if (res.status === 400 || res.status === 403) {
     // Wrong key, disabled API, or a bad request: retrying will not help.
