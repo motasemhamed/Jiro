@@ -254,6 +254,14 @@ module.exports = async (req, res) => {
           return lib.genericError(res, 422, 'seller_not_on_record', reqId);
         }
       }
+      // UID validation (2026-12-01, item 7): the server-resolved
+      // recipient (seller from the order record, buyer from Pi's record)
+      // must be a full 36-char UUID before the idempotency key is built
+      // or Pi is called — a malformed stored seller uid fails here with
+      // a clear 400, never a 502 after a Pi round-trip.
+      if (!lib.isValidPiUid(uid)) {
+        return lib.genericError(res, 400, 'bad_recipient_uid', reqId);
+      }
       // A supplied serverOrderId must belong to this original payment.
       if (serverOrderId) {
         const rec = await lib.getOrderRecord(origPaymentId);
