@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS orders (
   tracking_number   TEXT,
   tracking_recorded_by_uid TEXT,
   tracking_recorded_at TIMESTAMPTZ,
+  tracking_url        TEXT,
   ship_deadline_at  TIMESTAMPTZ,
   shipped_at        TIMESTAMPTZ,
   delivered_at      TIMESTAMPTZ,
