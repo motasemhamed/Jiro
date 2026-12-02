@@ -50,7 +50,7 @@
 //       (3 days) -> buyer approval extends ship_deadline_at by
 //       EXACTLY 3 days
 //  B. Frontend (real index.html booted in jsdom, fetch mocked):
-//     - i18n: 891 keys per language (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys), identical
+//     - i18n: 892 keys per language (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key), identical
 //       key sets in all 10 languages, the 5 new keys present everywhere
 //     - the admin A2U tab shows the seed section (title + hint +
 //       button); clicking the button posts {action:'seed-test-order'}
@@ -654,13 +654,13 @@ async function runFrontendSection() {
   window.piAccessToken = 'token-admin';
   window.lang = 'en';
 
-  await test('UI: i18n — 891 keys per language, identical sets, 5 seed keys everywhere', async () => {
+  await test('UI: i18n — 892 keys per language, identical sets, 5 seed keys everywhere', async () => {
     const langs = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const sets = {};
     for (const l of langs) {
       const keys = Object.keys(window.STRINGS[l] || {});
       sets[l] = keys;
-      eq(keys.length, 891, 'key count ' + l + ' (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys)');
+      eq(keys.length, 892, 'key count ' + l + ' (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key)');
     }
     const base = sets.en.slice().sort().join('|');
     for (const l of langs) {
