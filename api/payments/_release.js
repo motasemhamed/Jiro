@@ -561,7 +561,10 @@ async function executeDbPayout(opts) {
         // for a cart). A dispute refund does NOT restore: the item's
         // disposition is not a re-list (toStatus 'refunded' never
         // lands here).
-        if (opts.toStatus === 'cancelled') {
+        // PR #41: a refund shell's listing was sold to ANOTHER buyer —
+        // it must never come back on the market. (is_refund_shell is
+        // undefined before migration 005, so old orders behave as before.)
+        if (opts.toStatus === 'cancelled' && !(claim.order && claim.order.is_refund_shell)) {
           await tx.query(
             "UPDATE listings SET status = 'active', updated_at = now() WHERE status = 'sold' AND (id = $2 OR id IN (SELECT listing_id FROM order_items WHERE order_id = $1))",
             [claim.order.id, claim.order.listing_id]
@@ -625,8 +628,239 @@ async function releaseOrderFromDb(opts) {
   return r;
 }
 
+
+// ============================================================================
+// PR #41 (D3-12/B2-03): paid-without-order recovery.
+// ============================================================================
+// A Pi payment completed (money taken) but no server order row exists:
+// either the order write failed after Pi completed (502
+// db_order_create_failed), or the listing was sold to another buyer in
+// the same instant (409 listing_sold — the boundary PR #40 left open).
+// The recovery below finds such a payment and heals it: create the
+// order, or refund when the listing is gone. The paid_without_order
+// ledger (migration 005) makes every case visible and retryable.
+//
+// Ledger helpers are best-effort: the table may not exist yet (the
+// migration is applied separately in the Neon SQL editor), so every
+// write is try/catch and a missing table never breaks the request —
+// the recovery still runs, it just is not logged.
+async function ledgerUpsert(paymentId, patch) {
+  if (!lib.dbEnabled()) return;
+  try {
+    const vals = [paymentId, patch.payer_uid || null, patch.amount_pi != null ? Number(patch.amount_pi) : 0, patch.reason || 'db_order_create_failed', patch.status || 'pending'];
+    const sets = ['payer_uid = $2', 'amount_pi = $3', 'reason = $4', 'status = $5', 'attempts = paid_without_order.attempts + 1'];
+    let n = 6;
+    if (patch.server_order_id !== undefined) { sets.push('server_order_id = $' + n); vals.push(patch.server_order_id); n += 1; }
+    if (patch.last_error !== undefined) { sets.push('last_error = $' + n); vals.push(patch.last_error); n += 1; }
+    await db.query(
+      'INSERT INTO paid_without_order (pi_payment_id, payer_uid, amount_pi, reason, status) VALUES ($1, $2, $3, $4, $5) ' +
+      'ON CONFLICT (pi_payment_id) DO UPDATE SET ' + sets.join(', '),
+      vals
+    );
+  } catch (_) { /* ledger unavailable — ignore */ }
+}
+async function ledgerGet(paymentId) {
+  if (!lib.dbEnabled()) return null;
+  try {
+    return await db.queryOne('SELECT pi_payment_id, payer_uid, amount_pi, reason, status, server_order_id, attempts, last_error FROM paid_without_order WHERE pi_payment_id = $1', [paymentId]);
+  } catch (_) { return null; }
+}
+
+// Refund an existing refund shell order (or one just created by
+// refundForSoldListing). Whole paid amount back to the buyer.
+// Returns { recovered: 'refunded', serverOrderId, refundPaymentId } or
+// { recovered: 'failed', reason: 'refund_failed', serverOrderId }.
+// The payout is fail-closed (B2-02): on failure the payouts row stays
+// 'processing' with the Pi ids, so the next retry/cron resolves the
+// SAME payment instead of paying twice.
+async function refundShellOrder(paymentId, buyerUid, serverOrderId, amount, pay) {
+  const out = await executeDbPayout({
+    serverOrderId: serverOrderId, kind: 'refund', amount: amount,
+    recipientUid: buyerUid, memo: 'Jiro refund — listing sold',
+    toStatus: 'cancelled', actorUid: buyerUid, actorRole: 'buyer',
+    pay: pay || undefined,
+  });
+  if (out && out.outcome === 'released') {
+    await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'listing_sold', status: 'refunded', server_order_id: serverOrderId });
+    return { recovered: 'refunded', serverOrderId: serverOrderId, refundPaymentId: out.paymentId || null };
+  }
+  await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'listing_sold', status: 'refund_failed', server_order_id: serverOrderId, last_error: String((out && (out.reason || out.outcome)) || 'refund payout failed') });
+  return { recovered: 'failed', reason: 'refund_failed', serverOrderId: serverOrderId };
+}
+
+// Build the refund shell for a sold listing, then refund it.
+async function refundForSoldListing(paymentId, buyerUid, order, amount, pay) {
+  await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'listing_sold', status: 'pending', last_error: 'listing sold between approve and complete' });
+  let shell = null;
+  try {
+    shell = await lib.dbCreateRefundOrderRecord(paymentId, buyerUid, order, amount, lib.newServerOrderId());
+  } catch (e) {
+    await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'listing_sold', status: 'refund_failed', last_error: 'refund shell failed: ' + String((e && e.message) || e) });
+    return { recovered: 'failed', reason: 'refund_failed' };
+  }
+  if (!shell) {
+    await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'listing_sold', status: 'refund_failed', last_error: 'refund shell failed: no seller/listing in payload' });
+    return { recovered: 'failed', reason: 'refund_failed' };
+  }
+  return refundShellOrder(paymentId, buyerUid, shell.serverOrderId, amount, pay);
+}
+
+// recoverPaidWithoutOrder({ paymentId, buyerUid, apiKey, pay? }):
+//   - payments row missing -> { recovered: 'payment_not_found' };
+//     payer mismatch -> { recovered: 'payment_not_mine' }.
+//   - an orders row already exists -> { recovered: 'already',
+//     serverOrderId } (NO Pi call — the common case is cheap).
+//     EXCEPTION: an escrow_paid shell with a listing_sold ledger row
+//     still pending/refund_failed is a half-finished refund — continue
+//     to the refund attempt instead of returning 'already'.
+//   - else prove Pi completion: a completed record proves it; otherwise
+//     piGetPayment — completed -> storeCompletedRecord (heals W1, the
+//     completed record that never landed); anything else ->
+//     { recovered: 'payment_not_completed' } (no-op).
+//   - order payload from the payments row's order_payload (approve-time
+//     truth); none -> ledger + { recovered: 'no_order_payload' }.
+//   - boost payload -> { recovered: 'no_order' } (no order by design).
+//   - dbCreateOrderRecord (fresh minted serverOrderId) -> success:
+//     storeOrderRecord + recordSellerSale (mirror the normal flow),
+//     ledger order_created, return { recovered: 'order_created',
+//     serverOrderId }. Throws 'listing_sold' -> refund path. Returns
+//     null / other throw -> ledger + { recovered: 'failed' }.
+// Recovery uses the paid amount + approved payload as authority, not
+// the current listing price — the money already moved at the signed
+// price, so price/cap checks are bypassed here by design.
+// Never throws for expected outcomes; throws only on unexpected DB errors.
+async function recoverPaidWithoutOrder(opts) {
+  const paymentId = String((opts && opts.paymentId) || '');
+  const buyerUid = String((opts && opts.buyerUid) || '');
+  const apiKey = (opts && opts.apiKey) || null;
+  const pay = (opts && opts.pay) || null;
+  if (!paymentId || !buyerUid) return { recovered: 'failed', reason: 'bad_request' };
+  if (!lib.dbEnabled()) return { recovered: 'failed', reason: 'db_disabled' };
+
+  const payRow = await lib.dbGetPaymentRow(paymentId);
+  if (!payRow) return { recovered: 'payment_not_found' };
+  if (String(payRow.payer_uid || '') !== buyerUid) return { recovered: 'payment_not_mine' };
+  const amount = Number(payRow.amount_pi) || 0;
+
+  const existing = await lib.dbOrderRecord(paymentId);
+  if (existing && existing.serverOrderId) {
+    const led = await ledgerGet(paymentId);
+    const resumeRefund = led && led.reason === 'listing_sold' && (led.status === 'pending' || led.status === 'refund_failed');
+    if (!resumeRefund) return { recovered: 'already', serverOrderId: existing.serverOrderId };
+    return refundShellOrder(paymentId, buyerUid, existing.serverOrderId, amount, pay);
+  }
+
+  let completed = null;
+  try { completed = await lib.getCompletedRecord(paymentId); } catch (_) { completed = null; }
+  if (!completed) {
+    const piPay = apiKey ? await lib.piGetPayment(apiKey, paymentId) : null;
+    if (!piPay || !piPay.status || !piPay.status.developer_completed) {
+      return { recovered: 'payment_not_completed' };
+    }
+    if (String(piPay.user_uid || '') !== buyerUid) return { recovered: 'payment_not_mine' };
+    if (Math.abs(Number(piPay.amount) - amount) > 0.001) {
+      return { recovered: 'failed', reason: 'payment_amount_mismatch' };
+    }
+    let storedOk = false;
+    try { storedOk = await lib.storeCompletedRecord(paymentId, lib.verifiedView(piPay)); } catch (_) { storedOk = false; }
+    if (!storedOk) {
+      await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'completed_record_failed', status: 'pending', last_error: 'storeCompletedRecord failed' });
+      return { recovered: 'failed', reason: 'db_completed_record_failed' };
+    }
+  }
+
+  let order = null;
+  if (payRow.order_payload) {
+    try { order = (typeof payRow.order_payload === 'string') ? JSON.parse(payRow.order_payload) : payRow.order_payload; } catch (_) { order = null; }
+  }
+  if (!order || typeof order !== 'object') {
+    await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'no_order_payload', status: 'pending', last_error: 'payments row has no order_payload' });
+    return { recovered: 'no_order_payload' };
+  }
+  if (order.boost === true) {
+    await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'db_order_create_failed', status: 'no_action', last_error: 'boost payment: no order by design' });
+    return { recovered: 'no_order' };
+  }
+
+  const serverOrderId = lib.newServerOrderId();
+  let created = null;
+  try {
+    created = await lib.dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrderId);
+  } catch (e) {
+    if (e && e.message === 'listing_sold') {
+      return refundForSoldListing(paymentId, buyerUid, order, amount, pay);
+    }
+    await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'db_order_create_failed', status: 'pending', last_error: String((e && e.message) || e) });
+    return { recovered: 'failed', reason: 'db_order_create_failed' };
+  }
+  if (!created) {
+    await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'db_order_create_failed', status: 'pending', last_error: 'dbCreateOrderRecord returned null' });
+    return { recovered: 'failed', reason: 'db_order_create_failed' };
+  }
+  const finalId = created.serverOrderId || serverOrderId;
+  try { await lib.storeOrderRecord(paymentId, Object.assign({}, lib.orderRecordFrom(paymentId, buyerUid, order, amount), { status: 'completed', serverOrderId: finalId, completedAt: Date.now() })); } catch (_) {}
+  try { await lib.recordSellerSale(paymentId, order); } catch (_) {}
+  await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'db_order_create_failed', status: 'order_created', server_order_id: finalId });
+  return { recovered: 'order_created', serverOrderId: finalId };
+}
+
+// Cron sweep (Layer 4) for api/cron/auto-release.js: finds completed Pi
+// payments with no server order (payments status='completed' with no
+// orders row, plus ledger rows still pending/refund_failed) and runs
+// recoverPaidWithoutOrder on each. Bounded: maxRows items (default 3),
+// stops when the remaining time budget gets tight; each item is
+// try/catch — one bad payment never aborts the sweep. Skipped entirely
+// when there is no PI_API_KEY (the sweep cannot prove Pi completion
+// without it). W1 cases (completed at Pi, record never stored —
+// payments row still 'approved') are NOT swept: proving them needs a
+// Pi call per approved payment, and they heal on retry/replay instead.
+async function sweepPaidWithoutOrder(opts) {
+  const maxRows = (opts && opts.maxRows) || 3;
+  const apiKey = (opts && opts.apiKey) || process.env.PI_API_KEY || null;
+  const pay = (opts && opts.pay) || null;
+  const budgetMs = (opts && opts.budgetMs) || TIME_BUDGET_MS;
+  const deadline = Date.now() + budgetMs;
+  const out = { checked: 0, order_created: 0, refunded: 0, already: 0, failed: 0, skipped: 0 };
+  if (!lib.dbEnabled() || !apiKey) return Object.assign(out, { skipped: 1, reason: !apiKey ? 'no_api_key' : 'db_disabled' });
+  let rows = [];
+  try {
+    rows = await db.query(
+      "SELECT p.pi_payment_id AS payment_id, p.payer_uid AS payer_uid FROM payments p " +
+      "WHERE p.status = 'completed' AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.pi_payment_id = p.pi_payment_id) " +
+      "UNION SELECT pi_payment_id AS payment_id, payer_uid FROM paid_without_order WHERE status IN ('pending', 'refund_failed') " +
+      "ORDER BY payment_id LIMIT $1",
+      [maxRows]
+    );
+  } catch (_) {
+    try {
+      rows = await db.query(
+        "SELECT p.pi_payment_id AS payment_id, p.payer_uid AS payer_uid FROM payments p " +
+        "WHERE p.status = 'completed' AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.pi_payment_id = p.pi_payment_id) " +
+        "ORDER BY p.created_at LIMIT $1",
+        [maxRows]
+      );
+    } catch (_) { return Object.assign(out, { skipped: 1, reason: 'db_error' }); }
+  }
+  for (const r of rows) {
+    if (Date.now() > deadline - 1500) { out.skipped += 1; break; }
+    out.checked += 1;
+    try {
+      const rec = await recoverPaidWithoutOrder({ paymentId: r.payment_id, buyerUid: r.payer_uid, apiKey, pay });
+      if (rec.recovered === 'order_created') out.order_created += 1;
+      else if (rec.recovered === 'refunded') out.refunded += 1;
+      else if (rec.recovered === 'already' || rec.recovered === 'no_order') out.already += 1;
+      else out.failed += 1;
+    } catch (_) { out.failed += 1; }
+  }
+  return out;
+}
+
 module.exports = {
   executeDbPayout,
+  recoverPaidWithoutOrder,
+  sweepPaidWithoutOrder,
+  ledgerUpsert,
+  ledgerGet,
   releaseOrderFromDb,
   selectDueOrders,
   payViaPi,
