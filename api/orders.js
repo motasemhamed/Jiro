@@ -52,6 +52,18 @@
 //     decision and amounts returns 200 alreadyRecorded; a different
 //     decision is 409 already_decided. The note stays local-only —
 //     disputes has no decision_note column. Rate key 'disputes'.
+//   action "order-fetch" {orderId} — admin only (PR #44, K1/H1). Returns
+//     ONE order by its server id, mapped like the GET list. GET /api/orders
+//     returns orders only to buyer/seller, so the admin's device has no
+//     local order for the other party's order; without this action the
+//     dispute decide and insurance approve&pay handlers silently did
+//     nothing when the local order was missing. Moves no money, changes
+//     no state; 404 order_not_found when missing. Rate key 'disputes'.
+//   GET /api/orders?dispute=<uuid> — one dispute with its FULL evidence
+//     (PR #44, K5). The list carries evidence metadata only (counts +
+//     flags); this read returns the photos/video/diag for one dispute on
+//     demand. Same access rule as the list; AI recommendation admin-only.
+//     Rate key 'disputes'.
 //
 // Rate limits (api/payments/_lib.js RATE_LIMITS — keys unchanged):
 //   ship/deliver/pickup-delivered + the orders list use 'orders'; 'open-dispute' uses
@@ -109,6 +121,47 @@ const DISPUTE_DEADLINE_HOURS = 72;
 const DAY_MS = 24 * 3600 * 1000;
 const PROOF_KINDS = ['tracking', 'receipt', 'other'];
 
+// PR #44 (K1/H1): one order row, mapped exactly like the GET /api/orders
+// list. Shared by the list and by the admin-only order-fetch action, so
+// the client can reuse serverOrderToLocal on the fetched row unchanged.
+function mapOrderRow(o) {
+  const total = lib.round2(Number(o.amount_total_pi));
+  const sellerShare = lib.round2(Number(o.amount_seller_pi));
+  const shipping = lib.round2(Number(o.shipping_pi) || 0);
+  const insurance = lib.round2(Number(o.insurance_pi) || 0);
+  const discount = lib.round2(Number(o.discount_pi) || 0);
+  const pricePi = sellerShare > 0 ? lib.round2(sellerShare / 0.98) : 0;
+  const displayPrice = lib.round2(pricePi * 1.02);
+  const buyerFee = lib.round2(total - displayPrice - shipping - insurance + discount);
+  return {
+    serverOrderId: String(o.server_order_id),
+    status: o.status,
+    amountTotal: total,
+    amountSeller: sellerShare,
+    shipping: shipping,
+    buyerFee: buyerFee < 0 ? 0 : buyerFee,
+    insurance: insurance,
+    discount: discount,
+    listingId: String(o.listing_id),
+    listingTitle: o.listing_title || null,
+    buyerUid: String(o.buyer_uid),
+    buyerName: o.buyer_username || null,
+    sellerUid: String(o.seller_uid),
+    sellerName: o.seller_username || null,
+    trackingCarrier: o.tracking_carrier || null,
+    trackingNumber: o.tracking_number || null,
+    trackingUrl: o.tracking_url || null,
+    deliveryMethod: o.delivery_method || 'ship',
+    trackingRecordedAt: o.tracking_recorded_at ? new Date(o.tracking_recorded_at).toISOString() : null,
+    shippedAt: o.shipped_at ? new Date(o.shipped_at).toISOString() : null,
+    shipDeadlineAt: o.ship_deadline_at ? new Date(o.ship_deadline_at).toISOString() : null,
+    deliveredAt: o.delivered_at ? new Date(o.delivered_at).toISOString() : null,
+    releaseAt: o.release_at ? new Date(o.release_at).toISOString() : null,
+    createdAt: o.created_at ? new Date(o.created_at).toISOString() : null,
+    paymentId: o.pi_payment_id || null,
+  };
+}
+
 async function handleGet(req, res, reqId) {
   // GET /api/orders?extensions=1 — the caller's extension requests
   // (moved verbatim from the former extensions endpoint, same consolidation).
@@ -141,6 +194,19 @@ async function handleGet(req, res, reqId) {
     }
     return await handleDisputeList(req, res, reqId, me);
   }
+  // PR #44 (K5): GET /api/orders?dispute=<uuid> — one dispute with its
+  // full evidence, on demand (see handleDisputeDetail).
+  if (q.dispute) {
+    const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!accessToken) {
+      return lib.genericError(res, 401, 'missing_access_token', reqId);
+    }
+    const me = await lib.piGetMe(accessToken);
+    if (!me) {
+      return lib.genericError(res, 401, 'invalid_access_token', reqId);
+    }
+    return await handleDisputeDetail(req, res, reqId, me);
+  }
   // GET /api/orders — the caller's orders (buyer OR seller), latest
   // first, cap 50. READ ONLY: moves no money and changes no state.
   // The frontend merges these into its local orders by serverOrderId so
@@ -170,43 +236,7 @@ async function handleGet(req, res, reqId) {
     'WHERE o.buyer_uid = $1 OR o.seller_uid = $1 ' +
     'ORDER BY o.created_at DESC LIMIT 50',
     [String(me.uid)]);
-  const out = rows.map((o) => {
-    const total = lib.round2(Number(o.amount_total_pi));
-    const sellerShare = lib.round2(Number(o.amount_seller_pi));
-    const shipping = lib.round2(Number(o.shipping_pi) || 0);
-    const insurance = lib.round2(Number(o.insurance_pi) || 0);
-    const discount = lib.round2(Number(o.discount_pi) || 0);
-    const pricePi = sellerShare > 0 ? lib.round2(sellerShare / 0.98) : 0;
-    const displayPrice = lib.round2(pricePi * 1.02);
-    const buyerFee = lib.round2(total - displayPrice - shipping - insurance + discount);
-    return {
-      serverOrderId: String(o.server_order_id),
-      status: o.status,
-      amountTotal: total,
-      amountSeller: sellerShare,
-      shipping: shipping,
-      buyerFee: buyerFee < 0 ? 0 : buyerFee,
-      insurance: insurance,
-      discount: discount,
-      listingId: String(o.listing_id),
-      listingTitle: o.listing_title || null,
-      buyerUid: String(o.buyer_uid),
-      buyerName: o.buyer_username || null,
-      sellerUid: String(o.seller_uid),
-      sellerName: o.seller_username || null,
-      trackingCarrier: o.tracking_carrier || null,
-      trackingNumber: o.tracking_number || null,
-      trackingUrl: o.tracking_url || null,
-      deliveryMethod: o.delivery_method || 'ship',
-      trackingRecordedAt: o.tracking_recorded_at ? new Date(o.tracking_recorded_at).toISOString() : null,
-      shippedAt: o.shipped_at ? new Date(o.shipped_at).toISOString() : null,
-      shipDeadlineAt: o.ship_deadline_at ? new Date(o.ship_deadline_at).toISOString() : null,
-      deliveredAt: o.delivered_at ? new Date(o.delivered_at).toISOString() : null,
-      releaseAt: o.release_at ? new Date(o.release_at).toISOString() : null,
-      createdAt: o.created_at ? new Date(o.created_at).toISOString() : null,
-      paymentId: o.pi_payment_id || null,
-    };
-  });
+  const out = rows.map(mapOrderRow);
   return res.status(200).json({ ok: true, orders: out, requestId: reqId });
 }
 
@@ -326,6 +356,9 @@ async function handlePost(req, res, reqId) {
   }
   if (action === 'dispute-decide') {
     return await handleDisputeDecide(req, res, reqId);
+  }
+  if (action === 'order-fetch') {
+    return await handleOrderFetch(req, res, reqId);
   }
   if (action === 'sync-push' || action === 'sync-pull') {
     return await handleSyncPost(req, res, reqId);
@@ -762,6 +795,57 @@ async function handleExtensionList(req, res, reqId, me) {
 // decision_note column (see the header note) and ai_runs carries no
 // current_step/error/calls/step_attempts columns — the AI state lives
 // in the summary JSONB, so aiSummary is returned as-is.
+// PR #44 (K5 + H6): one dispute row, mapped for the list and the detail
+// read. The LIST carries evidence metadata only (counts + flags) — the
+// full base64 evidence used to ride the list response, and one video
+// dispute (~4.2 MB) could break Vercel's 4.5 MB response ceiling when
+// fifty rows list together. Full evidence comes from the per-dispute
+// detail read (withEvidence). The AI recommendation (outcome + reasons)
+// is admin-only: the list's WHERE clause lets buyers/sellers see their
+// own disputes, and the recommendation must never reach a party before
+// the decision. aiComparedAt/aiModel are neutral metadata and stay.
+function mapDisputeRow(d, evs, isAdmin, withEvidence) {
+  const photos = evs.filter((e) => e.kind === 'photo').map((e) => e.storage_ref);
+  const videoRow = evs.find((e) => e.kind === 'video');
+  const diagRow = evs.find((e) => e.kind === 'device_care');
+  const out = {
+    id: String(d.id),
+    serverOrderId: String(d.server_order_id),
+    listingId: d.listing_id ? String(d.listing_id) : null,
+    listingTitle: d.listing_title || null,
+    totalPi: lib.round2(Number(d.amount_total_pi) || 0),
+    status: d.status,
+    reason: d.reason,
+    description: d.description || '',
+    openedByUid: String(d.opened_by_uid),
+    deadlineAt: d.deadline_at ? new Date(d.deadline_at).toISOString() : null,
+    createdAt: d.created_at ? new Date(d.created_at).toISOString() : null,
+    decision: d.decision || null,
+    decisionReleasePi: d.decision_release_pi != null ? lib.round2(Number(d.decision_release_pi)) : null,
+    decisionRefundPi: d.decision_refund_pi != null ? lib.round2(Number(d.decision_refund_pi)) : null,
+    decidedByUid: d.decided_by_uid || null,
+    decidedAt: d.decided_at ? new Date(d.decided_at).toISOString() : null,
+    aiComparedAt: d.ai_compared_at ? new Date(d.ai_compared_at).toISOString() : null,
+    aiModel: d.ai_model || null,
+    evidencePhotoCount: photos.length,
+    evidenceHasVideo: !!videoRow,
+    evidenceHasDiag: !!diagRow,
+  };
+  if (isAdmin) {
+    out.aiRecommendation = d.ai_recommendation || null;
+    out.aiRecommendationReleasePi = d.ai_recommendation_release_pi != null ? lib.round2(Number(d.ai_recommendation_release_pi)) : null;
+    out.aiRecommendationRefundPi = d.ai_recommendation_refund_pi != null ? lib.round2(Number(d.ai_recommendation_refund_pi)) : null;
+    out.aiReason = d.ai_reason || null;
+    out.aiSummary = d.ai_summary || null;
+  }
+  if (withEvidence) {
+    out.evidencePhotos = photos;
+    out.evidenceVideo = videoRow ? videoRow.storage_ref : null;
+    out.evidenceDiag = diagRow ? diagRow.storage_ref : null;
+  }
+  return out;
+}
+
 async function handleDisputeList(req, res, reqId, me) {
   const isAdmin = lib.isAdminUsername(me.username);
   const rows = await db.query(
@@ -782,43 +866,42 @@ async function handleDisputeList(req, res, reqId, me) {
       (evByDispute[k] = evByDispute[k] || []).push(row);
     }
   }
-  const out = rows.map((d) => {
-    const evs = evByDispute[String(d.id)] || [];
-    const photos = evs.filter((e) => e.kind === 'photo').map((e) => e.storage_ref);
-    const videoRow = evs.find((e) => e.kind === 'video');
-    const diagRow = evs.find((e) => e.kind === 'device_care');
-    return {
-      id: String(d.id),
-      serverOrderId: String(d.server_order_id),
-      listingId: d.listing_id ? String(d.listing_id) : null,
-      listingTitle: d.listing_title || null,
-      totalPi: lib.round2(Number(d.amount_total_pi) || 0),
-      status: d.status,
-      reason: d.reason,
-      description: d.description || '',
-      openedByUid: String(d.opened_by_uid),
-      deadlineAt: d.deadline_at ? new Date(d.deadline_at).toISOString() : null,
-      createdAt: d.created_at ? new Date(d.created_at).toISOString() : null,
-      decision: d.decision || null,
-      decisionReleasePi: d.decision_release_pi != null ? lib.round2(Number(d.decision_release_pi)) : null,
-      decisionRefundPi: d.decision_refund_pi != null ? lib.round2(Number(d.decision_refund_pi)) : null,
-      decidedByUid: d.decided_by_uid || null,
-      decidedAt: d.decided_at ? new Date(d.decided_at).toISOString() : null,
-      aiRecommendation: d.ai_recommendation || null,
-      aiRecommendationReleasePi: d.ai_recommendation_release_pi != null ? lib.round2(Number(d.ai_recommendation_release_pi)) : null,
-      aiRecommendationRefundPi: d.ai_recommendation_refund_pi != null ? lib.round2(Number(d.ai_recommendation_refund_pi)) : null,
-      aiReason: d.ai_reason || null,
-      aiSummary: d.ai_summary || null,
-      aiComparedAt: d.ai_compared_at ? new Date(d.ai_compared_at).toISOString() : null,
-      aiModel: d.ai_model || null,
-      evidencePhotos: photos,
-      evidenceVideo: videoRow ? videoRow.storage_ref : null,
-      evidenceDiag: diagRow ? diagRow.storage_ref : null,
-    };
-  });
+  const out = rows.map((d) => mapDisputeRow(d, evByDispute[String(d.id)] || [], isAdmin, false));
   return res.status(200).json({
     ok: true,
     disputes: out,
+    requestId: reqId,
+  });
+}
+
+// PR #44 (K5): per-dispute detail read — GET /api/orders?dispute=<uuid>.
+// The list no longer carries evidence bytes, so the admin (or a party)
+// fetches ONE dispute's full evidence here, on demand, when judging it.
+// One dispute's evidence is bounded by the per-item 4.2M-char caps and
+// stays under the 4.5 MB response ceiling. Same access rule as the list:
+// admin sees any dispute; anyone else only their own. The AI
+// recommendation is admin-only here too (see mapDisputeRow).
+async function handleDisputeDetail(req, res, reqId, me) {
+  const disputeId = typeof (req.query || {}).dispute === 'string' ? String(req.query.dispute).trim() : '';
+  if (!AI_UUID_RE.test(disputeId)) {
+    return lib.genericError(res, 400, 'bad_dispute_id', reqId);
+  }
+  const isAdmin = lib.isAdminUsername(me.username);
+  const row = await db.queryOne(
+    'SELECT d.*, o.server_order_id, o.listing_id, o.amount_total_pi, l.title AS listing_title ' +
+    'FROM disputes d JOIN orders o ON o.id = d.order_id ' +
+    'LEFT JOIN listings l ON l.id = o.listing_id ' +
+    'WHERE d.id = $1 AND ($3::boolean OR o.buyer_uid = $2 OR o.seller_uid = $2)',
+    [disputeId, String(me.uid), isAdmin]);
+  if (!row) {
+    return lib.genericError(res, 404, 'dispute_not_found', reqId);
+  }
+  const ev = await db.query(
+    'SELECT dispute_id, kind, storage_ref, uploaded_by_uid FROM dispute_evidence WHERE dispute_id = $1 ORDER BY created_at ASC',
+    [disputeId]);
+  return res.status(200).json({
+    ok: true,
+    dispute: mapDisputeRow(row, ev || [], isAdmin, true),
     requestId: reqId,
   });
 }
@@ -936,6 +1019,48 @@ async function handleDisputeDecide(req, res, reqId) {
   });
 }
 
+
+// PR #44 (K1 + H1): admin-only fetch of ONE order by its server id.
+// GET /api/orders returns orders only to their buyer/seller, so the
+// admin's device has no local order for the other party's order — and
+// the dispute decide handler and the insurance approve&pay handler both
+// silently did nothing (fake success) when the local order was missing.
+// This action gives the admin the order's amounts, payment id and uids
+// so the payout and the decision can actually reach the server. It
+// returns the same row shape as the GET list (mapOrderRow), so the
+// client reuses serverOrderToLocal unchanged. It moves no money and
+// changes no state; a missing order is 404, never an empty success.
+async function handleOrderFetch(req, res, reqId) {
+  const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!accessToken) {
+    return lib.genericError(res, 401, 'missing_access_token', reqId);
+  }
+  const me = await lib.piGetMe(accessToken);
+  if (!me) {
+    return lib.genericError(res, 401, 'invalid_access_token', reqId);
+  }
+  if (!lib.isAdminUsername(me.username)) {
+    return lib.genericError(res, 403, 'not_admin', reqId);
+  }
+  const body = req.body || {};
+  const orderId = typeof body.orderId === 'string' ? body.orderId.trim() : '';
+  if (!AI_UUID_RE.test(orderId)) {
+    return lib.genericError(res, 400, 'bad_order_id', reqId);
+  }
+  const row = await db.queryOne(
+    'SELECT o.*, l.title AS listing_title, ' +
+    'bu.pi_username AS buyer_username, su.pi_username AS seller_username ' +
+    'FROM orders o LEFT JOIN listings l ON l.id = o.listing_id ' +
+    'LEFT JOIN users bu ON bu.pi_uid = o.buyer_uid ' +
+    'LEFT JOIN users su ON su.pi_uid = o.seller_uid ' +
+    'WHERE o.server_order_id = $1',
+    [orderId]);
+  if (!row) {
+    return lib.genericError(res, 404, 'order_not_found', reqId);
+  }
+  return res.status(200).json({ ok: true, order: mapOrderRow(row), requestId: reqId });
+}
+
 // F11 AI-assisted arbitration (api/payments/_ai.js). Admin only: the AI
 // recommendation is advisory and arbitrator-only — it is never shown to
 // the buyer or seller, and it never moves money. The handler maps the
@@ -1009,7 +1134,7 @@ module.exports = async (req, res) => {
   let rateKey = 'orders';
   if (req.method === 'POST') {
     const a = (req.body || {}).action;
-    if (a === 'open-dispute' || a === 'dispute-decide') rateKey = 'disputes';
+    if (a === 'open-dispute' || a === 'dispute-decide' || a === 'order-fetch') rateKey = 'disputes';
     else if (a === 'extension-request' || a === 'extension-decide' ||
              a === 'extension-escalate' || a === 'extension-support-decide') rateKey = 'extensions';
     else if (a === 'ai-start' || a === 'ai-status') rateKey = 'ai';
@@ -1019,6 +1144,7 @@ module.exports = async (req, res) => {
     if (q.extensions === '1' || q.extensions === 1) rateKey = 'extensions';
     // WAVE 3 (cluster Z, D8-14): the dispute pull keeps its own key.
     if (q.disputes === '1' || q.disputes === 1) rateKey = 'disputes';
+    if (q.dispute) rateKey = 'disputes';
   }
   if (await lib.checkRateLimit(req, res, rateKey)) return;
   try {
