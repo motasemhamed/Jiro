@@ -325,6 +325,36 @@ async function executeDbPayout(opts) {
           order && lib.isTestOrder(order) ? 'test-seed' : null,
         ]
       );
+      // WAVE 3 (cluster S, D6-01): the ACTOR gate — AFTER the payout row
+      // is claimed, BEFORE Step 2 pays Pi. transition_order() enforces
+      // the same rules in the finalize, but the finalize runs AFTER Step
+      // 2 already completed the Pi payment, so a buyer could move escrow
+      // during an open dispute (the gate in release.js lets any original
+      // payer call refund/release/partial) and the payout would sit
+      // 'processing' with the dispute still open. Mirror the
+      // payout-relevant branches of transition_order() here: dispute
+      // decisions are arbitrator/admin only; delivered -> released is
+      // buyer/cron only; escrow_paid -> cancelled is buyer/admin only.
+      // Any other (from, to) the claim already edge-checked stays the
+      // finalize's job. The row is claimed first (and stays 'processing'
+      // with no Pi ids — the stale-row path clears it after 30 min), so
+      // a refused attempt is recorded exactly like the finalize-failed
+      // attempt it replaces; the handler still answers 502
+      // payout_failed, so the client sees the same failure it saw
+      // before — only now no money moved.
+      if (order && opts.toStatus) {
+        let actorOk = true;
+        if (order.status === 'dispute_open' && (opts.toStatus === 'released' || opts.toStatus === 'refunded' || opts.toStatus === 'resolved_partial')) {
+          actorOk = (actorRole === 'admin' || actorRole === 'arbitrator');
+        } else if (order.status === 'delivered' && opts.toStatus === 'released') {
+          actorOk = (actorRole === 'buyer' || actorRole === 'cron');
+        } else if (order.status === 'escrow_paid' && opts.toStatus === 'cancelled') {
+          actorOk = (actorRole === 'buyer' || actorRole === 'admin');
+        }
+        if (!actorOk) {
+          return { outcome: 'failed', reason: 'invalid_actor', status: order.status, detail: actorRole + ' cannot move ' + order.status + ' -> ' + opts.toStatus };
+        }
+      }
       return {
         outcome: 'claimed', order: order, payoutId: inserted[0].id, attemptId: attemptId,
         amount: amount, recipientUid: recipientUid, memo: memo, metadata: metadata, idemKey: idemKey,
@@ -421,6 +451,19 @@ async function executeDbPayout(opts) {
           actorRole: actorRole,
           detail: { payoutId: claim.payoutId, paymentId: paid.paymentId },
         });
+        // WAVE 3 (cluster X, D8-01 adjunct): a pre-ship buyer cancel
+        // (escrow_paid -> cancelled, refund-first) puts the item back on
+        // the market — listings marked sold at order creation return to
+        // active (the order's listing_id, plus every order_items line
+        // for a cart). A dispute refund does NOT restore: the item's
+        // disposition is not a re-list (toStatus 'refunded' never
+        // lands here).
+        if (opts.toStatus === 'cancelled') {
+          await tx.query(
+            "UPDATE listings SET status = 'active', updated_at = now() WHERE status = 'sold' AND (id = $2 OR id IN (SELECT listing_id FROM order_items WHERE order_id = $1))",
+            [claim.order.id, claim.order.listing_id]
+          );
+        }
       }
       if (claim.order && kind !== 'a2u') {
         const evType = kind === 'release' ? 'released'

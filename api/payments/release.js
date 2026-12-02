@@ -542,6 +542,11 @@ module.exports = async (req, res) => {
     // DB: the order state already moved via transition_order() in the
     // finalize — there are no KV flags to patch (markOrderState is a
     // no-op on the DB path).
+    // WAVE 3 (cluster AT, D7-22): the order-state patch failure used to
+    // be swallowed (catch(_){}) — the client was told ok:true while the
+    // DB row could still say the old state. Log it with the payout id
+    // and flag it on the response instead of hiding it.
+    let statePatchFailed = false;
     if (!lib.dbEnabled()) try {
       if (kind !== 'a2u' && gateRec && orig) {
         if (kind === 'release') {
@@ -562,9 +567,14 @@ module.exports = async (req, res) => {
           await lib.markOrderState(origPaymentId, patch);
         }
       }
-    } catch (_) {}
+    } catch (patchErr) {
+      statePatchFailed = true;
+      try { console.error('release state-patch failed [' + reqId + ']: payout ' + ((payout && (payout.paymentId || payout.id)) || '?') + ': ' + String((patchErr && patchErr.message) || patchErr)); } catch (e) {}
+    }
 
-    return res.status(200).json({ ok: true, payout });
+    const respBody = { ok: true, payout: payout };
+    if (statePatchFailed) respBody.statePatchFailed = true;
+    return res.status(200).json(respBody);
   } catch (err) {
     // Plan B: the DB routine's business outcomes carry dbOutcome.
     if (err && err.dbOutcome) {

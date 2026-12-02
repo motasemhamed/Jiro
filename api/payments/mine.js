@@ -49,7 +49,28 @@ module.exports = async (req, res) => {
     const list = [];
     for (const id of ids) {
       const v = await lib.getCompletedRecord(id);
-      if (v && v.user_uid === me.uid) list.push(v);
+      if (!v || v.user_uid !== me.uid) continue;
+      // WAVE 3 (cluster L, D3-12): carry the seller through the recovery
+      // path so a paid order can be rebuilt — a bare stub (sellerPrice 0,
+      // no seller, no listing) can never release. The approve-time order
+      // payload (or the orders row, when complete.js already wrote one)
+      // is the authority; only a single-listing order enriches — a
+      // multi-listing cart has no single listing to rebuild from.
+      try {
+        const rec = await lib.getOrderRecord(id);
+        const keys = rec ? Object.keys(rec.sellersByListing || {}) : [];
+        if (rec && keys.length === 1 && rec.sellerUid) {
+          const display = lib.round2(Number((rec.sellerAmounts || {})[rec.sellerUid]) || 0);
+          if (display > 0) {
+            const listPrice = lib.round2(display / 1.02);
+            v.sellerUid = String(rec.sellerUid);
+            v.sellerPrice = listPrice;
+            v.sellerPayout = lib.round2(listPrice * 0.98);
+            v.listingId = keys[0];
+          }
+        }
+      } catch (e) { /* enrichment is best-effort — the bare record still recovers */ }
+      list.push(v);
     }
     return res.status(200).json({ ok: true, payments: list.slice(0, 200) });
   } catch (err) {
