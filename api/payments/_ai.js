@@ -23,8 +23,13 @@
 // 5 requests/min, 250,000 input tokens/min, 20 requests/day (reset at
 // midnight Pacific). Jiro's volume is a few disputes a month, so the
 // guard below is generous for real use and only stops runaway loops:
-//   * max 2 AI runs started per rolling 24h (2 runs x 9 calls = 18
-//     calls, inside the 20/day quota — Plan A 2026-12-01).
+//   * max 2 AI runs started per dispute per rolling 24h (PR #42:
+//     the cap is scoped to the dispute, not the whole app — one
+//     dispute's runs no longer block other disputes. NOTE: this no
+//     longer guarantees staying under Google's 20 requests/day
+//     project quota when several disputes run the same day; the
+//     429 handling below is the backstop, and real volume is a few
+//     disputes a month).
 //   * min 12s between provider calls inside one run (stays under 5 RPM).
 //   * max 3 attempts per step, max 9 provider calls per run.
 // A 429 from Google consumes NO step attempt and NO call budget: the
@@ -61,6 +66,9 @@ const AI_API_KEY = process.env.AI_API_KEY || '';
 // Free-tier guard knobs (env-overridable so the owner can adapt if Google
 // changes the per-project limits; defaults are the conservative values
 // for the free tier as read in Oct 2026 — see the header comment).
+// PR #42: per-DISPUTE daily cap — max AI runs for one dispute in a
+// rolling 24h window (env-overridable; default 2). NOT app-wide: the
+// count is scoped by dispute_id in startAiRun below.
 const AI_MAX_RUNS_PER_DAY = Math.max(1, Number(process.env.AI_MAX_RUNS_PER_DAY || 2) || 2);
 const AI_MIN_CALL_GAP_MS = Math.max(0, Number(process.env.AI_MIN_CALL_GAP_MS || 12000) || 0);
 
@@ -577,9 +585,13 @@ async function startAiRun(opts) {
   if (ev.dispute.status !== 'open') throw aiError('dispute_not_open', 409);
   if (ev.disputeEvidence.length === 0) throw aiError('evidence_not_on_server', 422);
   const version = evidenceCount(ev);
-  // Daily run cap (free-tier quota guard, rolling 24h).
+  // Per-dispute run cap (PR #42; free-tier quota guard, rolling 24h):
+  // the count is scoped to THIS dispute via ai_runs.dispute_id
+  // (indexed by idx_ai_runs_dispute_created), so one dispute's runs
+  // no longer consume the whole app's budget or block other disputes.
   const dayCount = await db.queryOne(
-    "SELECT count(*)::int AS n FROM ai_runs WHERE created_at >= now() - interval '24 hours'");
+    "SELECT count(*)::int AS n FROM ai_runs WHERE dispute_id = $1 AND created_at >= now() - interval '24 hours'",
+    [disputeId]);
   if (dayCount && dayCount.n >= AI_MAX_RUNS_PER_DAY) throw aiError('ai_rate_limited', 429);
   // One completed run per evidence version (unless the admin forces a re-run).
   const last = await latestRun(db, disputeId);

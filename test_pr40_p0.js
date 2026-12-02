@@ -286,6 +286,11 @@ async function runApiSection() {
     await pool.query('DELETE FROM disputes WHERE order_id = ANY($1)', [allIds]);
     await pool.query('DELETE FROM order_items WHERE order_id = ANY($1)', [allIds]);
     await pool.query('DELETE FROM orders WHERE id = ANY($1)', [allIds]);
+    // PR #42: the ledger outlives the payment rows — a leftover 'pending'
+    // row is a sweep candidate (sweepPaidWithoutOrder UNIONs the ledger),
+    // and with maxRows=3 it crowds out other suites' payments (broke the
+    // PR #41 suite's b6 after a pr40 run). Delete our ledger rows too.
+    await pool.query('DELETE FROM paid_without_order WHERE pi_payment_id LIKE $1', ['pay-pr40-%']);
     await pool.query('DELETE FROM payments WHERE pi_payment_id LIKE $1', ['pay-pr40-%']);
     await pool.query('DELETE FROM listings WHERE id = ANY($1)', [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(lid)]);
     await pool.query('DELETE FROM users WHERE pi_uid = ANY($1)', [[BUYER1, BUYER2, SELLER]]);

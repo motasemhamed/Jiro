@@ -1,5 +1,5 @@
 // Jiro — F11 AI-assisted arbitration verification harness.
-// Run: node test_ai_arbitration.js  (from workspace/your_files/jiro-payment-deploy)
+// Run: node test_ai_arbitration.js  (from the scratch root)
 //
 // What it proves (design jiro-ai-arbitration-design-2026-11-28.md §5-§8):
 //  A. API (real handlers + real Postgres, Gemini stubbed at the HTTP layer):
@@ -37,7 +37,8 @@
 //       sees no seed; the decision columns stay NULL after a run
 //     - the 12s call gap returns retryAfterMs without calling the provider
 //     - the cron sweeper advances a stuck (>10 min) run by one step
-//     - the daily run cap refuses a further start (429 ai_rate_limited)
+//     - the per-dispute daily run cap refuses a third start on the same
+//       dispute (429 ai_rate_limited) while a different dispute still starts
 //  B. Frontend (real index.html booted in jsdom, fetch mocked):
 //     - merged i18n: 892 keys/language, all 26 xAi keys present in all 10
 //     - admin disputes view: compare button on a server dispute, human-only
@@ -66,7 +67,10 @@
 'use strict';
 
 const fs = require('fs');
-const SITE = '/home/hatch/workspace/your_files/jiro-payment-deploy/jiro-site';
+const path = require('path');
+// PR #42: the suite tests THIS scratch's code, not the deploy copy
+// (the deploy dir holds an older build); same pattern as the other suites.
+const SITE = path.join(__dirname, 'jiro-site');
 const HTML_PATH = SITE + '/index.html';
 
 // AI env vars BEFORE requiring any handler (the module reads them at load).
@@ -753,19 +757,26 @@ async function runApiSection() {
       const summary = run.summary || {};
       eq(summary.step, 'analyze_seller', 'sweeper advanced prepare -> analyze_seller');
     });
-    await test('API: the daily run cap refuses a further start (429 ai_rate_limited)', async () => {
+    await test('API: the per-dispute daily run cap refuses a third start on the same dispute (429 ai_rate_limited) but not other disputes', async () => {
       await pool.query('DELETE FROM ai_runs');
       const aiPath = require.resolve(SITE + '/api/payments/_ai.js');
       process.env.AI_MAX_RUNS_PER_DAY = '2';
       delete require.cache[aiPath];
       const aiCap = require(SITE + '/api/payments/_ai.js');
+      // PR #42: the 2-run budget is per dispute — dispute 12 may use
+      // both of its runs, and a third start on 12 is refused...
       const s1 = await aiCap.startAiRun({ disputeId: did(12) });
-      eq(s1.status, 'running', 'run 1 under the cap');
-      const s2 = await aiCap.startAiRun({ disputeId: did(13) });
-      eq(s2.status, 'running', 'run 2 under the cap');
+      eq(s1.status, 'running', 'run 1 on dispute 12 under the cap');
+      const s2 = await aiCap.startAiRun({ disputeId: did(12) });
+      eq(s2.status, 'running', 'run 2 on dispute 12 under the cap');
       let code = null;
-      try { await aiCap.startAiRun({ disputeId: did(14) }); } catch (e) { code = e.code; }
-      eq(code, 'ai_rate_limited', 'run 3 refused by the daily cap');
+      try { await aiCap.startAiRun({ disputeId: did(12) }); } catch (e) { code = e.code; }
+      eq(code, 'ai_rate_limited', 'run 3 on dispute 12 refused by the per-dispute cap');
+      // ...while other disputes keep their own fresh budget.
+      const s3 = await aiCap.startAiRun({ disputeId: did(13) });
+      eq(s3.status, 'running', 'dispute 13 starts despite dispute 12 at its cap');
+      const s4 = await aiCap.startAiRun({ disputeId: did(14) });
+      eq(s4.status, 'running', 'dispute 14 starts despite dispute 12 at its cap');
       process.env.AI_MAX_RUNS_PER_DAY = '100';
       delete require.cache[aiPath];
       require(SITE + '/api/payments/_ai.js'); // restore the suite instance
@@ -894,7 +905,7 @@ async function runFrontendSection() {
   const aiPosts = (action) => fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === action);
 
   // ---- merged i18n --------------------------------------------------------
-  await test('UI: merged i18n is 892 keys/language with all 26 xAi keys', async () => {
+  await test('UI: merged i18n is 900 keys/language with all 26 xAi keys', async () => {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const KEYS = ['xAiCompare', 'xAiCompareHint', 'xAiComparing', 'xAiReadyTitle',
@@ -916,7 +927,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 892, 'merged count is 892 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key)');
+    eq(uniq[0], 900, 'merged count is 900 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key + 1 PR #39 photo-attach-failed key + 7 PR #41 paid-without-order/confirm keys)');
   });
 
   // ---- admin disputes view --------------------------------------------------
