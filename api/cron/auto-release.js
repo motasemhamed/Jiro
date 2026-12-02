@@ -92,6 +92,21 @@ async function handler(req, res) {
       aiSwept = { swept: 0, advanced: 0, failed: 0, skipped: 'sweeper_error' };
     }
   }
+  // PR #41 (D3-12/B2-03): paid-without-order sweep — backfill
+  // completed Pi payments with no server order (or refund when the
+  // listing is gone). Runs after the AI sweeper, only when enough of
+  // the 10s Hobby budget remains; a sweep failure never fails the
+  // run. The sweep itself stops when its budget gets tight (max 3
+  // items per run).
+  let paidSwept = null;
+  const _remaining = TIME_BUDGET_MS - (Date.now() - started);
+  if (_remaining > 2500) {
+    try {
+      paidSwept = await releaseDb.sweepPaidWithoutOrder({ maxRows: 3, budgetMs: _remaining - 1500 });
+    } catch (e) {
+      paidSwept = { checked: 0, order_created: 0, refunded: 0, already: 0, failed: 0, skipped: 1, reason: 'sweeper_error' };
+    }
+  }
   return res.status(200).json({
     ok: true,
     network,
@@ -100,6 +115,7 @@ async function handler(req, res) {
     failed,
     stoppedEarly,
     aiSwept,
+    paidSwept,
     ms: Date.now() - started,
     results,
   });
