@@ -385,7 +385,6 @@ const RATE_LIMITS = {
   extensions: { windowMs: 60000, max: 30 },
   ai: { windowMs: 60000, max: 30 },
   sign: { windowMs: 60000, max: 30 },
-  sync: { windowMs: 60000, max: 30 }, /* Sync Center (PR #33): sync-push / sync-pull share one key */
 };
 const rateBuckets = new Map(); // key -> {count, resetAt}
 function clientIp(req) {
@@ -573,6 +572,38 @@ async function verifyUserPayment(apiKey, me, paymentId, opts) {
     // every order underpay by up to 0.05 Pi.
     if (t && t.expected !== null && Math.abs(payment.amount - t.expected) > 0.001) {
       return { ok: false, code: 'payment_amount_mismatch', expected: t.expected, catalogChecked: t.catalogChecked };
+    }
+    // WAVE 3 (clusters X + Y, D8-01/D8-15): the listing itself must
+    // still be buyable at the signed price. A sold listing (or one
+    // with a paid order) is rejected as listing_sold, so the buyer
+    // sees "just sold" instead of a generic payment error. A standard
+    // purchase whose signed display price no longer matches the
+    // server's current price is rejected as listing_price_changed —
+    // the signature alone cannot prove the price is current. Agreed
+    // offers (agreedSig) are negotiated prices, not the listing price,
+    // and auction wins are bid-bound: both skip the price check (the
+    // sold check still applies to them). Boosts skip both — they buy
+    // a service, not the listing.
+    if (dbEnabled() && !o.order.boost) {
+      const soldIds = [];
+      if (Array.isArray(o.order.items) && o.order.items.length) {
+        for (const it of o.order.items) {
+          if (it && it.id != null) soldIds.push({ id: String(it.id), displayPrice: round2(Number(it.displayPrice) || 0) });
+        }
+      } else if (o.order.listingId) {
+        soldIds.push({ id: String(o.order.listingId), displayPrice: o.order.bidSig ? round2(Number(o.order.listingDisplayPrice) || 0) : round2(Number(o.order.displayPrice) || 0) });
+      }
+      for (const entry of soldIds) {
+        if (await listingIsSold(entry.id)) return { ok: false, code: 'listing_sold' };
+      }
+      if (o.order.priceSigKind !== 'agreed' && !o.order.bidSig) {
+        for (const entry of soldIds) {
+          const row = await dbGetListingRow('listing', entry.id);
+          if (row && row.price != null && entry.displayPrice > 0 && Math.abs(row.price - entry.displayPrice) > 0.001) {
+            return { ok: false, code: 'listing_price_changed' };
+          }
+        }
+      }
     }
     // F9 (C4): a boost is paid by the listing's OWNER only — any payer
     // could otherwise boost any listing (even a demo one). The listing
@@ -831,6 +862,24 @@ async function dbGetPaymentRow(paymentId) {
 // The display cutover (real listings with media) is a later phase.
 function dbIsUuidListingId(v) {
   return typeof v === 'string' && UUID_RE.test(String(v).trim());
+}
+// WAVE 3 (cluster X, D8-01): a listing is unsellable when the server row
+// says sold, or when a paid order already exists for it (pre-fix orders
+// never marked the listing sold, so the status alone cannot be trusted).
+// Money-held states and terminal states both block — a released or
+// refunded order means the item is gone; if the item comes back, the
+// seller re-lists deliberately with a new listing. A cancelled order
+// does NOT block: the pre-ship cancel restores the listing to active.
+async function listingIsSold(listingId) {
+  if (!dbEnabled() || !dbIsUuidListingId(listingId)) return false;
+  const db = dbm();
+  const row = await db.queryOne('SELECT status FROM listings WHERE id = $1', [String(listingId).trim()]);
+  if (row && row.status === 'sold') return true;
+  const paid = await db.queryOne(
+    "SELECT 1 AS x FROM orders WHERE listing_id = $1 AND status IN ('escrow_paid','shipped','delivered','dispute_open','released','resolved_partial','refunded') LIMIT 1",
+    [String(listingId).trim()]
+  );
+  return !!paid;
 }
 async function dbGetListingRow(kind, listingId) {
   if (!dbIsUuidListingId(listingId)) return null;
@@ -1166,6 +1215,17 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
   }
   const singleListingId = (lines.length === 1 && sellers.length <= 1) ? lines[0].listingId : null;
   const sellerUid = sellers.length === 1 ? sellers[0] : (lines.length ? lines[0].sellerUid : (rec.sellerUid || null));
+  // WAVE 3 (cluster L, D3-12): a boost is a service fee, not an escrow
+  // order — its payload carries no sellerUid, so this function returned
+  // null and complete.js 502'd (db_order_create_failed) AFTER Pi had
+  // already completed the payment. The piPay promise never resolved, the
+  // boost handler never ran and boostUntil was never set — every paid
+  // boost failed this way. Return a success marker instead: there is no
+  // orders row by design, and the payment is already recorded via
+  // storeCompletedRecord / the payments row.
+  if (order && order.boost === true) {
+    return { orderId: null, serverOrderId: serverOrderId, replayed: false, boost: true };
+  }
   if (!sellerUid) return null;
   const shipping = round2(Number(order.shipping) || 0);
   const insurance = round2(Number(order.insFee) || 0);
@@ -1197,6 +1257,19 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
       orderRow = await tx.queryOne('SELECT id, server_order_id FROM orders WHERE pi_payment_id = $1', [paymentId]);
       if (!orderRow) return null;
       return { orderId: orderRow.id, serverOrderId: orderRow.server_order_id, replayed: true };
+    }
+    // WAVE 3 (cluster X, D8-01): a sold listing stayed for sale on the
+    // server — nothing ever set status='sold', so a second buyer on
+    // another phone could pay full price for the same one-of-a-kind
+    // item. Mark every purchased listing sold in the same transaction
+    // as the order insert. The status='active' guard leaves the
+    // 'removed' stub above (a never-posted listing) untouched, and a
+    // replay returns before this point so it never re-marks.
+    for (const ln of lines) {
+      await tx.query(
+        "UPDATE listings SET status = 'sold', updated_at = now() WHERE id = $1 AND status = 'active'",
+        [ln.listingId]
+      );
     }
     for (const ln of lines) {
       await tx.query(
@@ -1821,6 +1894,6 @@ module.exports = {
   couponUsage,
   dbEnabled, hasStaffPermission, dbUpsertUser, dbCreateOrderRecord,
   dbSetVerification, dbLoadOrderForPayout, dbSellerShareForOrder,
-  dbOrderSellerUid,
+  dbOrderSellerUid, listingIsSold,
   isTestPaymentId, isTestOrder, TEST_SEED_PREFIX,
 };

@@ -124,6 +124,23 @@ async function handleGet(req, res, reqId) {
     }
     return await handleExtensionList(req, res, reqId, me);
   }
+  // WAVE 3 (cluster Z, D8-14): GET /api/orders?disputes=1 — the caller's
+  // disputes. Disputes were never pulled: a dispute opened on one phone
+  // was invisible and undecidable on another, and the 72 h deadline was
+  // display-only. Admin sees all disputes (latest first, cap 50);
+  // anyone else sees disputes on orders where they are the buyer or
+  // the seller.
+  if (q.disputes === '1' || q.disputes === 1) {
+    const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!accessToken) {
+      return lib.genericError(res, 401, 'missing_access_token', reqId);
+    }
+    const me = await lib.piGetMe(accessToken);
+    if (!me) {
+      return lib.genericError(res, 401, 'invalid_access_token', reqId);
+    }
+    return await handleDisputeList(req, res, reqId, me);
+  }
   // GET /api/orders — the caller's orders (buyer OR seller), latest
   // first, cap 50. READ ONLY: moves no money and changes no state.
   // The frontend merges these into its local orders by serverOrderId so
@@ -738,6 +755,74 @@ async function handleExtensionList(req, res, reqId, me) {
   });
 }
 
+// WAVE 3 (cluster Z, D8-14): the dispute pull. Evidence rides inline
+// (photos/video/diagnostic) so the admin on another phone can actually
+// judge the dispute — the same full-media shape GET /api/listings?id=
+// already returns for listings. The disputes table has no
+// decision_note column (see the header note) and ai_runs carries no
+// current_step/error/calls/step_attempts columns — the AI state lives
+// in the summary JSONB, so aiSummary is returned as-is.
+async function handleDisputeList(req, res, reqId, me) {
+  const isAdmin = lib.isAdminUsername(me.username);
+  const rows = await db.query(
+    'SELECT d.*, o.server_order_id, o.listing_id, o.amount_total_pi, l.title AS listing_title ' +
+    'FROM disputes d JOIN orders o ON o.id = d.order_id ' +
+    'LEFT JOIN listings l ON l.id = o.listing_id ' +
+    'WHERE $2::boolean OR o.buyer_uid = $1 OR o.seller_uid = $1 ' +
+    'ORDER BY d.created_at DESC LIMIT 50',
+    [String(me.uid), isAdmin]);
+  const ids = rows.map((r) => r.id);
+  const evByDispute = {};
+  if (ids.length) {
+    const ev = await db.query(
+      'SELECT dispute_id, kind, storage_ref, uploaded_by_uid FROM dispute_evidence WHERE dispute_id = ANY($1::uuid[]) ORDER BY created_at ASC',
+      [ids]);
+    for (const row of ev) {
+      const k = String(row.dispute_id);
+      (evByDispute[k] = evByDispute[k] || []).push(row);
+    }
+  }
+  const out = rows.map((d) => {
+    const evs = evByDispute[String(d.id)] || [];
+    const photos = evs.filter((e) => e.kind === 'photo').map((e) => e.storage_ref);
+    const videoRow = evs.find((e) => e.kind === 'video');
+    const diagRow = evs.find((e) => e.kind === 'device_care');
+    return {
+      id: String(d.id),
+      serverOrderId: String(d.server_order_id),
+      listingId: d.listing_id ? String(d.listing_id) : null,
+      listingTitle: d.listing_title || null,
+      totalPi: lib.round2(Number(d.amount_total_pi) || 0),
+      status: d.status,
+      reason: d.reason,
+      description: d.description || '',
+      openedByUid: String(d.opened_by_uid),
+      deadlineAt: d.deadline_at ? new Date(d.deadline_at).toISOString() : null,
+      createdAt: d.created_at ? new Date(d.created_at).toISOString() : null,
+      decision: d.decision || null,
+      decisionReleasePi: d.decision_release_pi != null ? lib.round2(Number(d.decision_release_pi)) : null,
+      decisionRefundPi: d.decision_refund_pi != null ? lib.round2(Number(d.decision_refund_pi)) : null,
+      decidedByUid: d.decided_by_uid || null,
+      decidedAt: d.decided_at ? new Date(d.decided_at).toISOString() : null,
+      aiRecommendation: d.ai_recommendation || null,
+      aiRecommendationReleasePi: d.ai_recommendation_release_pi != null ? lib.round2(Number(d.ai_recommendation_release_pi)) : null,
+      aiRecommendationRefundPi: d.ai_recommendation_refund_pi != null ? lib.round2(Number(d.ai_recommendation_refund_pi)) : null,
+      aiReason: d.ai_reason || null,
+      aiSummary: d.ai_summary || null,
+      aiComparedAt: d.ai_compared_at ? new Date(d.ai_compared_at).toISOString() : null,
+      aiModel: d.ai_model || null,
+      evidencePhotos: photos,
+      evidenceVideo: videoRow ? videoRow.storage_ref : null,
+      evidenceDiag: diagRow ? diagRow.storage_ref : null,
+    };
+  });
+  return res.status(200).json({
+    ok: true,
+    disputes: out,
+    requestId: reqId,
+  });
+}
+
 async function handleExtensionPost(req, res, reqId) {
   const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   if (!accessToken) {
@@ -932,6 +1017,8 @@ module.exports = async (req, res) => {
   } else if (req.method === 'GET') {
     const q = req.query || {};
     if (q.extensions === '1' || q.extensions === 1) rateKey = 'extensions';
+    // WAVE 3 (cluster Z, D8-14): the dispute pull keeps its own key.
+    if (q.disputes === '1' || q.disputes === 1) rateKey = 'disputes';
   }
   if (await lib.checkRateLimit(req, res, rateKey)) return;
   try {

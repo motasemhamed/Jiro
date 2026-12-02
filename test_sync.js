@@ -6,7 +6,7 @@
 // What it proves:
 //  A. API (real handlers + real Postgres):
 //     - POST /api/listings publishes a full listing as its seller (content
-//       + media), display price recomputed server-side (100 -> 105)
+//       + media), display price recomputed server-side (100 -> 102)
 //     - GET /api/listings (public, no token) shows it with its FIRST photo
 //       only, plus a priceSig that VERIFIES the way approve.js checks it
 //       (lib.verifyPriceSig with the same key/kind/price/uid)
@@ -152,6 +152,13 @@ async function runApiSection() {
     transitionOrder: (dbArg, opts) => realDb.transitionOrder(dbArg, opts),
     transitionCode: realDb.transitionCode,
     canTransition: (dbArg, from, to) => realDb.canTransition(dbArg, from, to),
+    // NB: do NOT delegate to realDb.sellerTotalSalesDb — the real module's
+    // queryOne uses the Neon fetch driver, which cannot reach a local
+    // Postgres. The fake runs the same SQL function over its own pg pool.
+    sellerTotalSalesDb: async (uid) => {
+      const row = await fakeDb.queryOne('SELECT seller_total_sales($1, $2) AS total', [uid, realDb.network()]);
+      return Number((row && row.total) || 0);
+    },
     network: () => realDb.network(),
   };
   const dbPath = require.resolve(SITE + '/api/payments/_db.js');
@@ -209,7 +216,7 @@ async function runApiSection() {
       [BUYER, 'buyer1', 'Buyer One', false, SELLER, 'seller1', 'Seller One', true, SELLER2, 'seller2', 'Seller Two', false, ADMIN_UID, 'motasemhamed', 'Admin', false]);
     await pool.query("INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, status, is_demo, legacy_stub, photo_count, has_video) VALUES ($1,$2,'Demo Camera',50,52.5,'testnet','active',TRUE,FALSE,1,TRUE) ON CONFLICT (id) DO NOTHING",
       [LISTING_B, SELLER]);
-    await pool.query("INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, status, is_demo, legacy_stub, photo_count) VALUES ($1,$2,'',100,105,'testnet','removed',FALSE,TRUE,0) ON CONFLICT (id) DO NOTHING",
+    await pool.query("INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, status, is_demo, legacy_stub, photo_count) VALUES ($1,$2,'',100,102,'testnet','removed',FALSE,TRUE,0) ON CONFLICT (id) DO NOTHING",
       [LISTING_STUB, SELLER]);
   }
   async function cleanup() {
@@ -250,11 +257,11 @@ async function runApiSection() {
       const row = r.body.listings.filter((x) => x.id === LISTING_A)[0];
       assert(row, 'listing A in feed');
       eq(row.title, 'Test Camera', 'title');
-      eq(row.pricePi, 100, 'pricePi'); eq(row.displayPricePi, 105, 'displayPricePi');
+      eq(row.pricePi, 100, 'pricePi'); eq(row.displayPricePi, 102, 'displayPricePi');
       eq(row.sellerName, 'seller1', 'sellerName');
       eq(row.photo, PHOTO1, 'first photo only');
       assert(typeof row.priceSig === 'string' && row.priceSig.length > 0, 'priceSig present');
-      assert(lib.verifyPriceSig('test-api-key-123', 'listing', LISTING_A, 105, SELLER, row.priceSig), 'priceSig verifies like approve.js');
+      assert(lib.verifyPriceSig('test-api-key-123', 'listing', LISTING_A, 102, SELLER, row.priceSig), 'priceSig verifies like approve.js');
       assert(!r.body.listings.some((x) => x.id === LISTING_B), 'demo listing never in feed');
       assert(!r.body.listings.some((x) => x.id === LISTING_STUB), 'legacy stub never in feed');
     });
@@ -308,7 +315,7 @@ async function runApiSection() {
     await pool.query(
       'INSERT INTO orders (id, server_order_id, buyer_uid, seller_uid, listing_id, status, network, pi_payment_id, amount_total_pi, amount_seller_pi) ' +
       'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (id) DO NOTHING',
-      [orow(1), oid(1), BUYER, SELLER, LISTING_A, 'escrow_paid', 'testnet', 'pay-sync-1', 105.6, 100]);
+      [orow(1), oid(1), BUYER, SELLER, LISTING_A, 'escrow_paid', 'testnet', 'pay-sync-1', 102.6, 98]);
 
     await test('API: GET /api/orders shows the seller their incoming order', async () => {
       const r = await getOrders('token-seller');
@@ -316,7 +323,7 @@ async function runApiSection() {
       eq(r.body.orders.length, 1, 'one order');
       const o = r.body.orders[0];
       eq(o.serverOrderId, oid(1), 'serverOrderId'); eq(o.status, 'escrow_paid', 'status');
-      eq(o.amountTotal, 105.6, 'total'); eq(o.amountSeller, 100, 'seller share');
+      eq(o.amountTotal, 102.6, 'total'); eq(o.amountSeller, 98, 'seller share');
       eq(o.listingTitle, 'Test Camera Pro', 'listing title');
       eq(o.buyerUid, BUYER, 'buyerUid'); eq(o.buyerName, 'buyer1', 'buyerName');
       eq(o.sellerUid, SELLER, 'sellerUid');
@@ -421,7 +428,7 @@ async function runFrontendSection() {
         .map((r) => ({
           id: r.uuid, title: r.title, description: r.description, category: r.category,
           subcategory: r.subcategory || null, brand: r.brand || null, condition: r.condition || 'used',
-          pricePi: r.pricePi, displayPricePi: Math.round(r.pricePi * 1.05 * 100) / 100,
+          pricePi: r.pricePi, displayPricePi: Math.round(r.pricePi * 1.02 * 100) / 100,
           defects: r.defects || '', grade: r.grade || 'good', hasVideo: !!r.hasVideo,
           hasDiagnostic: !!r.hasDiagnostic,
           photoCount: (r.media || []).filter((m) => m.kind === 'photo').length,
@@ -597,8 +604,8 @@ async function runFrontendSection() {
 
   // ---- Orders: the shared order, seen from both phones ---------------------
   server.orders = [{
-    serverOrderId: oid(1), status: 'escrow_paid', amountTotal: 105.6, amountSeller: 100,
-    buyerFee: 5.6, shipping: 0, listingId: LISTING_A, listingTitle: 'Test Camera',
+    serverOrderId: oid(1), status: 'escrow_paid', amountTotal: 102.6, amountSeller: 98,
+    buyerFee: 2.6, shipping: 0, listingId: LISTING_A, listingTitle: 'Test Camera',
     buyerUid: BUYER, buyerName: 'buyer1', sellerUid: SELLER, sellerName: 'seller1',
     trackingCarrier: null, trackingNumber: null, deliveredAt: null, releaseAt: null,
     createdAt: iso(NOW - D), paymentId: 'pay-sync-1',
