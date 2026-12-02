@@ -31,6 +31,19 @@
 // GET  /api/listings?id=<uuid>
 //   One listing with ALL its media (photos + video + diagnostic).
 //
+// PR #43 (option A — real server review, his tap 2026-12-02): listings
+// carry a review state (review_status pending/approved/rejected,
+// migration 006). A new publish is PENDING — the public feed and the
+// single-listing read serve APPROVED rows only; the seller's own
+// listings are readable via ?mine=1 (any review state). An admin
+// approves/rejects via POST {action:'review-approve'|'review-reject'}
+// and lists the queue via GET ?action=review-queue (admin-only).
+// Grandfathering: migration 006 marks already-live rows approved, so
+// nothing public disappears. Until 006 is applied the code behaves
+// exactly as before (reviewEnabled() falls back); the review action
+// itself refuses with 500 review_not_configured because there is
+// nothing to approve against.
+//
 // Plan B: listings live in Postgres only. Without DATABASE_URL the
 // endpoint answers 500 server_not_configured.
 const lib = require('./payments/_lib.js');
@@ -45,6 +58,23 @@ const MAX_TEXT = 5000;
    4,200,000 is the same value dispute evidence already uses. */
 const MAX_MEDIA_LEN = 4200000;
 const MAX_PHOTOS = 10;
+
+/* PR #43 (option A — real server review): the review columns land via
+   migration 006. Until it is applied the code behaves exactly as before
+   (no review gate — listings are public on publish); once applied, new
+   publishes are pending and the feed serves approved rows only. The
+   check is cached per process (a deploy restarts the process, so a
+   later migration is picked up by the next deploy). */
+let reviewColsKnown = null; // null = unchecked, true/false = known
+async function reviewEnabled() {
+  if (reviewColsKnown !== null) return reviewColsKnown;
+  try {
+    const r = await db.queryOne(
+      "SELECT 1 AS ok FROM information_schema.columns WHERE table_name = 'listings' AND column_name = 'review_status'");
+    reviewColsKnown = !!(r && r.ok);
+  } catch (_) { reviewColsKnown = false; }
+  return reviewColsKnown;
+}
 
 function isUuid(v) {
   return typeof v === 'string' && UUID_RE.test(v.trim());
@@ -82,6 +112,10 @@ function listingRowToFeed(row, photo, priceSig) {
     photo: photo || null,
     photoCount: row.photo_count != null ? Number(row.photo_count) : 0,
     status: row.status,
+    // PR #43: the review state travels with the row (null when the
+    // migration has not been applied yet — the client maps it to 'live').
+    reviewStatus: row.review_status || null,
+    reviewReason: row.review_reason || null,
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
     // WAVE 3 (cluster AB, D8-20): serve the boost so other phones see
     // it — the column exists (boosted_until) but was never written or
@@ -102,6 +136,50 @@ function computePriceSig(row) {
   }
 }
 
+/* PR #43: admin approve/reject of one listing (POST
+   {action:'review-approve'|'review-reject', uuid, reason?}).
+   Admin-only (ADMIN_PI_USERNAMES via isAdminUsername, same check as
+   the cap exemption and admin.js). Idempotent: approving an already
+   approved listing (or rejecting an already rejected one) answers 200
+   with the same state; the admin may also change their mind (approve
+   a rejected listing, or reject an approved one). A reject records an
+   optional short reason (<=300 chars, stored in review_reason);
+   an approve clears it. Refuses 500 review_not_configured when
+   migration 006 has not been applied yet — there is nothing to
+   approve against, and silently flipping a local flag would be the
+   old local-only bug. */
+async function handleReviewAction(req, res, reqId, me, approve) {
+  if (!lib.isAdminUsername(me.username)) {
+    return lib.genericError(res, 403, 'admin_only', reqId);
+  }
+  if (!(await reviewEnabled())) {
+    return lib.genericError(res, 500, 'review_not_configured', reqId);
+  }
+  const body = req.body || {};
+  const uuid = typeof body.uuid === 'string' ? body.uuid.trim() : '';
+  if (!isUuid(uuid)) {
+    return lib.genericError(res, 400, 'bad_listing_id', reqId);
+  }
+  const row = await db.queryOne(
+    'SELECT id, status, review_status FROM listings WHERE id = $1', [uuid]);
+  if (!row) {
+    return lib.genericError(res, 404, 'listing_not_found', reqId);
+  }
+  const target = approve ? 'approved' : 'rejected';
+  const reason = approve ? null : cleanOpt(body.reason, 300);
+  const updated = await db.queryOne(
+    'UPDATE listings SET review_status = $1, reviewed_by_uid = $2, reviewed_at = now(), review_reason = $3, updated_at = now() ' +
+    'WHERE id = $4 RETURNING id, status, review_status',
+    [target, String(me.uid), reason, uuid]);
+  return res.status(200).json({
+    ok: true,
+    id: uuid,
+    reviewStatus: updated.review_status,
+    status: updated.status,
+    requestId: reqId,
+  });
+}
+
 async function handlePost(req, res, reqId) {
   const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   if (!accessToken) {
@@ -115,6 +193,13 @@ async function handlePost(req, res, reqId) {
   const me = await lib.piGetMe(accessToken);
   if (!me) {
     return lib.genericError(res, 401, 'invalid_access_token', reqId);
+  }
+  // PR #43: admin review actions live in this file (no new endpoint —
+  // Vercel is at the 12-function cap). They run before the publish
+  // validation below: an approve/reject carries only {action, uuid,
+  // reason?} and must never be judged as a publish body.
+  if (body.action === 'review-approve' || body.action === 'review-reject') {
+    return handleReviewAction(req, res, reqId, me, body.action === 'review-approve');
   }
   // Sync Center (PR #33): listing removal syncs too. The owner's outbox
   // replays a remove when the publish could not reach the server. Only the
@@ -236,6 +321,23 @@ async function handlePost(req, res, reqId) {
     boostVerified = !!(prow && prow.ok);
   }
   const boostedUntilIso = (boostVerified && boostUntilMs) ? new Date(boostUntilMs).toISOString() : null;
+  // PR #43: the review state on publish. A NEW listing is pending
+  // (hidden until an admin approves it). A re-publish of an already
+  // APPROVED listing keeps it approved — routine re-syncs must never
+  // hide a live listing; a re-publish of a pending/rejected listing
+  // puts it back in the queue (pending) and clears the old reviewer.
+  // When migration 006 is not applied yet the columns are omitted
+  // entirely (old SQL, old behaviour).
+  const reviewOn = await reviewEnabled();
+  const reviewCols = reviewOn ? ', review_status, reviewed_by_uid, reviewed_at, review_reason' : '';
+  const reviewVals = reviewOn ? ', $22, $23, $24, $25' : '';
+  const reviewSet = reviewOn ?
+    ", review_status = CASE WHEN listings.review_status = 'approved' THEN 'approved' ELSE 'pending' END" +
+    ", reviewed_by_uid = CASE WHEN listings.review_status = 'approved' THEN listings.reviewed_by_uid ELSE NULL END" +
+    ", reviewed_at = CASE WHEN listings.review_status = 'approved' THEN listings.reviewed_at ELSE NULL END" +
+    ", review_reason = CASE WHEN listings.review_status = 'approved' THEN listings.review_reason ELSE NULL END" : '';
+  const reviewReturning = reviewOn ? ', review_status' : '';
+  const reviewParams = reviewOn ? ['pending', null, null, null] : [];
   let result;
   try {
     result = await db.withTx(async (tx) => {
@@ -247,18 +349,18 @@ async function handlePost(req, res, reqId) {
         return { error: [403, 'not_a_party'] };
       }
       const row = await tx.queryOne(
-        'INSERT INTO listings (id, seller_uid, title, description, category, subcategory, brand, condition, price_pi, display_price_pi, defects, grade, has_video, has_diagnostic, country, city, status, is_demo, legacy_stub, network, photo_count, boosted_until) ' +
-        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, FALSE, FALSE, $18, $19, $20) ' +
+        'INSERT INTO listings (id, seller_uid, title, description, category, subcategory, brand, condition, price_pi, display_price_pi, defects, grade, has_video, has_diagnostic, country, city, status, is_demo, legacy_stub, network, photo_count, boosted_until' + reviewCols + ') ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, FALSE, FALSE, $18, $19, $20' + reviewVals + ') ' +
         'ON CONFLICT (id) DO UPDATE SET seller_uid = EXCLUDED.seller_uid, title = EXCLUDED.title, description = EXCLUDED.description, ' +
         'category = EXCLUDED.category, subcategory = EXCLUDED.subcategory, brand = EXCLUDED.brand, condition = EXCLUDED.condition, ' +
         'price_pi = EXCLUDED.price_pi, display_price_pi = EXCLUDED.display_price_pi, defects = EXCLUDED.defects, grade = EXCLUDED.grade, ' +
         'has_video = EXCLUDED.has_video, has_diagnostic = EXCLUDED.has_diagnostic, country = EXCLUDED.country, city = EXCLUDED.city, ' +
         'legacy_stub = FALSE, photo_count = EXCLUDED.photo_count, ' +
         "boosted_until = CASE WHEN $21::boolean THEN EXCLUDED.boosted_until ELSE listings.boosted_until END, " +
-        "status = CASE WHEN listings.status = 'sold' THEN 'sold' ELSE 'active' END, updated_at = now() " +
-        'RETURNING id, status',
+        "status = CASE WHEN listings.status = 'sold' THEN 'sold' ELSE 'active' END, updated_at = now() " + reviewSet +
+        ' RETURNING id, status' + reviewReturning,
         [uuid, String(me.uid), title, description, category, subcategory, brand, condition, pricePi, displayPrice,
-         defects, grade, hasVideo, hasDiagnostic, country, city, 'active', db.network(), photos.length, boostedUntilIso, boostVerified]);
+         defects, grade, hasVideo, hasDiagnostic, country, city, 'active', db.network(), photos.length, boostedUntilIso, boostVerified].concat(reviewParams));
       await tx.query('DELETE FROM listing_media WHERE listing_id = $1', [uuid]);
       for (const p of photos) {
         await tx.query(
@@ -293,23 +395,56 @@ async function handlePost(req, res, reqId) {
     ok: true,
     id: uuid,
     status: result.row.status,
+    // PR #43: the review state after this publish (server vocabulary:
+    // 'approved' when the migration is not applied yet — the row is
+    // public then, so the client must not show it as pending).
+    reviewStatus: result.row.review_status || 'approved',
     photoCount: photos.length,
     requestId: reqId,
   });
 }
 
 async function handleGetFeed(req, res, reqId) {
+  // PR #43: the public feed serves APPROVED listings only (once the
+  // migration is applied). Without it, the old query runs unchanged.
+  const reviewOn = await reviewEnabled();
   const rows = await db.query(
     'SELECT l.*, u.pi_username AS seller_username, ' +
     '(SELECT m.storage_ref FROM listing_media m WHERE m.listing_id = l.id AND m.kind = $1 ORDER BY m.created_at ASC LIMIT 1) AS photo ' +
     'FROM listings l LEFT JOIN users u ON u.pi_uid = l.seller_uid ' +
     "WHERE l.status = 'active' AND l.is_demo = FALSE AND l.legacy_stub = FALSE " +
+    (reviewOn ? "AND l.review_status = 'approved' " : '') +
     // F11 sunset: a non-demo listing with no video that is older than 30
     // days leaves the public feed (the seller still sees it in their
     // dashboard with a prompt to add a video). Demo listings are exempt.
     "AND NOT (NOT l.has_video AND l.created_at < now() - interval '30 days') " +
     'ORDER BY l.created_at DESC LIMIT 50',
     ['photo']);
+  const out = rows.map((r) => listingRowToFeed(r, r.photo, computePriceSig(r)));
+  return res.status(200).json({ ok: true, listings: out, requestId: reqId });
+}
+
+/* PR #43: the seller's own listings (any review state) — so a seller
+   learns promptly when the admin approves or rejects, instead of
+   seeing "pending" forever: the public feed never carries a pending
+   row, so without this the pull could never update the local review
+   state. Auth required; a caller only ever sees their own rows. */
+async function handleGetMine(req, res, reqId) {
+  const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!accessToken) {
+    return lib.genericError(res, 401, 'missing_access_token', reqId);
+  }
+  const me = await lib.piGetMe(accessToken);
+  if (!me) {
+    return lib.genericError(res, 401, 'invalid_access_token', reqId);
+  }
+  const rows = await db.query(
+    'SELECT l.*, u.pi_username AS seller_username, ' +
+    '(SELECT m.storage_ref FROM listing_media m WHERE m.listing_id = l.id AND m.kind = $1 ORDER BY m.created_at ASC LIMIT 1) AS photo ' +
+    'FROM listings l LEFT JOIN users u ON u.pi_uid = l.seller_uid ' +
+    "WHERE l.seller_uid = $2 AND l.status = 'active' AND l.is_demo = FALSE AND l.legacy_stub = FALSE " +
+    'ORDER BY l.created_at DESC LIMIT 50',
+    ['photo', String(me.uid)]);
   const out = rows.map((r) => listingRowToFeed(r, r.photo, computePriceSig(r)));
   return res.status(200).json({ ok: true, listings: out, requestId: reqId });
 }
@@ -323,7 +458,12 @@ async function handleGetOne(req, res, reqId) {
     'SELECT l.*, u.pi_username AS seller_username FROM listings l ' +
     'LEFT JOIN users u ON u.pi_uid = l.seller_uid WHERE l.id = $1',
     [id]);
-  if (!row || row.status !== 'active' || row.is_demo || row.legacy_stub) {
+  // PR #43: a pending/rejected listing has no public page (once the
+  // migration is applied). The admin reads it through the review
+  // queue detail instead; the seller sees it in their dashboard.
+  const reviewOn = await reviewEnabled();
+  if (!row || row.status !== 'active' || row.is_demo || row.legacy_stub ||
+      (reviewOn && row.review_status !== 'approved')) {
     return lib.genericError(res, 404, 'listing_not_found', reqId);
   }
   const media = await db.query(
@@ -333,6 +473,72 @@ async function handleGetOne(req, res, reqId) {
   const out = listingRowToFeed(row, firstPhoto, computePriceSig(row));
   out.media = media.map((m) => ({ kind: m.kind, ref: m.storage_ref }));
   return res.status(200).json({ ok: true, listing: out, requestId: reqId });
+}
+
+/* PR #43: the admin review queue — GET ?action=review-queue
+   (admin-only). ?reviewStatus=pending (default) | rejected | all
+   lists active, non-demo, non-stub listings in that review state,
+   oldest first (review in order), cap 50, each with its first photo
+   and a hasVideo flag — the video itself is NOT in the list payload
+   (one video is up to ~4.2M chars; 50 of them would break the 4.5 MB
+   response ceiling — the K5 lesson). ?action=review-queue&id=<uuid>
+   returns ONE listing with ALL its media so the admin can watch the
+   video before deciding. Without migration 006 the list answers empty
+   with reviewEnabled:false (the client falls back to its local queue). */
+async function handleReviewQueue(req, res, reqId) {
+  const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!accessToken) {
+    return lib.genericError(res, 401, 'missing_access_token', reqId);
+  }
+  const me = await lib.piGetMe(accessToken);
+  if (!me) {
+    return lib.genericError(res, 401, 'invalid_access_token', reqId);
+  }
+  if (!lib.isAdminUsername(me.username)) {
+    return lib.genericError(res, 403, 'admin_only', reqId);
+  }
+  const q = req.query || {};
+  if (typeof q.id === 'string' && q.id.trim()) {
+    if (!isUuid(q.id.trim())) {
+      return lib.genericError(res, 400, 'bad_listing_id', reqId);
+    }
+    if (!(await reviewEnabled())) {
+      return lib.genericError(res, 500, 'review_not_configured', reqId);
+    }
+    const one = await db.queryOne(
+      'SELECT l.*, u.pi_username AS seller_username FROM listings l ' +
+      'LEFT JOIN users u ON u.pi_uid = l.seller_uid WHERE l.id = $1',
+      [q.id.trim()]);
+    if (!one || one.is_demo || one.legacy_stub) {
+      return lib.genericError(res, 404, 'listing_not_found', reqId);
+    }
+    const media = await db.query(
+      'SELECT kind, storage_ref FROM listing_media WHERE listing_id = $1 ORDER BY created_at ASC',
+      [q.id.trim()]);
+    const firstPhoto = (media.filter((m) => m.kind === 'photo')[0] || {}).storage_ref || null;
+    const out = listingRowToFeed(one, firstPhoto, computePriceSig(one));
+    out.media = media.map((m) => ({ kind: m.kind, ref: m.storage_ref }));
+    return res.status(200).json({ ok: true, listing: out, requestId: reqId });
+  }
+  if (!(await reviewEnabled())) {
+    return res.status(200).json({ ok: true, listings: [], reviewEnabled: false, requestId: reqId });
+  }
+  const want = typeof q.reviewStatus === 'string' ? q.reviewStatus.trim() : 'pending';
+  const statuses = want === 'all' ? ['pending', 'rejected'] : (want === 'rejected' ? ['rejected'] : ['pending']);
+  const rows = await db.query(
+    'SELECT l.*, u.pi_username AS seller_username, ' +
+    '(SELECT m.storage_ref FROM listing_media m WHERE m.listing_id = l.id AND m.kind = $1 ORDER BY m.created_at ASC LIMIT 1) AS photo ' +
+    'FROM listings l LEFT JOIN users u ON u.pi_uid = l.seller_uid ' +
+    "WHERE l.status = 'active' AND l.is_demo = FALSE AND l.legacy_stub = FALSE AND l.review_status = ANY($2) " +
+    'ORDER BY l.created_at ASC LIMIT 50',
+    ['photo', statuses]);
+  const out = rows.map((r) => {
+    const row = listingRowToFeed(r, r.photo, null);
+    row.reviewedByUid = r.reviewed_by_uid || null;
+    row.reviewedAt = r.reviewed_at ? new Date(r.reviewed_at).toISOString() : null;
+    return row;
+  });
+  return res.status(200).json({ ok: true, listings: out, reviewEnabled: true, requestId: reqId });
 }
 
 module.exports = async (req, res) => {
@@ -349,6 +555,10 @@ module.exports = async (req, res) => {
     }
     if (req.method === 'GET') {
       const q = req.query || {};
+      // PR #43: the admin review queue (and the seller's own listings)
+      // are query actions on this file — no new endpoint.
+      if (q.action === 'review-queue') return handleReviewQueue(req, res, reqId);
+      if (q.mine === '1') return handleGetMine(req, res, reqId);
       if (q.id) return handleGetOne(req, res, reqId);
       return handleGetFeed(req, res, reqId);
     }
