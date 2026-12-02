@@ -3888,7 +3888,7 @@ function serverDisputeToLocal(r){
   for(var i=0;i<orders.length;i++){ if(orders[i].serverOrderId===r.serverOrderId){ order=orders[i]; break; } }
   var status="open";
   if(r.status==="decided") status = r.decision==="refund" ? "decided_buyer" : (r.decision==="release" ? "decided_seller" : "decided_partial");
-  return {id:nextDisputeId++, serverDisputeId:r.id, orderId:order?order.id:null, listingTitle:r.listingTitle||"", totalPi:r.totalPi||0, reason:r.reason||"", evidenceNote:r.description||"", evidencePhotos:r.evidencePhotos||[], evidenceVideo:r.evidenceVideo||null, evidenceDiag:r.evidenceDiag||null, status:status, infoRequest:"", decisionNote:(r.status==="decided" ? (r.decision||"") : ""), openedAt:r.createdAt?Date.parse(r.createdAt):Date.now(), deadlineAt:r.deadlineAt?Date.parse(r.deadlineAt):null, decidedAt:r.decidedAt?Date.parse(r.decidedAt):null};
+  return {id:nextDisputeId++, serverDisputeId:r.id, serverOrderId:r.serverOrderId||null, orderId:order?order.id:null, listingTitle:r.listingTitle||"", totalPi:r.totalPi||0, reason:r.reason||"", evidenceNote:r.description||"", evidencePhotos:r.evidencePhotos||[], evidenceVideo:r.evidenceVideo||null, evidenceDiag:r.evidenceDiag||null, evidencePhotoCount:r.evidencePhotoCount||0, evidenceHasVideo:!!r.evidenceHasVideo, evidenceHasDiag:!!r.evidenceHasDiag, status:status, infoRequest:"", decisionNote:(r.status==="decided" ? (r.decision||"") : ""), openedAt:r.createdAt?Date.parse(r.createdAt):Date.now(), deadlineAt:r.deadlineAt?Date.parse(r.deadlineAt):null, decidedAt:r.decidedAt?Date.parse(r.decidedAt):null};
 }
 function mergeServerDisputes(rows){
   if(!rows) return;
@@ -3919,10 +3919,25 @@ function mergeServerDisputes(rows){
       if((!ex.evidencePhotos || !ex.evidencePhotos.length) && r.evidencePhotos && r.evidencePhotos.length) ex.evidencePhotos=r.evidencePhotos;
       if(!ex.evidenceVideo && r.evidenceVideo) ex.evidenceVideo=r.evidenceVideo;
       if(!ex.evidenceDiag && r.evidenceDiag) ex.evidenceDiag=r.evidenceDiag;
+      /* PR #44 (K1 + K5): adopt the server order id (the decide handler
+         needs it to fetch the order) and the evidence metadata (the list
+         no longer carries evidence bytes — see fetchServerDisputeDetail).
+         When the server says evidence exists but this phone has none,
+         fetch the detail for this one dispute. */
+      if(r.serverOrderId && !ex.serverOrderId) ex.serverOrderId=r.serverOrderId;
+      if(r.evidencePhotoCount!=null) ex.evidencePhotoCount=r.evidencePhotoCount;
+      if(r.evidenceHasVideo!=null) ex.evidenceHasVideo=r.evidenceHasVideo;
+      if(r.evidenceHasDiag!=null) ex.evidenceHasDiag=r.evidenceHasDiag;
+      if(disputeEvidenceMissing(ex)) fetchServerDisputeDetail(ex);
       if(r.listingTitle && !ex.listingTitle) ex.listingTitle=r.listingTitle;
       changed=true;
     } else {
-      disputes.unshift(serverDisputeToLocal(r));
+      var _nd=serverDisputeToLocal(r);
+      disputes.unshift(_nd);
+      /* PR #44 (K5): a freshly pulled dispute whose list metadata says
+         evidence exists but which has none locally needs its detail
+         fetch too — not only disputes already on this phone. */
+      if(disputeEvidenceMissing(_nd)) fetchServerDisputeDetail(_nd);
       changed=true;
     }
   }
@@ -3934,6 +3949,62 @@ function fetchServerDisputes(){
     if(r && r.disputes) mergeServerDisputes(r.disputes);
     return r;
   }).catch(function(err){ syncPullFailed(err); return null; });
+}
+
+/* PR #44 (K5): per-dispute evidence detail — GET /api/orders?dispute=<id>.
+   The disputes list carries evidence metadata only now, so the admin on
+   another phone fetches ONE dispute's photos/video/diag here, on demand,
+   when the list says evidence exists but this phone has none. One
+   dispute's evidence is bounded by the per-item 4.2M-char caps. Resolves
+   the local dispute (or null); a failure leaves the dispute unchanged
+   and retries on the next pull. */
+function disputeEvidenceMissing(d){
+  if(!d || !d.serverDisputeId) return false;
+  if(d.evidenceFetched || d._detailLoading) return false;
+  var hasLocal = (d.evidencePhotos && d.evidencePhotos.length) || d.evidenceVideo || d.evidenceDiag;
+  if(hasLocal) return false;
+  return (d.evidencePhotoCount>0) || !!d.evidenceHasVideo || !!d.evidenceHasDiag;
+}
+function fetchServerDisputeDetail(d){
+  if(!d || !d.serverDisputeId || d.evidenceFetched || d._detailLoading) return Promise.resolve(d||null);
+  if(!piAccessToken) return Promise.resolve(null);
+  d._detailLoading=true;
+  return piBackendGet("/api/orders?dispute="+encodeURIComponent(d.serverDisputeId)).then(function(r){
+    d._detailLoading=false;
+    if(!r || !r.dispute) return null;
+    var det=r.dispute;
+    if(det.evidencePhotos && det.evidencePhotos.length) d.evidencePhotos=det.evidencePhotos;
+    if(det.evidenceVideo) d.evidenceVideo=det.evidenceVideo;
+    if(det.evidenceDiag) d.evidenceDiag=det.evidenceDiag;
+    d.evidenceFetched=true;
+    saveState();
+    if(view && (view.name==="orders"||view.name==="admin")) renderView();
+    return d;
+  }).catch(function(){ d._detailLoading=false; return null; });
+}
+/* PR #44 (K1 + H1): fetch ONE order from the server for the admin.
+   GET /api/orders returns orders only to their buyer/seller, so the
+   admin's device has no local order for the other party's order — the
+   dispute decide handler and the insurance approve&pay handler both
+   used to silently do nothing (fake success) when the local order was
+   missing. The order-fetch action is admin-only and returns the order
+   mapped like a pulled row; it is merged into local orders so later
+   renders find it. Resolves the local order, or null when not found or
+   the call fails — the caller must leave the dispute/claim open and say
+   so; never fake success. */
+function fetchServerOrder(serverOrderId){
+  if(!serverOrderId || !piAccessToken) return Promise.resolve(null);
+  return piBackendPost("/api/orders", {action:"order-fetch", orderId:String(serverOrderId)}).then(function(r){
+    if(!r || !r.ok || !r.order) return null;
+    var o=serverOrderToLocal(r.order);
+    var ex=null;
+    for(var i=0;i<orders.length;i++){ if(orders[i].serverOrderId===o.serverOrderId){ ex=orders[i]; break; } }
+    if(!ex){ orders.unshift(o); saveState(); return o; }
+    ex.totalPi=o.totalPi; ex.sellerPrice=o.sellerPrice; ex.sellerPayout=o.sellerPayout;
+    ex.paymentId=o.paymentId; ex.buyerUid=o.buyerUid; ex.sellerUid=o.sellerUid;
+    ex.status=o.status; saveState();
+    return ex;
+  }).catch(function(){ return null; });
 }
 /* F11: extra-time (extension) requests cache — GET /api/orders?extensions=1.
    Loaded once per signed-in user; re-rendering the orders/admin view on
@@ -4607,7 +4678,7 @@ function renderOrders(m){
       return;
     }
     var _doLocalDispute=function(serverDisputeId){
-      disputes.push({id:nextDisputeId++, serverDisputeId:serverDisputeId||null, orderId:o.id, listingTitle:o.listingTitle, totalPi:o.totalPi, reason:reason, evidenceNote:ev, evidencePhotos:((dispFormState[oid]||{}).photos||[]), evidenceVideo:((dispFormState[oid]||{}).video||null), evidenceDiag:((dispFormState[oid]||{}).diag||null), status:"open", infoRequest:"", decisionNote:"", openedAt:Date.now(), deadlineAt:Date.now()+72*3600000, decidedAt:null});
+      disputes.push({id:nextDisputeId++, serverDisputeId:serverDisputeId||null, serverOrderId:o.serverOrderId||null, orderId:o.id, listingTitle:o.listingTitle, totalPi:o.totalPi, reason:reason, evidenceNote:ev, evidencePhotos:((dispFormState[oid]||{}).photos||[]), evidenceVideo:((dispFormState[oid]||{}).video||null), evidenceDiag:((dispFormState[oid]||{}).diag||null), status:"open", infoRequest:"", decisionNote:"", openedAt:Date.now(), deadlineAt:Date.now()+72*3600000, decidedAt:null});
       o.status="disputed";
       delete dispFormState[oid];
       toast(t("disputedState")+" — "+t("arbitrationQueue"));
@@ -5826,6 +5897,7 @@ function wireAdmin(m){
     if(d.status!=="open" && d.status!=="needs_info"){ toast(t("zAlreadyDecided")); return; }
     var note=(adminNotes[did]||"").trim();
     var o=orders.filter(function(x){ return x.id===d.orderId; })[0];
+    function decideNow(o){
     if(outcome==="info"){ d.status="needs_info"; d.infoRequest=note; }
     else if(outcome==="partial"){
       var pamt=Number((m.querySelector("#partial-amt-"+did)||{}).value)||0;
@@ -5865,15 +5937,15 @@ function wireAdmin(m){
       /* F2 (#2): full refund first; the dispute is decided only when the
          money is back with the buyer. */
       b.disabled=true;
-      (o ? callReleasePayout(o, "refund", o.totalPi, null) : Promise.resolve({ok:true, payout:null})).then(function(res){
+      callReleasePayout(o, "refund", o.totalPi, null).then(function(res){
         if(!res.ok){ toast(t("xDisputePayoutFailed")); b.disabled=false; return; }
         /* §8: record the decision on the server (the refund above
            already moved, or was deduped). On failure the dispute
            stays open so the admin can retry; the money is never
-           moved twice. When the local order is missing (o null) the
-           amount is unknown, so the server call is skipped and the
-           decision stays local-only, as before. */
-        var recP = o ? callRecordDisputeDecision(d, "refund", null, o.totalPi) : Promise.resolve({ok:true});
+           moved twice. (PR #44, K1: decideNow is only reached with a
+           real order — the fetch gate above fetched it from the server
+           when the admin had no local copy.) */
+        var recP = callRecordDisputeDecision(d, "refund", null, o.totalPi);
         return recP.then(function(rec){
           if(!rec.ok){ toast(t("xDisputePayoutFailed")); b.disabled=false; return; }
           d.status="decided_buyer";
@@ -5889,14 +5961,14 @@ function wireAdmin(m){
          decided only when the money moved. */
       b.disabled=true;
       var suid2=orderSellerUid(o), samt=o?sellerPayoutOf(o):null;
-      var payP=(o && suid2 && samt!==null) ? callReleasePayout(o, "release", samt, suid2) : Promise.resolve(o?{ok:false, reason:"no_seller"}:{ok:true, payout:null});
+      var payP=(suid2 && samt!==null) ? callReleasePayout(o, "release", samt, suid2) : Promise.resolve({ok:false, reason:"no_seller"});
       payP.then(function(res){
         if(!res.ok){ toast(t(res.reason==="no_seller"?"xReleaseNoSeller":"xDisputePayoutFailed")); b.disabled=false; return; }
         /* §8: record the decision on the server (the release above
            already moved, or was deduped). On failure the dispute
            stays open so the admin can retry; the money is never
            moved twice. */
-        var recP = (o && samt!==null) ? callRecordDisputeDecision(d, "release", samt, null) : Promise.resolve({ok:true});
+        var recP = (samt!==null) ? callRecordDisputeDecision(d, "release", samt, null) : Promise.resolve({ok:false});
         return recP.then(function(rec){
           if(!rec.ok){ toast(t("xDisputePayoutFailed")); b.disabled=false; return; }
           d.status="decided_seller";
@@ -5909,6 +5981,25 @@ function wireAdmin(m){
       return;
     }
     renderAdmin(m);
+    }
+    /* PR #44 (K1): the admin has no local order for the other party's
+       order — fetch it from the server before deciding. The fetch gate
+       is the only path without a local order: a missing server order id
+       or a failed fetch leaves the dispute OPEN with a failure toast.
+       Never a fake success (the old code resolved {ok:true} and flipped
+       the status with zero network requests). */
+    if(!o && d.serverOrderId){
+      b.disabled=true;
+      fetchServerOrder(d.serverOrderId).then(function(serverO){
+        b.disabled=false;
+        if(!serverO){ toast(t("xDisputePayoutFailed")); return; }
+        d.orderId=serverO.id;
+        decideNow(serverO);
+      }).catch(function(){ b.disabled=false; toast(t("xDisputePayoutFailed")); });
+      return;
+    }
+    if(!o){ toast(t("xDisputePayoutFailed")); return; }
+    decideNow(o);
   }); });
   /* F11 AI arbitration: compare / retry buttons (admin only). A running
      job resumes polling after any re-render (a page refresh keeps the run
@@ -6021,11 +6112,11 @@ function renderSettings(m){
     + switchHTML("targetedAds", t("targetedAds")) + switchHTML("publicProfile", t("publicProfile")) + "</div></div>"
     + "<div><p class=\"side-subh\" style=\"margin:0 0 .4rem\">"+esc(t("account"))+"</p>"
     + "<p class=\"hint\" style=\"margin:0\">✓ "+esc(t("signedInAs"))+" @"+esc(profile.piUsername||profile.name||"")+"</p></div>"
-    + "<div><p class=\"side-subh\" style=\"margin:0 0 .4rem\">\"+esc(t(\"xSyncTitle\"))+\"</p>"
+    + "<div><p class=\"side-subh\" style=\"margin:0 0 .4rem\">"+esc(t("xSyncTitle"))+"</p>"
     + "<p class=\"hint\" id=\"syncSectionStatus\" style=\"margin:0 0 .4rem\"></p>" /* WAVE 5 (D8-13): the status is rendered only by syncRenderStatus (called below) — never hardcoded as "All synced" */
     + "<p class=\"hint\" id=\"syncLastSync\" style=\"margin:0 0 .4rem\"></p>"
     + "<div class=\"kvlist\" id=\"syncQueueList\"></div>"
-    + "<div style=\"display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.5rem\"><button type=\"button\" class=\"btn btn-navy\" id=\"syncRetryBtn\">\"+esc(t(\"xSyncRetry\"))+\"</button>"
+    + "<div style=\"display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.5rem\"><button type=\"button\" class=\"btn btn-navy\" id=\"syncRetryBtn\">"+esc(t("xSyncRetry"))+"</button>"
     + "<button type=\"button\" class=\"btn\" id=\"syncSignInBtn\" style=\"display:none\">\"+esc(t(\"signIn\"))+\"</button></div></div>"
     + "<p class=\"bodytext dim\">Jiro · "+esc(t("versionLbl"))+" 1.0 — "+esc(t("stagingNote"))+"<br/>"+esc(t("sbAutoNote"))+"</p>"
     + "<button type=\"button\" class=\"btn btn-navy\" id=\"set-menu\">"+esc(t("menu"))+"</button>"
@@ -8259,7 +8350,7 @@ var renderOrders = function(m){
     var oid=Number(b.getAttribute("data-insclaim-submit"));
     var o=orders.filter(function(x){ return x.id===oid; })[0]; if(!o) return;
     var typeEl=m.querySelector("#ins-type-"+oid), noteEl=m.querySelector("#ins-note-"+oid);
-    insClaims.unshift({id:nextInsClaimId++, orderId:oid, listingTitle:o.listingTitle, buyerName:o.buyerName, type:typeEl?typeEl.value:"loss", note:noteEl?noteEl.value.trim():"", coverPi:insCoverPi(o), status:"open", at:Date.now()});
+    insClaims.unshift({id:nextInsClaimId++, orderId:oid, serverOrderId:o.serverOrderId||null, listingTitle:o.listingTitle, buyerName:o.buyerName, type:typeEl?typeEl.value:"loss", note:noteEl?noteEl.value.trim():"", coverPi:insCoverPi(o), status:"open", at:Date.now()});
     delete insClaimFormState[oid];
     logEvent(profile?profile.piUsername:"", "order", t("yInsClaimsTitle")+" #"+oid);
     notify("insurance", t("yInsClaimSent")+" — "+o.listingTitle, o.listingId);
@@ -8294,8 +8385,9 @@ var renderAdmin = function(m){
        flips to paid only when the payout confirms; on failure it stays
        open so the admin can retry. */
     var o=orders.filter(function(x){ return x.id===c.orderId; })[0];
-    if(!o || !o.paymentId){ toast(t("xReleaseFailed")); return; }
-    b.disabled=true;
+    function payInsurance(o){
+      if(!o || !o.paymentId){ toast(t("xReleaseFailed")); return; }
+      b.disabled=true;
     callReleasePayout(o, "insurance", c.coverPi, null).then(function(r){
       b.disabled=false;
       if(r && r.ok){
@@ -8308,6 +8400,21 @@ var renderAdmin = function(m){
         renderAdmin(m);
       }
     });
+    }
+    /* PR #44 (H1): the claim belongs to the other user's order, which
+       the admin has no local copy of — fetch it from the server (the
+       claim carries its server order id since this PR). A failed fetch
+       leaves the claim open with a failure toast. */
+    if(!o && c.serverOrderId){
+      b.disabled=true;
+      fetchServerOrder(c.serverOrderId).then(function(serverO){
+        b.disabled=false;
+        if(!serverO){ toast(t("xReleaseFailed")); return; }
+        payInsurance(serverO);
+      }).catch(function(){ b.disabled=false; toast(t("xReleaseFailed")); });
+      return;
+    }
+    payInsurance(o);
   }); });
   m.querySelectorAll("[data-ins-no]").forEach(function(b){ b.addEventListener("click", function(){
     var c=insClaims.filter(function(x){ return x.id===Number(b.getAttribute("data-ins-no")); })[0]; if(!c) return;
