@@ -1798,7 +1798,7 @@ async function runFrontendSection() {
       assert(w.STRINGS[lang].zPriceChanged, 'zPriceChanged exists in ' + lang);
     }
     assert(w.STRINGS.ar.zPriceChanged !== w.STRINGS.en.zPriceChanged, 'zPriceChanged is translated to Arabic');
-    eq(Object.keys(w.STRINGS.en).length, 891, 'the key count is 891 after the one Wave 3 key + 4 Wave 5 keys');
+    eq(Object.keys(w.STRINGS.en).length, 892, 'the key count is 892 after the one Wave 3 key + 4 Wave 5 keys + 1 PR #38 key');
     dom.window.close();
   });
 
@@ -1811,11 +1811,11 @@ async function runFrontendSection() {
   const W4_LANGS10 = ['en', 'ar'].concat(W4_LANGS8);
 
   // ---- No new keys in Wave 4 (the Wave 1 key reuse is kept) ---------------
-  await test('D2-00 key count is 891 (Wave 5 adds 4 keys)', async () => {
+  await test('D2-00 key count is 892 (Wave 5 adds 4 keys + PR #38 adds 1)', async () => {
     const server = makeServer();
     const dom = bootDom(server);
     const w = dom.window;
-    for (const l of W4_LANGS10) eq(Object.keys(w.STRINGS[l] || {}).length, 891, 'key count in ' + l);
+    for (const l of W4_LANGS10) eq(Object.keys(w.STRINGS[l] || {}).length, 892, 'key count in ' + l);
     dom.window.close();
   });
 
