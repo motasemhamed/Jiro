@@ -447,10 +447,10 @@ async function main() {
     eq(window.sellDraft, null, 'in-memory draft cleared on sign-out');
   });
 
-  await test('i18n is 884 keys/language (880 + 4 Sync Center keys)', async () => {
+  await test('i18n is 891 keys/language (880 + 4 Sync Center keys + 2 Wave 2 keys + 1 Wave 3 key + 4 Wave 5 keys)', async () => {
     const STRINGS = window.STRINGS;
     for (const lang of ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur']) {
-      eq(Object.keys(STRINGS[lang] || {}).length, 884, 'key count in ' + lang);
+      eq(Object.keys(STRINGS[lang] || {}).length, 891, 'key count in ' + lang);
     }
     eq(STRINGS.en.xWaitAttach, 'Please wait a moment — your photos are still being attached.', 'xWaitAttach EN text');
   });

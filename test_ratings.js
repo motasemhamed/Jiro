@@ -526,10 +526,11 @@ async function runFrontendSection() {
     }
     eq(qa('.ratebox').length, 3, 'only the three released-with-server-id orders have a box');
   });
-  await test('UI: window-closed order shows no form (box stays empty)', async () => {
+  await test('UI: window-closed order shows a closed hint, not the form (D7-16)', async () => {
     const box = document.getElementById('ratebox-106');
     assert(box, 'ratebox-106 exists');
-    eq(box.textContent.trim(), '', 'box is empty when the window is closed');
+    assert(box.textContent.indexOf('Rating closes') >= 0, 'window-closed hint shown, got: ' + JSON.stringify(box.textContent));
+    assert(!q('[data-rate-submit]', box), 'no submit button when the window is closed');
   });
   await test('UI: already-rated order shows the read-only line, not the form', async () => {
     const box = document.getElementById('ratebox-107');

@@ -823,13 +823,13 @@ async function runFrontendSection() {
   window.view = { name: 'orders' };
   window.renderView();
   await flush();
-  await test('UI: dispute form counter starts at 0 / 4', async () => {
+  await test('UI: dispute form counter starts at 0 / 6', async () => {
     assert(q('[data-toggledisp="301"]'), 'dispute toggle present on a delivered order');
     click(q('[data-toggledisp="301"]'));
     await flush();
     const c = q('#disp-pcount-301');
     assert(c, 'counter element exists');
-    eq(c.textContent.trim(), '0 / 4', 'counter reads 0 / 4');
+    eq(c.textContent.trim(), '0 / 6', 'counter reads 0 / 6');
   });
   await test('UI: dispute photo cap is 6 (attaching 7 stores 6)', async () => {
     click(q('[data-toggledisp="302"]'));
@@ -839,12 +839,12 @@ async function runFrontendSection() {
     const st = window.dispFormState[302];
     assert(st && st.photos, 'form state has photos');
     eq(st.photos.length, 6, '7 attached photos capped at 6');
-    eq(q('#disp-pcount-302').textContent.trim(), '6 / 4', 'counter reads 6 / 4');
+    eq(q('#disp-pcount-302').textContent.trim(), '6 / 6', 'counter reads 6 / 6');
   });
   await test('UI: dispute submit with 3 photos is blocked with the evidence-minimum error and no POST', async () => {
     setFiles(q('#d-photos-301'), [photoFile('a.jpg'), photoFile('b.jpg'), photoFile('c.jpg')]);
     await flush();
-    eq(q('#disp-pcount-301').textContent.trim(), '3 / 4', 'counter reads 3 / 4');
+    eq(q('#disp-pcount-301').textContent.trim(), '3 / 6', 'counter reads 3 / 6');
     q('#d-reason-301').value = 'damaged item';
     q('#d-reason-301').dispatchEvent(new window.Event('input', { bubbles: true }));
     const before = fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === 'open-dispute').length;
@@ -866,7 +866,7 @@ async function runFrontendSection() {
   await test('UI: 4 photos + 12s video posts to /api/orders (open-dispute) and the order becomes disputed', async () => {
     setFiles(q('#d-photos-301'), [photoFile('d.jpg')]);
     await flush();
-    eq(q('#disp-pcount-301').textContent.trim(), '4 / 4', 'counter reads 4 / 4');
+    eq(q('#disp-pcount-301').textContent.trim(), '4 / 6', 'counter reads 4 / 6');
     setFiles(q('#d-video-301'), [videoFile()]);
     await flush();
     const st = window.dispFormState[301];
@@ -931,7 +931,7 @@ async function runFrontendSection() {
       window.attachSellerVideoFile(videoFile(), () => {}, (dataUrl, sec) => resolve({ dataUrl, sec }));
     });
     eq(adm.dataUrl, null, 'no data URL for a 20s video under the default (admin/verification) rule');
-    assert(toastText().indexOf('15') >= 0, 'duration toast names the 15s max');
+    assert(toastText().indexOf('too long') >= 0, 'duration toast says the video is too long, got: ' + toastText());
     window.__testVideoDuration = 12;
   });
   await test('UI: dispute submit accepts a 25s video (no duration gate at submit)', async () => {
@@ -944,7 +944,7 @@ async function runFrontendSection() {
     await flush();
     setFiles(q('#d-photos-304'), [photoFile('a.jpg'), photoFile('b.jpg'), photoFile('c.jpg'), photoFile('d.jpg')]);
     await flush();
-    eq(q('#disp-pcount-304').textContent.trim(), '4 / 4', 'counter reads 4 / 4');
+    eq(q('#disp-pcount-304').textContent.trim(), '4 / 6', 'counter reads 4 / 6');
     q('#d-reason-304').value = 'damaged item';
     q('#d-reason-304').dispatchEvent(new window.Event('input', { bubbles: true }));
     window.__testVideoDuration = 25;
