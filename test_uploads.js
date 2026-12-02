@@ -74,7 +74,8 @@
 'use strict';
 
 const fs = require('fs');
-const SITE = '/home/hatch/workspace/your_files/jiro-payment-deploy/jiro-site';
+const path = require('path');
+const SITE = path.join(__dirname, 'jiro-site'); /* PR #39: test the scratch's own index.html, not the stale deploy copy */
 const HTML_PATH = SITE + '/index.html';
 
 let passed = 0, failed = 0, skipped = 0;
