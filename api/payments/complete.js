@@ -138,7 +138,22 @@ module.exports = async (req, res) => {
     // with no server order — the 502 names it (the buyer still recovers
     // locally via mine.js; no backfill endpoint exists yet).
     if (lib.dbEnabled()) {
-      const created = await lib.dbCreateOrderRecord(paymentId, me.uid, body.order, verified.amount, serverOrderId);
+      // PR #40 (B2-01): a listing sold between approve and complete
+      // aborts the order inside dbCreateOrderRecord ('listing_sold').
+      // Answer 409 so the client shows "already sold" (zAlreadySold)
+      // instead of a generic 500/502. The Pi payment itself is already
+      // complete — the money sits in escrow with no order behind it
+      // (the D3-12/B2-03 paid-without-order gap, next PR); the 409
+      // names the cause instead of inviting a second payment.
+      let created;
+      try {
+        created = await lib.dbCreateOrderRecord(paymentId, me.uid, body.order, verified.amount, serverOrderId);
+      } catch (e) {
+        if (e && e.message === 'listing_sold') {
+          return lib.genericError(res, 409, 'listing_sold', reqId);
+        }
+        throw e;
+      }
       if (!created) {
         return lib.genericError(res, 502, 'db_order_create_failed', reqId);
       }

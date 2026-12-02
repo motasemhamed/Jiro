@@ -140,7 +140,18 @@ module.exports = async (req, res) => {
     // complete.js. A failure here after Pi completed is a 502 (the buyer
     // still recovers locally via mine.js).
     if (lib.dbEnabled()) {
-      const created = await lib.dbCreateOrderRecord(identifier, me.uid, apprRec.order, verified.amount, serverOrderId);
+      // PR #40 (B2-01): same listing_sold mapping as complete.js — a
+      // listing sold between approve and this resume aborts the order
+      // and answers 409 "already sold" instead of a generic 500/502.
+      let created;
+      try {
+        created = await lib.dbCreateOrderRecord(identifier, me.uid, apprRec.order, verified.amount, serverOrderId);
+      } catch (e) {
+        if (e && e.message === 'listing_sold') {
+          return lib.genericError(res, 409, 'listing_sold', reqId);
+        }
+        throw e;
+      }
       if (!created) {
         return lib.genericError(res, 502, 'db_order_create_failed', reqId);
       }

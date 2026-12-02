@@ -1265,11 +1265,24 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
     // as the order insert. The status='active' guard leaves the
     // 'removed' stub above (a never-posted listing) untouched, and a
     // replay returns before this point so it never re-marks.
+    // PR #40 (B2-01): the sold-marking is the atomic guard against a
+    // double sale. Two buyers who both passed the approve-time check
+    // race here: the second UPDATE blocks on the row lock, then sees
+    // status='sold' and affects 0 rows. A 0-row result MUST abort the
+    // order (throw -> the whole tx rolls back), never silently proceed.
+    // A never-posted listing (the 'removed' stub above, or no row at
+    // all) is not a sale — it proceeds exactly as before.
     for (const ln of lines) {
-      await tx.query(
-        "UPDATE listings SET status = 'sold', updated_at = now() WHERE id = $1 AND status = 'active'",
+      const marked = await tx.query(
+        "UPDATE listings SET status = 'sold', updated_at = now() WHERE id = $1 AND status = 'active' RETURNING id",
         [ln.listingId]
       );
+      if (marked.length) continue;
+      const row = await tx.queryOne('SELECT status, legacy_stub FROM listings WHERE id = $1', [ln.listingId]);
+      if (row && (row.status === 'sold' || (row.status === 'removed' && !row.legacy_stub))) {
+        throw new Error('listing_sold');
+      }
+      // No row, or the 'removed' stub: a never-posted listing — proceed.
     }
     for (const ln of lines) {
       await tx.query(
@@ -1695,12 +1708,22 @@ async function resumeIncompletePayment(pi, ctx) {
     // JSON, or an axios-style response body.
     if (m.indexOf('already has a linked txid') !== -1) txid = extractTxid(e);
     if (!txid) {
-      throw new Error('cannot resume stuck payment ' + p.identifier + ' from ' + p.from_address + ' to uid ' + p.user_uid + ' amount ' + p.amount + ' created ' + p.created_at + ': ' + m);
+      // PR #40 (B2-02): carry the payment id on the error — the stuck
+      // payment may have completed at Pi while its response was lost;
+      // the caller records it on the payout row instead of losing it.
+      const resumeErr = new Error('cannot resume stuck payment ' + p.identifier + ' from ' + p.from_address + ' to uid ' + p.user_uid + ' amount ' + p.amount + ' created ' + p.created_at + ': ' + m);
+      resumeErr.paymentId = p.identifier;
+      throw resumeErr;
     }
   }
   const completed = await withTimeout(pi.completePayment(p.identifier, txid), 5000, 'pi-complete');
   const st = (completed && completed.status) || {};
-  if (!st.transaction_verified || !st.developer_completed) throw new Error('stuck payment ' + p.identifier + ' completed but not verified');
+  if (!st.transaction_verified || !st.developer_completed) {
+    const notVerifiedErr = new Error('stuck payment ' + p.identifier + ' completed but not verified');
+    notVerifiedErr.paymentId = p.identifier;
+    notVerifiedErr.txid = txid;
+    throw notVerifiedErr;
+  }
   // Record the resumed payment under ITS OWN key, labelled with ITS
   // metadata — so a later retry with the right key replays it.
   const rm = incompletePaymentMeta(p);
