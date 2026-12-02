@@ -3176,8 +3176,16 @@ async function runPostgresSection() {
       const mine = (rBuyer.body && rBuyer.body.disputes || []).filter((d) => d.id === W3.D_Z)[0];
       assert(mine, 'the buyer sees the dispute on their order');
       eq(mine.status, 'open', 'the dispute is open');
-      eq(mine.evidencePhotos.length, 1, 'the photo evidence rides with it');
-      eq(mine.evidenceVideo, 'data:video/mp4;base64,AAAA', 'the video evidence rides with it');
+      /* PR #44 (K5): the list carries evidence METADATA only — the bytes
+         ride with the per-dispute detail read, not the list. */
+      eq(mine.evidencePhotoCount, 1, 'the list carries the photo count, not the bytes');
+      eq(mine.evidenceHasVideo, true, 'the list flags the video, not the bytes');
+      assert(!('evidencePhotos' in mine), 'the list carries no photo bytes');
+      assert(!('evidenceVideo' in mine), 'the list carries no video bytes');
+      const rDetail = await callOrdersGet('token-buyer', { dispute: W3.D_Z });
+      eq(rDetail.statusCode, 200, 'the detail read succeeds');
+      eq((rDetail.body && rDetail.body.dispute && rDetail.body.dispute.evidencePhotos || []).length, 1, 'the detail carries the photo evidence');
+      eq(rDetail.body.dispute.evidenceVideo, 'data:video/mp4;base64,AAAA', 'the detail carries the video evidence');
       const rOther = await callOrdersGet('token-other', { disputes: '1' });
       eq(rOther.statusCode, 200, 'an unrelated pull succeeds');
       eq((rOther.body && rOther.body.disputes || []).filter((d) => d.id === W3.D_Z).length, 0, 'an unrelated user sees no dispute');
