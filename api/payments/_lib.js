@@ -1117,6 +1117,7 @@ async function dbLoadOrderForPayout(opts) {
   return {
     id: o.id, serverOrderId: o.server_order_id, piPaymentId: o.pi_payment_id,
     buyerUid: o.buyer_uid, sellerUid: o.seller_uid, listingId: o.listing_id,
+    isRefundShell: !!o.is_refund_shell,
     status: o.status, network: o.network,
     amountTotal: Number(o.amount_total_pi), amountSeller: Number(o.amount_seller_pi),
     shippedAt: o.shipped_at, deliveredAt: o.delivered_at, releaseAt: o.release_at,
@@ -1289,6 +1290,60 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
         'INSERT INTO order_items (order_id, listing_id, seller_uid, display_price_pi, qty) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING',
         [orderRow.id, ln.listingId, ln.sellerUid, ln.displayPrice, ln.qty]
       );
+    }
+    await tx.query(
+      "INSERT INTO escrow_events (order_id, event_type, amount_pi, actor_uid, actor_role, network) VALUES ($1, 'paid', $2, $3, 'buyer', $4)",
+      [orderRow.id, total, buyerUid, db.network()]
+    );
+    return { orderId: orderRow.id, serverOrderId: orderRow.server_order_id, replayed: false };
+  });
+}
+
+// PR #41 (D3-12/B2-03): refund shell for a completed Pi payment whose
+// order could not be created — the listing was sold to someone else
+// (listing_sold) or the order write failed. The order row exists ONLY
+// so the refund payout has an order to finalize against
+// (escrow_paid -> cancelled, buyer actor). It carries NO order_items
+// and NO sold-marking: the listing is already gone, and the finalize
+// skips listing re-activation for shells (is_refund_shell, _release.js),
+// so the other buyer's listing stays sold. The whole paid amount
+// refunds to the buyer (amount_seller_pi 0). Idempotent on
+// pi_payment_id — a retry returns the existing row. The single listing
+// + seller come from the approve-time order payload; a multi-seller
+// cart uses its first line (the shell is only a refund vehicle).
+// Returns null when no seller/listing can be determined (caller then
+// ledgers no_order_payload instead of inventing an order).
+async function dbCreateRefundOrderRecord(paymentId, buyerUid, order, amount, serverOrderId) {
+  const db = dbm();
+  const total = round2(Number(amount) || 0);
+  const rec = orderRecordFrom(paymentId, buyerUid, order, amount);
+  const sellerUid = rec.sellerUid;
+  const listingIds = Object.keys(rec.sellersByListing || {});
+  const listingId = listingIds.length ? listingIds[0] : null;
+  if (!sellerUid || !listingId) return null;
+  const firstLine = (order && Array.isArray(order.items) && order.items[0]) || order || {};
+  const stubDisplay = round2(Number(firstLine.displayPrice)) || 0;
+  return db.withTx(async (tx) => {
+    await dbUpsertUser(buyerUid, null);
+    await dbUpsertUser(sellerUid, null);
+    // Ensure the listing row exists for the FK (same stub pattern as
+    // dbCreateOrderRecord; ON CONFLICT leaves a real 'sold' row alone).
+    await tx.query(
+      'INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, legacy_stub, status) ' +
+      'VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7) ON CONFLICT (id) DO NOTHING',
+      [listingId, sellerUid, '', round2(stubDisplay / 1.02), stubDisplay, db.network(), 'removed']
+    );
+    const inserted = await tx.query(
+      'INSERT INTO orders (buyer_uid, seller_uid, listing_id, status, network, pi_payment_id, amount_total_pi, amount_seller_pi, server_order_id, is_refund_shell) ' +
+      "VALUES ($1, $2, $3, 'escrow_paid', $4, $5, $6, 0, $7, TRUE) " +
+      'ON CONFLICT (pi_payment_id) DO NOTHING RETURNING id, server_order_id',
+      [buyerUid, sellerUid, listingId, db.network(), paymentId, total, serverOrderId]
+    );
+    let orderRow = inserted[0] || null;
+    if (!orderRow) {
+      orderRow = await tx.queryOne('SELECT id, server_order_id FROM orders WHERE pi_payment_id = $1', [paymentId]);
+      if (!orderRow) return null;
+      return { orderId: orderRow.id, serverOrderId: orderRow.server_order_id, replayed: true };
     }
     await tx.query(
       "INSERT INTO escrow_events (order_id, event_type, amount_pi, actor_uid, actor_role, network) VALUES ($1, 'paid', $2, $3, 'buyer', $4)",
@@ -1916,6 +1971,7 @@ module.exports = {
   payoutLedger,
   couponUsage,
   dbEnabled, hasStaffPermission, dbUpsertUser, dbCreateOrderRecord,
+  dbOrderRecord, dbGetPaymentRow, dbCreateRefundOrderRecord,
   dbSetVerification, dbLoadOrderForPayout, dbSellerShareForOrder,
   dbOrderSellerUid, listingIsSold,
   isTestPaymentId, isTestOrder, TEST_SEED_PREFIX,

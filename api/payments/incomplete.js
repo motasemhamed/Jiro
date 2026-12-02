@@ -21,6 +21,7 @@
 // never in the frontend, never in chat.
 
 const lib = require('./_lib.js');
+const release = require('./_release.js'); // PR #41: recoverPaidWithoutOrder + ledger
 
 module.exports = async (req, res) => {
   if (lib.applyCors(req, res)) return;
@@ -73,6 +74,29 @@ module.exports = async (req, res) => {
     const pst = payment.status || {};
     if (pst.cancelled || pst.user_cancelled) {
       return lib.genericError(res, 422, 'payment_cancelled', reqId);
+    }
+
+    // PR #41 (W1 / D3-12): the payment already completed at Pi but
+    // the server never recorded it (storeCompletedRecord / the order
+    // write died mid-flight) — the verify below would refuse it with
+    // payment_already_completed. Heal it now: recoverPaidWithoutOrder
+    // stores the completed record and creates the order (or refunds
+    // when the listing is gone). No txid needed — the Pi DTO proves
+    // completion. A payment that already has its order answers
+    // 'already' with the real server order id (idempotent resume).
+    if (pst.developer_completed) {
+      const rec = await release.recoverPaidWithoutOrder({ paymentId: identifier, buyerUid: me.uid, apiKey });
+      if (rec.recovered === 'order_created' || rec.recovered === 'already') {
+        const comp = await lib.getCompletedRecord(identifier);
+        return res.status(200).json({ ok: true, resumed: 'complete', verified: comp || lib.verifiedView(payment), serverOrderId: rec.serverOrderId || (comp && comp.serverOrderId) || null });
+      }
+      if (rec.recovered === 'refunded') {
+        return res.status(409).json({ error: 'listing_sold', requestId: reqId, refunded: true });
+      }
+      if (rec.recovered === 'no_order') {
+        return res.status(200).json({ ok: true, resumed: 'complete', verified: lib.verifiedView(payment), serverOrderId: null });
+      }
+      return lib.genericError(res, 502, 'db_order_create_failed', reqId);
     }
 
     // 3) Resume: complete when a txid exists, approve when it does not.
@@ -137,22 +161,32 @@ module.exports = async (req, res) => {
     verified.serverOrderId = serverOrderId;
     await lib.storeCompletedRecord(identifier, verified);
     // Plan B: the orders row (+ items + 'paid' event) — same as
-    // complete.js. A failure here after Pi completed is a 502 (the buyer
-    // still recovers locally via mine.js).
+    // complete.js. PR #41: a failure here after Pi completed is
+    // ledgered (paid_without_order) and healed by the recover action
+    // / replay backfill / cron sweep — the buyer no longer recovers
+    // only locally via mine.js.
     if (lib.dbEnabled()) {
       // PR #40 (B2-01): same listing_sold mapping as complete.js — a
       // listing sold between approve and this resume aborts the order
-      // and answers 409 "already sold" instead of a generic 500/502.
-      let created;
-      try {
-        created = await lib.dbCreateOrderRecord(identifier, me.uid, apprRec.order, verified.amount, serverOrderId);
-      } catch (e) {
-        if (e && e.message === 'listing_sold') {
-          return lib.genericError(res, 409, 'listing_sold', reqId);
+      // and answers 409 + refundPending instead of a generic 500/502.
+      // PR #41: retry the order write ONCE, then ledger + 502.
+      let created = null;
+      let _soldOut = false;
+      let _lastErr = null;
+      for (let _a = 0; _a < 2 && !created && !_soldOut; _a++) {
+        try {
+          created = await lib.dbCreateOrderRecord(identifier, me.uid, apprRec.order, verified.amount, serverOrderId);
+        } catch (e) {
+          _lastErr = e;
+          if (e && e.message === 'listing_sold') _soldOut = true;
         }
-        throw e;
+      }
+      if (_soldOut) {
+        try { await release.ledgerUpsert(identifier, { payer_uid: me.uid, amount_pi: verified.amount, reason: 'listing_sold', status: 'pending', last_error: 'listing sold between approve and resume' }); } catch (_) {}
+        return res.status(409).json({ error: 'listing_sold', requestId: reqId, refundPending: true });
       }
       if (!created) {
+        try { await release.ledgerUpsert(identifier, { payer_uid: me.uid, amount_pi: verified.amount, reason: 'db_order_create_failed', status: 'pending', last_error: String((_lastErr && _lastErr.message) || 'dbCreateOrderRecord returned null') }); } catch (_) {}
         return lib.genericError(res, 502, 'db_order_create_failed', reqId);
       }
       if (created.serverOrderId !== serverOrderId) {

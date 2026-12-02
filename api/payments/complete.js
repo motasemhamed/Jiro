@@ -16,6 +16,7 @@
 // never in the frontend, never in chat.
 
 const lib = require('./_lib.js');
+const release = require('./_release.js'); // PR #41: recoverPaidWithoutOrder + ledger
 
 module.exports = async (req, res) => {
   if (lib.applyCors(req, res)) return;
@@ -42,12 +43,15 @@ module.exports = async (req, res) => {
     const body = req.body || {};
     const paymentId = body.paymentId;
     const txid = body.txid;
-    if (!paymentId || typeof paymentId !== 'string' || !txid || typeof txid !== 'string') {
+    // PR #41: the recover action needs only paymentId — no txid, no
+    // order payload. It is authenticated below via piGetMe (payer-only).
+    const _isRecover = body.action === 'recover';
+    if (!_isRecover && (!paymentId || typeof paymentId !== 'string' || !txid || typeof txid !== 'string')) {
       return lib.genericError(res, 400, 'missing_payment_id_or_txid', reqId);
     }
     // F1: a completion without an order payload cannot have its amount
     // verified — see approve.js.
-    if (!body.order || typeof body.order !== 'object') {
+    if (!_isRecover && (!body.order || typeof body.order !== 'object')) {
       return lib.genericError(res, 400, 'missing_order', reqId);
     }
 
@@ -58,6 +62,29 @@ module.exports = async (req, res) => {
     const me = await lib.piGetMe(accessToken);
     if (!me) {
       return lib.genericError(res, 401, 'invalid_access_token', reqId);
+    }
+
+    // PR #41 (D3-12/B2-03): recover action — backfill a completed Pi
+    // payment that has no server order (create it), or refund it when
+    // the listing is gone. Payer-only (me from piGetMe above).
+    if (_isRecover) {
+      if (!body.paymentId || typeof body.paymentId !== 'string') {
+        return lib.genericError(res, 400, 'missing_payment_id_or_txid', reqId);
+      }
+      const rec = await release.recoverPaidWithoutOrder({ paymentId: body.paymentId, buyerUid: me.uid, apiKey });
+      if (rec.recovered === 'order_created' || rec.recovered === 'already' || rec.recovered === 'no_order') {
+        const comp = await lib.getCompletedRecord(body.paymentId);
+        return res.status(200).json({ ok: true, recovered: rec.recovered, serverOrderId: rec.serverOrderId || (comp && comp.serverOrderId) || null, verified: comp || null });
+      }
+      if (rec.recovered === 'refunded') {
+        return res.status(200).json({ ok: true, recovered: 'refunded', serverOrderId: rec.serverOrderId || null, refundPaymentId: rec.refundPaymentId || null });
+      }
+      if (rec.recovered === 'payment_not_found') return lib.genericError(res, 404, 'payment_not_found', reqId);
+      if (rec.recovered === 'payment_not_mine') return lib.genericError(res, 403, 'payment_not_mine', reqId);
+      if (rec.recovered === 'payment_not_completed') return lib.genericError(res, 422, 'payment_not_completed', reqId);
+      if (rec.recovered === 'no_order_payload') return lib.genericError(res, 502, 'no_order_payload', reqId);
+      const _known = ['db_order_create_failed', 'refund_failed', 'db_completed_record_failed', 'payment_amount_mismatch'];
+      return lib.genericError(res, 502, _known.indexOf(rec.reason) !== -1 ? rec.reason : 'db_order_create_failed', reqId);
     }
 
     // B10: replay returns the stored record, no second completion.
@@ -85,6 +112,24 @@ module.exports = async (req, res) => {
           return lib.genericError(res, 409, 'order_mismatch', reqId);
         }
       }
+      // PR #41: a replay whose completed record has NO server order id
+      // is a paid-without-order case — backfill it now (create the
+      // order, or refund when the listing is gone) instead of
+      // answering ok:true with a null order id.
+      if (lib.dbEnabled() && !stored.serverOrderId) {
+        const rec = await release.recoverPaidWithoutOrder({ paymentId, buyerUid: me.uid, apiKey });
+        if (rec.recovered === 'order_created' || rec.recovered === 'already') {
+          const stored2 = await lib.getCompletedRecord(paymentId);
+          return res.status(200).json({ ok: true, replayed: true, verified: stored2 || stored, serverOrderId: (stored2 && stored2.serverOrderId) || rec.serverOrderId || null });
+        }
+        if (rec.recovered === 'refunded') {
+          return res.status(409).json({ error: 'listing_sold', requestId: reqId, refunded: true });
+        }
+        if (rec.recovered === 'no_order') {
+          return res.status(200).json({ ok: true, replayed: true, verified: stored, serverOrderId: null });
+        }
+        return lib.genericError(res, 502, 'db_order_create_failed', reqId);
+      }
       return res.status(200).json({ ok: true, replayed: true, verified: stored, serverOrderId: stored.serverOrderId || null });
     }
 
@@ -94,67 +139,123 @@ module.exports = async (req, res) => {
       requireNotCompleted: true,
       order: body.order || null,
     });
-    if (!v.ok) {
+    // PR #41 (W1): the payment completed at Pi but storeCompletedRecord
+    // never landed (an earlier attempt died between the Pi /complete
+    // and the DB write) — verify with requireNotCompleted refuses it
+    // (payment_already_completed). Re-verify WITHOUT that gate, store
+    // the completed record, and continue to order creation — the Pi
+    // /complete call is already done, never repeat it. A listing_sold
+    // verdict here means the listing went while the payment was in
+    // flight: ledger it and answer 409 + refundPending (the refund is
+    // driven by the recover action / cron, not inline).
+    let verified = null;
+    let serverOrderId = null;
+    let _w1Healed = false;
+    let _v2 = null;
+    if (!v.ok && v.code === 'payment_already_completed') {
+      _v2 = await lib.verifyUserPayment(apiKey, me, paymentId, {
+        requireApproved: true,
+        requireNotCompleted: false,
+        order: body.order || null,
+      });
+      if (!_v2.ok) {
+        if (_v2.code === 'listing_sold') {
+          let _amt = 0;
+          try { const _pp = await lib.piGetPayment(apiKey, paymentId); _amt = (_pp && Number(_pp.amount)) || 0; } catch (_) {}
+          try { await release.ledgerUpsert(paymentId, { payer_uid: me.uid, amount_pi: _amt, reason: 'listing_sold', status: 'pending', last_error: 'listing sold while payment was in flight (W1 heal)' }); } catch (_) {}
+          return res.status(409).json({ error: 'listing_sold', requestId: reqId, refundPending: true });
+        }
+        return lib.genericError(res, 422, _v2.code, reqId);
+      }
+      verified = lib.verifiedView(_v2.payment);
+      serverOrderId = lib.newServerOrderId();
+      verified.serverOrderId = serverOrderId;
+      let _storedOk = false;
+      try { _storedOk = await lib.storeCompletedRecord(paymentId, verified); } catch (_) { _storedOk = false; }
+      if (!_storedOk) { try { _storedOk = await lib.storeCompletedRecord(paymentId, verified); } catch (_) { _storedOk = false; } }
+      if (!_storedOk) {
+        try { await release.ledgerUpsert(paymentId, { payer_uid: me.uid, amount_pi: verified.amount, reason: 'completed_record_failed', status: 'pending', last_error: 'storeCompletedRecord failed twice (W1 heal)' }); } catch (_) {}
+        return lib.genericError(res, 502, 'db_completed_record_failed', reqId);
+      }
+      _w1Healed = true;
+      // The money already moved: mark the coupon best-effort, never
+      // fail the request on it (the recover path creates the order
+      // without re-checking coupons — refusing here would strand the
+      // buyer's money over a coupon).
+      try { const _c = lib.orderCouponOf(body.order); if (_c) await lib.markCouponUsed(_c, me.uid, paymentId); } catch (_) {}
+    } else if (!v.ok) {
       const status = v.code === 'payment_not_found' ? 404 : 422;
       return lib.genericError(res, status, v.code, reqId);
     }
     // The txid the client reports must be the one Pi recorded (when present).
-    if (v.payment.transaction && v.payment.transaction.txid && v.payment.transaction.txid !== txid) {
+    const _dto = _w1Healed ? _v2.payment : v.payment;
+    if (_dto && _dto.transaction && _dto.transaction.txid && _dto.transaction.txid !== txid) {
       return lib.genericError(res, 422, 'payment_txid_mismatch', reqId);
     }
-
-    // F9 (P3): persist the coupon BEFORE the Pi complete call — the
-    // reservation is checked here, while a rejection still means
-    // something (after the payment completes, rejecting would leave
-    // money moved with an error answer).
-    const _couponPre = lib.orderCouponOf(body.order);
-    if (_couponPre && !(await lib.markCouponUsed(_couponPre, me.uid, paymentId))) {
-      return lib.genericError(res, 422, 'coupon_already_used', reqId);
-    }
-
-    // 3) Complete with Pi using the Server API Key.
-    const completion = await lib.withTimeout(fetch(
-      lib.PI_API_BASE + '/payments/' + encodeURIComponent(paymentId) + '/complete',
-      {
-        method: 'POST',
-        headers: lib.keyHeaders(apiKey, true),
-        body: JSON.stringify({ txid }),
+    if (!_w1Healed) {
+      // F9 (P3): persist the coupon BEFORE the Pi complete call — the
+      // reservation is checked here, while a rejection still means
+      // something (after the payment completes, rejecting would leave
+      // money moved with an error answer).
+      const _couponPre = lib.orderCouponOf(body.order);
+      if (_couponPre && !(await lib.markCouponUsed(_couponPre, me.uid, paymentId))) {
+        return lib.genericError(res, 422, 'coupon_already_used', reqId);
       }
-    ), 5000, 'pi-complete');
-    if (!completion.ok) {
-      return lib.genericError(res, 502, 'pi_complete_failed', reqId);
+
+      // 3) Complete with Pi using the Server API Key.
+      const completion = await lib.withTimeout(fetch(
+        lib.PI_API_BASE + '/payments/' + encodeURIComponent(paymentId) + '/complete',
+        {
+          method: 'POST',
+          headers: lib.keyHeaders(apiKey, true),
+          body: JSON.stringify({ txid }),
+        }
+      ), 5000, 'pi-complete');
+      if (!completion.ok) {
+        return lib.genericError(res, 502, 'pi_complete_failed', reqId);
+      }
+      const fresh = await lib.piGetPayment(apiKey, paymentId);
+      verified = lib.verifiedView(fresh || v.payment);
+      // F4 (H4): the server mints the canonical order id; the frontend
+      // stores it on the order and sends it back with every release call.
+      serverOrderId = lib.newServerOrderId();
+      verified.serverOrderId = serverOrderId;
+      await lib.storeCompletedRecord(paymentId, verified);
     }
-    const fresh = await lib.piGetPayment(apiKey, paymentId);
-    const verified = lib.verifiedView(fresh || v.payment);
-    // F4 (H4): the server mints the canonical order id; the frontend
-    // stores it on the order and sends it back with every release call.
-    let serverOrderId = lib.newServerOrderId();
-    verified.serverOrderId = serverOrderId;
-    await lib.storeCompletedRecord(paymentId, verified);
     // Plan B: the orders row (+ order_items + the 'paid' escrow event)
     // is created here, in one transaction, idempotent on pi_payment_id.
     // A replayed complete returns the ORIGINAL server order id. If the
     // DB write fails after Pi completed, the payment is completed at Pi
-    // with no server order — the 502 names it (the buyer still recovers
-    // locally via mine.js; no backfill endpoint exists yet).
+    // with no server order — PR #41 heals it: the failure is ledgers
+    // (paid_without_order, migration 005) and the recover action /
+    // replay backfill / cron sweep creates the order (or refunds).
     if (lib.dbEnabled()) {
       // PR #40 (B2-01): a listing sold between approve and complete
       // aborts the order inside dbCreateOrderRecord ('listing_sold').
-      // Answer 409 so the client shows "already sold" (zAlreadySold)
-      // instead of a generic 500/502. The Pi payment itself is already
-      // complete — the money sits in escrow with no order behind it
-      // (the D3-12/B2-03 paid-without-order gap, next PR); the 409
-      // names the cause instead of inviting a second payment.
-      let created;
-      try {
-        created = await lib.dbCreateOrderRecord(paymentId, me.uid, body.order, verified.amount, serverOrderId);
-      } catch (e) {
-        if (e && e.message === 'listing_sold') {
-          return lib.genericError(res, 409, 'listing_sold', reqId);
+      // Answer 409 + refundPending so the client shows "already sold"
+      // (zAlreadySold) and knows a refund is coming — instead of a
+      // generic 500/502. The Pi payment itself is already complete;
+      // the refund is driven by the recover action / cron (never
+      // inline — the 10s Hobby budget is already partly spent).
+      // PR #41: retry the order write ONCE (idempotent — ON CONFLICT
+      // DO NOTHING), then ledger the failure + answer 502 (not 500).
+      let created = null;
+      let _soldOut = false;
+      let _lastErr = null;
+      for (let _a = 0; _a < 2 && !created && !_soldOut; _a++) {
+        try {
+          created = await lib.dbCreateOrderRecord(paymentId, me.uid, body.order, verified.amount, serverOrderId);
+        } catch (e) {
+          _lastErr = e;
+          if (e && e.message === 'listing_sold') _soldOut = true;
         }
-        throw e;
+      }
+      if (_soldOut) {
+        try { await release.ledgerUpsert(paymentId, { payer_uid: me.uid, amount_pi: verified.amount, reason: 'listing_sold', status: 'pending', last_error: 'listing sold between approve and complete' }); } catch (_) {}
+        return res.status(409).json({ error: 'listing_sold', requestId: reqId, refundPending: true });
       }
       if (!created) {
+        try { await release.ledgerUpsert(paymentId, { payer_uid: me.uid, amount_pi: verified.amount, reason: 'db_order_create_failed', status: 'pending', last_error: String((_lastErr && _lastErr.message) || 'dbCreateOrderRecord returned null') }); } catch (_) {}
         return lib.genericError(res, 502, 'db_order_create_failed', reqId);
       }
       if (created.serverOrderId !== serverOrderId) {
