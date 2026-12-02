@@ -20,14 +20,19 @@
 //   2. Pay with Pi (outside any transaction; Pi calls are slow): the
 //      shared payViaPi (create -> submit -> complete, 5s per call, a stuck
 //      ongoing payment is resumed instead of failing). On failure the
-//      payout row is marked 'failed'.
+//      payout row is marked 'failed' — unless a Pi paymentId is known
+//      (the pay call failed after Pi may have completed), in which case
+//      the ids are recorded and the row stays 'processing' with its key,
+//      so the retry resolves the SAME payment via Pi instead of paying
+//      twice (PR #40, B2-02).
 //   3. Finalize (one transaction): the payout row -> 'completed' with the
 //      Pi ids + the full result (JSONB, so a replay returns exactly what
 //      the first call returned), transition_order() moves the order, and
 //      an escrow_events row is written. If the finalize fails after the
 //      money moved, the Pi ids are recorded on the row (status stays
-//      'processing') and the next run's stale-row path flags
-//      payout_needs_review — the money is NEVER paid twice.
+//      'processing') and the next run's stale-row path resolves the SAME
+//      payment via Pi (completed -> finish it; ongoing -> resume it) —
+//      the money is NEVER paid twice.
 //
 // Outcomes (never throws for expected business outcomes; throws only on
 // unexpected DB errors): { outcome: 'released', paymentId, txid, result }
@@ -35,7 +40,7 @@
 // (not_delivered / too_early / dispute_open / wrong_network /
 // invalid_transition / already_paid / in_flight); { outcome: 'failed',
 // reason } when the payout was refused or failed (order_not_found /
-// payout_exceeds_remaining / payout_needs_review / pi_payment_failed /
+// payout_exceeds_remaining / pi_payment_failed /
 // finalize_failed: ... / bad_payout_request).
 //
 // A2U (no order): the claim writes orig_payment_id as
@@ -104,6 +109,58 @@ async function payViaPi(spec) {
   const apiKey = process.env.PI_API_KEY;
   const seed = process.env.APP_WALLET_SEED;
   if (!apiKey || !seed) throw new Error('pi_credentials_missing');
+  // PR #40 (B2-02): resume a known payment BEFORE creating a new one.
+  // spec.resumePaymentId/resumeTxid come from a stale payout row that
+  // already recorded Pi ids — the earlier pay call failed after Pi may
+  // have completed (e.g. completePayment timed out). Re-read it from
+  // Pi: completed -> return it (no new payment); cancelled -> fall
+  // through to create; ongoing -> resume THIS payment (submit if
+  // needed, then complete). If Pi cannot be read at all, throw — never
+  // create a second payment blind. Runs before the SDK is constructed,
+  // so the completed case needs no SDK.
+  if (spec.resumePaymentId) {
+    let prev;
+    try {
+      prev = await lib.piGetPayment(apiKey, spec.resumePaymentId);
+    } catch (e) {
+      if (e && typeof e === 'object') e.paymentId = spec.resumePaymentId;
+      throw e;
+    }
+    if (prev) {
+      const pst = prev.status || {};
+      if (pst.developer_completed && pst.transaction_verified) {
+        return { paymentId: spec.resumePaymentId, txid: (prev.transaction && prev.transaction.txid) || spec.resumeTxid || null };
+      }
+      if (!pst.cancelled && !pst.user_cancelled) {
+        let rtxid = spec.resumeTxid || (prev.transaction && prev.transaction.txid) || null;
+        // eslint-disable-next-line global-require
+        const rmod = require('pi-backend');
+        const RPiNetwork = rmod.Pi || rmod.default || rmod;
+        const rpi = new RPiNetwork(apiKey, seed);
+        try {
+          if (!rtxid) rtxid = await lib.withTimeout(rpi.submitPayment(spec.resumePaymentId), 5000, 'pi-submit');
+        } catch (se) {
+          const m = String((se && se.message) || '');
+          if (m.indexOf('already has a linked txid') !== -1) rtxid = lib.extractTxid(se);
+          if (!rtxid) {
+            if (se && typeof se === 'object') se.paymentId = spec.resumePaymentId;
+            throw se;
+          }
+        }
+        const done = await lib.withTimeout(rpi.completePayment(spec.resumePaymentId, rtxid), 5000, 'pi-complete');
+        const dst = (done && done.status) || {};
+        if (!dst.transaction_verified || !dst.developer_completed) {
+          const e = new Error('payout_not_verified');
+          e.paymentId = spec.resumePaymentId;
+          e.txid = rtxid;
+          throw e;
+        }
+        return { paymentId: spec.resumePaymentId, txid: rtxid };
+      }
+      // Cancelled: fall through and create a fresh payment below.
+    }
+    // Pi reports no such payment (null): fall through to create.
+  }
   // eslint-disable-next-line global-require
   const mod = require('pi-backend');
   const PiNetwork = mod.Pi || mod.default || mod;
@@ -157,15 +214,28 @@ async function payViaPi(spec) {
       'pi-create'
     );
   }
-  const txid = await lib.withTimeout(pi.submitPayment(paymentId), 5000, 'pi-submit');
-  const completed = await lib.withTimeout(
-    pi.completePayment(paymentId, txid),
-    5000,
-    'pi-complete'
-  );
-  const st = (completed && completed.status) || {};
-  if (!st.transaction_verified || !st.developer_completed) {
-    throw new Error('payout_not_verified');
+  // PR #40 (B2-02): every error past this point carries the paymentId
+  // (and the txid when known) — the payment may already have moved
+  // money when submit/complete fails, and the caller must record it on
+  // the payout row instead of losing it.
+  let txid;
+  try {
+    txid = await lib.withTimeout(pi.submitPayment(paymentId), 5000, 'pi-submit');
+    const completed = await lib.withTimeout(
+      pi.completePayment(paymentId, txid),
+      5000,
+      'pi-complete'
+    );
+    const st = (completed && completed.status) || {};
+    if (!st.transaction_verified || !st.developer_completed) {
+      throw new Error('payout_not_verified');
+    }
+  } catch (e) {
+    if (e && typeof e === 'object') {
+      e.paymentId = paymentId;
+      if (txid) e.txid = txid;
+    }
+    throw e;
   }
   return { paymentId, txid };
 }
@@ -210,6 +280,12 @@ async function executeDbPayout(opts) {
       }
       if (kind !== 'a2u' && !order) return { outcome: 'failed', reason: 'order_not_found' };
 
+      // PR #40 (B2-02): Pi ids of a stale 'processing' row that the
+      // retry must resolve via Pi (set in the dedup below; null when
+      // there is no such row).
+      let resumePaymentId = null;
+      let resumeTxid = null;
+
       let amount = (opts.amount != null) ? lib.round2(Number(opts.amount)) : null;
       let recipientUid = opts.recipientUid || null;
       let memo = opts.memo || null;
@@ -236,8 +312,9 @@ async function executeDbPayout(opts) {
         if (!memo) memo = 'Jiro escrow release ' + order.server_order_id;
         // The C2 gate, probed BEFORE money moves: can_transition() is the
         // edge table of transition_order(). The full gate (actor, window,
-        // dispute) runs again in the finalize — a race there lands on the
-        // payout_needs_review path, never on a second payment.
+        // dispute) runs again in the finalize — a race there leaves the
+        // payout row 'processing' with the Pi ids recorded, and the next
+        // run resolves the SAME payment via Pi, never a second payment.
         if (opts.toStatus) {
           const can = await db.canTransition(tx, order.status, opts.toStatus);
           if (!can) {
@@ -265,10 +342,18 @@ async function executeDbPayout(opts) {
             return { outcome: 'skipped', reason: 'in_flight' };
           }
           // Stale 'processing' row (e.g. an invocation killed mid-Pi-call).
-          // If Pi ids are already recorded, the money MOVED but the
-          // finalize never committed: NEVER retry automatically.
+          // PR #40 (B2-02): when Pi ids ARE recorded, the payment may
+          // have completed at Pi while the pay call's response was lost
+          // (or the finalize never committed). Do NOT pay twice and do
+          // NOT stall forever on payout_needs_review: remember the Pi
+          // ids — Step 2 resolves the SAME payment via Pi (payViaPi:
+          // completed -> finish it; ongoing -> resume it; gone ->
+          // create a fresh one). The row is marked failed below either
+          // way (it stays as the audit trail, ids intact) and its key
+          // is freed so the retry INSERTs cleanly.
           if (existing.pi_payment_id || existing.txid) {
-            return { outcome: 'failed', reason: 'payout_needs_review', paymentId: existing.pi_payment_id, txid: existing.txid };
+            resumePaymentId = existing.pi_payment_id;
+            resumeTxid = existing.txid;
           }
           // No Pi ids recorded: the Pi call never returned. Mark this
           // attempt failed and proceed — payViaPi resumes any stuck Pi
@@ -358,6 +443,7 @@ async function executeDbPayout(opts) {
       return {
         outcome: 'claimed', order: order, payoutId: inserted[0].id, attemptId: attemptId,
         amount: amount, recipientUid: recipientUid, memo: memo, metadata: metadata, idemKey: idemKey,
+        resumePaymentId: resumePaymentId, resumeTxid: resumeTxid,
       };
     });
   } catch (e) {
@@ -379,6 +465,7 @@ async function executeDbPayout(opts) {
     serverOrderId: claim.order ? claim.order.server_order_id : (opts.serverOrderId || null),
     origPaymentId: claim.order ? claim.order.pi_payment_id : null,
     listingId: listingId, orderId: claim.order ? claim.order.id : null,
+    resumePaymentId: claim.resumePaymentId || null, resumeTxid: claim.resumeTxid || null,
   };
   // Plan B seed (test orders): NO Pi payment exists behind this order,
   // so there is nothing to pay out — and paying the 98 Pi seller share
@@ -396,17 +483,33 @@ async function executeDbPayout(opts) {
     try {
       paid = await payFn(paySpec);
     } catch (payErr) {
+      // PR #40 (B2-02): the Pi payment may already have moved money
+      // (e.g. completePayment timed out AFTER Pi completed it). Never
+      // lose the paymentId and never free the idempotency key on that
+      // path: record the ids on the row and KEEP it 'processing' with
+      // its key, so the next retry resolves the SAME payment via Pi
+      // (claim step) instead of creating a second one. Only a failure
+      // with no payment at all (create failed) frees the key.
+      const pid = (payErr && payErr.paymentId) || paySpec.resumePaymentId || null;
+      const ptx = (payErr && payErr.txid) || paySpec.resumeTxid || null;
       await db.withTx(async (tx) => {
-        // Same key-freeing as the stale-row path above: the retry
-        // INSERTs the same deterministic key, so a failed row that
-        // keeps it would raise a duplicate-key error and report a
-        // false 'already_paid' forever. Rename it; the row stays.
-        await tx.query(
-          "UPDATE payouts SET status = 'failed', idempotency_key = idempotency_key || ':stale-failed:' || id::text WHERE id = $1 AND status = 'processing'",
-          [claim.payoutId]
-        );
+        if (pid) {
+          await tx.query(
+            'UPDATE payouts SET pi_payment_id = $2, txid = $3 WHERE id = $1 AND status = $4',
+            [claim.payoutId, pid, ptx, 'processing']
+          );
+        } else {
+          // Same key-freeing as the stale-row path above: the retry
+          // INSERTs the same deterministic key, so a failed row that
+          // keeps it would raise a duplicate-key error and report a
+          // false 'already_paid' forever. Rename it; the row stays.
+          await tx.query(
+            "UPDATE payouts SET status = 'failed', idempotency_key = idempotency_key || ':stale-failed:' || id::text WHERE id = $1 AND status = 'processing'",
+            [claim.payoutId]
+          );
+        }
       });
-      return { outcome: 'failed', reason: (payErr && payErr.message) || 'pi_payment_failed' };
+      return { outcome: 'failed', reason: (payErr && payErr.message) || 'pi_payment_failed', paymentId: pid, txid: ptx };
     }
   }
 
@@ -477,7 +580,8 @@ async function executeDbPayout(opts) {
   } catch (finalErr) {
     // The money moved at Pi but the DB finalize failed: record the Pi ids
     // on the row (status stays 'processing') so the next run's stale-row
-    // path flags payout_needs_review instead of paying twice.
+    // path resolves the SAME payment via Pi (PR #40, B2-02) instead of
+    // paying twice.
     try {
       await db.withTx(async (tx) => {
         await tx.query(
