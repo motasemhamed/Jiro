@@ -139,7 +139,7 @@ async function makeListing(sellerUid, price) {
       `INSERT INTO listings
          (id, seller_uid, title, price_pi, display_price_pi, network)
        VALUES ($1, $2, $3, $4, $5, 'testnet')`,
-      [id, sellerUid, `Test item ${RUN}-${nextSeq()}`, p, p * 1.05]
+      [id, sellerUid, `Test item ${RUN}-${nextSeq()}`, p, p * 1.02]
     );
     await tx.query(
       "INSERT INTO listing_media (listing_id, kind, storage_ref, uploaded_by_uid) VALUES ($1, 'photo', 'data:image/jpeg;base64,test', $2)",
@@ -161,7 +161,7 @@ async function makeOrder(buyerUid, sellerUid, listingId) {
     `INSERT INTO orders
        (id, buyer_uid, seller_uid, listing_id, network, pi_payment_id,
         amount_total_pi, amount_seller_pi)
-     VALUES ($1, $2, $3, $4, 'testnet', $5, 105.6, 95)`,
+     VALUES ($1, $2, $3, $4, 'testnet', $5, 102.6, 98)`,
     [id, buyerUid, sellerUid, listingId, payId]
   );
   created.orders.push(id);
@@ -322,7 +322,7 @@ async function groupStateMachine() {
     await db.query(
       `INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid,
           idempotency_key, status, network)
-       VALUES ($1, $2, 'refund', 105.6, $3, $4, 'completed', 'testnet')`,
+       VALUES ($1, $2, 'refund', 102.6, $3, $4, 'completed', 'testnet')`,
       [o.id, o.piPaymentId, buyer.piUid, `refund:${o.id}`]
     );
     await db.transitionOrder(db, {
@@ -483,7 +483,7 @@ async function groupDoublePay() {
       'SELECT payout_ledger_total($1, $2) AS total',
       [o.piPaymentId, 'testnet']
     );
-    eq(Number(ledger.total), 95, 'ledger equals the seller share');
+    eq(Number(ledger.total), 98, 'ledger equals the seller share');
     eq(await orderStatus(o.id), 'released', 'status');
   });
 }
@@ -516,7 +516,7 @@ async function groupIdempotency() {
     await db.query(
       `INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid,
           idempotency_key, status, network)
-       VALUES ($1, $2, 'release', 95, $3, $4, 'completed', 'testnet')`,
+       VALUES ($1, $2, 'release', 98, $3, $4, 'completed', 'testnet')`,
       [o.id, o.piPaymentId, seller.piUid, key]
     );
     created.payouts.push(key);
@@ -524,7 +524,7 @@ async function groupIdempotency() {
       db.query(
         `INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid,
             idempotency_key, status, network)
-         VALUES ($1, $2, 'release', 95, $3, $4, 'completed', 'testnet')`,
+         VALUES ($1, $2, 'release', 98, $3, $4, 'completed', 'testnet')`,
         [o.id, o.piPaymentId, seller.piUid, key]
       ),
       'duplicate key'
@@ -596,13 +596,13 @@ async function groupCron() {
     await db.query(
       `INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid,
           idempotency_key, status, network, created_at)
-       VALUES ($1, $2, 'release', 95, $3, $4, 'processing', 'testnet', now() - interval '20 minutes')`,
+       VALUES ($1, $2, 'release', 98, $3, $4, 'processing', 'testnet', now() - interval '20 minutes')`,
       [o.id, o.piPaymentId, seller.piUid, `release:${o.id}:stale`]
     );
     const r = await cron.releaseOrderFromDb({ orderId: o.id, pay: stubPay });
     eq(r.outcome, 'released', 'stale attempt is retried, got ' + JSON.stringify(r));
   });
-  await test('cron: stale processing row WITH Pi ids needs review, never repays', async () => {
+  await test('cron: stale processing row WITH Pi ids resumes the SAME payment, never creates a second one (PR #40, B2-02)', async () => {
     const l = await makeListing(seller.piUid);
     const o = await makeOrder(buyer.piUid, seller.piUid, l);
     await shipOrder(o.id, seller.piUid);
@@ -611,20 +611,39 @@ async function groupCron() {
     await db.query(
       `INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid,
           idempotency_key, status, network, pi_payment_id, txid, created_at)
-       VALUES ($1, $2, 'release', 95, $3, $4, 'processing', 'testnet', 'pi-stuck-1', 'tx-stuck-1', now() - interval '20 minutes')`,
+       VALUES ($1, $2, 'release', 98, $3, $4, 'processing', 'testnet', 'pi-stuck-1', 'tx-stuck-1', now() - interval '20 minutes')`,
       [o.id, o.piPaymentId, seller.piUid, `release:${o.id}:stuck`]
     );
+    // The pay double for the retry: payViaPi resolves the known payment
+    // via Pi and returns ITS ids (no new payment is created). The stub
+    // proves it by returning exactly the resumed ids it was handed.
     let payCalls = 0;
-    const countingStub = async (arg) => { payCalls += 1; return stubPay(arg); };
-    const r = await cron.releaseOrderFromDb({ orderId: o.id, pay: countingStub });
-    eq(r.outcome, 'failed', 'outcome is failed/needs-review');
-    eq(r.reason, 'payout_needs_review', 'reason');
-    eq(payCalls, 0, 'the Pi pay function is never called again');
-    const row = await db.queryOne(
+    const resumeStub = async (spec) => {
+      payCalls += 1;
+      eq(spec.resumePaymentId, 'pi-stuck-1', 'pay fn receives the stuck payment id to resume');
+      eq(spec.resumeTxid, 'tx-stuck-1', 'pay fn receives the stuck txid');
+      return { paymentId: spec.resumePaymentId, txid: spec.resumeTxid };
+    };
+    const r = await cron.releaseOrderFromDb({ orderId: o.id, pay: resumeStub });
+    eq(r.outcome, 'released', 'retry outcome is released, got ' + JSON.stringify(r));
+    eq(r.paymentId, 'pi-stuck-1', 'the SAME payment id is finished, not a new one');
+    eq(payCalls, 1, 'the pay function is called once, to resolve the stuck payment');
+    const done = await db.queryOne(
       "SELECT count(*)::int AS n FROM payouts WHERE order_id = $1 AND kind = 'release' AND status = 'completed'",
       [o.id]
     );
-    eq(row.n, 0, 'no completed payout is created by the retry');
+    eq(done.n, 1, 'exactly one completed payout');
+    const doneRow = await db.queryOne(
+      "SELECT pi_payment_id FROM payouts WHERE order_id = $1 AND kind = 'release' AND status = 'completed'",
+      [o.id]
+    );
+    eq(doneRow.pi_payment_id, 'pi-stuck-1', 'the completed row carries the original payment id');
+    const oldRow = await db.queryOne(
+      "SELECT status, pi_payment_id, idempotency_key FROM payouts WHERE order_id = $1 AND kind = 'release' AND idempotency_key LIKE '%:stale-failed:%'",
+      [o.id]
+    );
+    eq(oldRow.status, 'failed', 'the stale row is marked failed (audit trail)');
+    eq(oldRow.pi_payment_id, 'pi-stuck-1', 'the stale row keeps the Pi id recorded');
   });
 }
 
@@ -664,7 +683,7 @@ async function groupF11() {
       await db.withTx(async (tx) => {
         await tx.query(
           `INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network)
-           VALUES ($1, $2, 'No media item', 100, 105, 'testnet')`,
+           VALUES ($1, $2, 'No media item', 100, 102, 'testnet')`,
           [id, seller.piUid]
         );
       });
