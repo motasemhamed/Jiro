@@ -15,7 +15,8 @@
 'use strict';
 
 const fs = require('fs');
-const SITE = '/home/hatch/workspace/your_files/jiro-payment-deploy/jiro-site';
+const path = require('path');
+const SITE = path.join(__dirname, 'jiro-site'); /* PR #39: test the scratch's own index.html, not the stale deploy copy */
 const HTML_PATH = SITE + '/index.html';
 const DRAFT_KEY = 'jiro_state_v3:sellDraft';
 
@@ -447,10 +448,10 @@ async function main() {
     eq(window.sellDraft, null, 'in-memory draft cleared on sign-out');
   });
 
-  await test('i18n is 892 keys/language (880 + 4 Sync Center keys + 2 Wave 2 keys + 1 Wave 3 key + 4 Wave 5 keys + 1 PR #38 key)', async () => {
+  await test('i18n is 893 keys/language (880 + 4 Sync Center keys + 2 Wave 2 keys + 1 Wave 3 key + 4 Wave 5 keys + 1 PR #38 key + 1 PR #39 key)', async () => {
     const STRINGS = window.STRINGS;
     for (const lang of ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur']) {
-      eq(Object.keys(STRINGS[lang] || {}).length, 892, 'key count in ' + lang);
+      eq(Object.keys(STRINGS[lang] || {}).length, 893, 'key count in ' + lang);
     }
     eq(STRINGS.en.xWaitAttach, 'Please wait a moment — your photos are still being attached.', 'xWaitAttach EN text');
   });
