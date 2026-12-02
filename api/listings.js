@@ -39,7 +39,11 @@ const db = require('./payments/_db.js');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_STR = 200;
 const MAX_TEXT = 5000;
-const MAX_MEDIA_LEN = 3000000;
+/* WAVE 3 (cluster A, D3-01/D4-01): the cap is CHARS server-side but the
+   client allows a 3 MB video — a 3 MiB video is a ~4.19M-char data URL,
+   so the old 3,000,000-char cap 400'd every full-size listing video.
+   4,200,000 is the same value dispute evidence already uses. */
+const MAX_MEDIA_LEN = 4200000;
 const MAX_PHOTOS = 10;
 
 function isUuid(v) {
@@ -79,6 +83,10 @@ function listingRowToFeed(row, photo, priceSig) {
     photoCount: row.photo_count != null ? Number(row.photo_count) : 0,
     status: row.status,
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
+    // WAVE 3 (cluster AB, D8-20): serve the boost so other phones see
+    // it — the column exists (boosted_until) but was never written or
+    // served. The client parses it to a timestamp (serverListingFromRow).
+    boostedUntil: row.boosted_until ? new Date(row.boosted_until).toISOString() : null,
     priceSig: priceSig || null,
     priceSellerUid: String(row.seller_uid),
   };
@@ -161,11 +169,73 @@ async function handlePost(req, res, reqId) {
   const category = cleanStr(body.category, MAX_STR) || null;
   const subcategory = cleanOpt(body.subcategory, MAX_STR);
   const brand = cleanOpt(body.brand, MAX_STR);
-  const grade = cleanOpt(body.grade, 20);
+  const grade = cleanOpt(body.grade, 20) || 'good';
   const country = cleanOpt(body.country, MAX_STR);
   const city = cleanOpt(body.city, MAX_STR);
   const hasVideo = body.hasVideo === true;
   const hasDiagnostic = body.hasDiagnostic === true;
+  // WAVE 3 (D4-03): POST /api/listings enforces the publish rules — the
+  // client gates are not the backstop. Same values as the client sell
+  // form: description + defects non-empty, grade in the set, battery
+  // 1..100 with a charge-cycle count for a used phone/computer, a
+  // diagnostic for any phone/computer, and the 200 Pi unverified-seller
+  // cap. battery/chargeCycles are validate-only (no columns exist — no
+  // migration); description/defects keep the existing truncation.
+  // A missing grade takes the client default ('good', the sell form's
+  // fallback) instead of 400ing: the pre-existing API contract accepts
+  // grade-less publishes, and the form never sends one — a supplied
+  // grade outside the set is still rejected.
+  const GRADES = ['excellent', 'veryGood', 'good', 'acceptable'];
+  if (!description || !defects) {
+    return lib.genericError(res, 400, 'bad_listing', reqId);
+  }
+  if (GRADES.indexOf(grade) < 0) {
+    return lib.genericError(res, 400, 'bad_listing', reqId);
+  }
+  const isDeviceCat = category === 'phones' || category === 'computers';
+  if (isDeviceCat && !diagnosticUrl && !hasDiagnostic) {
+    return lib.genericError(res, 400, 'bad_listing', reqId);
+  }
+  if (isDeviceCat && condition === 'used') {
+    const batt = Number(body.batteryHealth);
+    const cycles = Number(body.chargeCycles);
+    if (!(batt >= 1 && batt <= 100) || !Number.isFinite(cycles) || !(cycles > 0)) {
+      return lib.genericError(res, 400, 'bad_listing', reqId);
+    }
+  }
+  // The cap mirrors sign.js (422 cap_exceeded): pricePi here IS the
+  // seller price, so total + pricePi > 200 is the same test. The admin
+  // is exempt, like at sign time; the seller is me.uid (the 403 above
+  // already proved sellerUid === me.uid).
+  if (!lib.isAdminUsername(me.username) && !(await lib.isVerifiedSeller(me.uid))) {
+    const total = await lib.sellerTotalSales(me.uid);
+    if (lib.round2(total + pricePi) > 200) {
+      return lib.genericError(res, 422, 'cap_exceeded', reqId);
+    }
+  }
+  // WAVE 3 (cluster AB, D8-20): a paid boost is a server write, verified
+  // against the payment. The client sends boostedUntil (ms) + the boost
+  // payment id after a confirmed boost piPay. The boost is only ever
+  // EXTENDED on proof of a completed boost payment for this listing by
+  // this seller — a body without proof (a re-sync from another device,
+  // a stale local copy) leaves the stored value untouched, so ordinary
+  // re-syncs never clear or forge a boost.
+  let boostUntilMs = null;
+  let boostVerified = false;
+  if (body.boostedUntil != null) {
+    const bu = Number(body.boostedUntil);
+    if (Number.isFinite(bu) && bu > Date.now() && bu <= Date.now() + 7 * 24 * 3600 * 1000) {
+      boostUntilMs = bu;
+    }
+  }
+  if (boostUntilMs && typeof body.boostPaymentId === 'string' && body.boostPaymentId) {
+    const prow = await db.queryOne(
+      "SELECT 1 AS ok FROM payments WHERE pi_payment_id = $1 AND payer_uid = $2 AND status = 'completed' AND order_payload ->> 'boost' = 'true' AND order_payload ->> 'listingId' = $3",
+      [body.boostPaymentId.trim(), String(me.uid), uuid]
+    );
+    boostVerified = !!(prow && prow.ok);
+  }
+  const boostedUntilIso = (boostVerified && boostUntilMs) ? new Date(boostUntilMs).toISOString() : null;
   let result;
   try {
     result = await db.withTx(async (tx) => {
@@ -177,17 +247,18 @@ async function handlePost(req, res, reqId) {
         return { error: [403, 'not_a_party'] };
       }
       const row = await tx.queryOne(
-        'INSERT INTO listings (id, seller_uid, title, description, category, subcategory, brand, condition, price_pi, display_price_pi, defects, grade, has_video, has_diagnostic, country, city, status, is_demo, legacy_stub, network, photo_count) ' +
-        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, FALSE, FALSE, $18, $19) ' +
+        'INSERT INTO listings (id, seller_uid, title, description, category, subcategory, brand, condition, price_pi, display_price_pi, defects, grade, has_video, has_diagnostic, country, city, status, is_demo, legacy_stub, network, photo_count, boosted_until) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, FALSE, FALSE, $18, $19, $20) ' +
         'ON CONFLICT (id) DO UPDATE SET seller_uid = EXCLUDED.seller_uid, title = EXCLUDED.title, description = EXCLUDED.description, ' +
         'category = EXCLUDED.category, subcategory = EXCLUDED.subcategory, brand = EXCLUDED.brand, condition = EXCLUDED.condition, ' +
         'price_pi = EXCLUDED.price_pi, display_price_pi = EXCLUDED.display_price_pi, defects = EXCLUDED.defects, grade = EXCLUDED.grade, ' +
         'has_video = EXCLUDED.has_video, has_diagnostic = EXCLUDED.has_diagnostic, country = EXCLUDED.country, city = EXCLUDED.city, ' +
         'legacy_stub = FALSE, photo_count = EXCLUDED.photo_count, ' +
+        "boosted_until = CASE WHEN $21::boolean THEN EXCLUDED.boosted_until ELSE listings.boosted_until END, " +
         "status = CASE WHEN listings.status = 'sold' THEN 'sold' ELSE 'active' END, updated_at = now() " +
         'RETURNING id, status',
         [uuid, String(me.uid), title, description, category, subcategory, brand, condition, pricePi, displayPrice,
-         defects, grade, hasVideo, hasDiagnostic, country, city, 'active', db.network(), photos.length]);
+         defects, grade, hasVideo, hasDiagnostic, country, city, 'active', db.network(), photos.length, boostedUntilIso, boostVerified]);
       await tx.query('DELETE FROM listing_media WHERE listing_id = $1', [uuid]);
       for (const p of photos) {
         await tx.query(
