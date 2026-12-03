@@ -956,11 +956,65 @@ async function sweepStalePayouts(opts) {
   return out;
 }
 
+// PR #48 (DB3-02): sweeper for overdue open disputes. The 72h deadline
+// was display-only: an undecided dispute froze escrow forever and nobody
+// noticed, because nothing on the server ever recorded that the deadline
+// had passed. The decided policy is ESCALATION to the admin — never an
+// auto-decision (no auto-release, no auto-refund, no AI-final call).
+// This sweep marks open disputes past deadline_at as escalated
+// (escalated_at, migration 009) and logs one admin_audit row per dispute
+// (actor 'system', action 'dispute_escalated_overdue', best-effort).
+// Idempotent: the SELECT takes only escalated_at IS NULL rows and the
+// UPDATE re-checks the same guard, so two runs never log the same
+// dispute twice. A missing escalated_at column (migration not applied
+// yet) degrades to { skipped: 1, reason: 'db_error' } — the cron never
+// fails because of it. Returns { checked, escalated, ids, orderIds }.
+async function sweepOverdueDisputes(opts) {
+  const maxRows = (opts && opts.maxRows) || 10;
+  const budgetMs = (opts && opts.budgetMs) || TIME_BUDGET_MS;
+  const deadline = Date.now() + budgetMs;
+  const out = { checked: 0, escalated: 0, ids: [], orderIds: [] };
+  if (!lib.dbEnabled()) return Object.assign(out, { skipped: 1, reason: 'db_disabled' });
+  let rows = [];
+  try {
+    rows = await db.query(
+      "SELECT id, order_id, deadline_at FROM disputes WHERE status = 'open' AND deadline_at < now() AND escalated_at IS NULL ORDER BY deadline_at ASC LIMIT $1",
+      [maxRows]
+    );
+  } catch (_) {
+    return Object.assign(out, { skipped: 1, reason: 'db_error' });
+  }
+  for (const r of rows) {
+    if (Date.now() > deadline - 500) { out.skipped = (out.skipped || 0) + 1; break; }
+    out.checked += 1;
+    try {
+      const done = await db.query(
+        "UPDATE disputes SET escalated_at = now(), updated_at = now() WHERE id = $1 AND status = 'open' AND escalated_at IS NULL RETURNING id",
+        [r.id]
+      );
+      if (done && done.length) {
+        out.escalated += 1;
+        out.ids.push(String(r.id));
+        if (r.order_id) out.orderIds.push(String(r.order_id));
+        await lib.recordAdminAudit({
+          actorUid: 'system', action: 'dispute_escalated_overdue', targetType: 'dispute',
+          targetId: String(r.id), decision: null,
+          detail: { orderId: String(r.order_id || ''), deadlineAt: r.deadline_at ? new Date(r.deadline_at).toISOString() : null },
+        });
+      }
+    } catch (_) {
+      out.failed = (out.failed || 0) + 1;
+    }
+  }
+  return out;
+}
+
 module.exports = {
   executeDbPayout,
   recoverPaidWithoutOrder,
   sweepPaidWithoutOrder,
   sweepStalePayouts,
+  sweepOverdueDisputes,
   ledgerUpsert,
   ledgerGet,
   releaseOrderFromDb,

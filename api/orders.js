@@ -1004,6 +1004,13 @@ function mapDisputeRow(d, evs, isAdmin, withEvidence) {
     description: d.description || '',
     openedByUid: String(d.opened_by_uid),
     deadlineAt: d.deadline_at ? new Date(d.deadline_at).toISOString() : null,
+    // PR #48 (DB3-02): the overdue flag is computed SERVER-side from the
+    // stored deadline_at (never from the client's clock), so a dispute
+    // pulled onto any phone carries its overdue state. escalatedAt is
+    // null until the cron sweep stamps it (migration 009); before the
+    // migration lands the column is undefined and reads as null.
+    overdue: d.status === 'open' && !!d.deadline_at && new Date(d.deadline_at).getTime() < Date.now(),
+    escalatedAt: d.escalated_at ? new Date(d.escalated_at).toISOString() : null,
     createdAt: d.created_at ? new Date(d.created_at).toISOString() : null,
     decision: d.decision || null,
     decisionReleasePi: d.decision_release_pi != null ? lib.round2(Number(d.decision_release_pi)) : null,
