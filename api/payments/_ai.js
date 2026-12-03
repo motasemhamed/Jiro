@@ -206,9 +206,9 @@ async function callGemini(opts) {
     body.generationConfig.responseSchema = opts.jsonSchema;
   }
   const doFetch = function () {
-    return fetch(url + '?key=' + encodeURIComponent(AI_API_KEY), {
+    return fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': AI_API_KEY },
       body: JSON.stringify(body),
     });
   };
