@@ -125,9 +125,9 @@ async function runFrontendSection() {
     }
   });
 
-  await test('(a2) i18n key count is now 904 per language (900 + 4 PR #43 review keys)', async () => {
+  await test('(a2) i18n key count is now 906 per language (900 + 4 PR #43 review keys + 2 PR #47 Blob keys)', async () => {
     for (const lang of LANGS) {
-      eq(Object.keys(w.STRINGS[lang] || {}).length, 904, 'key count in ' + lang);
+      eq(Object.keys(w.STRINGS[lang] || {}).length, 906, 'key count in ' + lang);
     }
   });
 
