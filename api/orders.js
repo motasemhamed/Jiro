@@ -9,6 +9,17 @@
 //     evidence rows + transition to dispute_open + orders.dispute_id all
 //     in one transaction; deadline = now + 72h. Moved here verbatim from
 //     api/disputes.js (Vercel Hobby 12-function consolidation, 2026-11-29).
+//     PR #47 (K4): each evidence item is a legacy base64 data URL or a
+//     Vercel Blob URL in this order's dispute folder (anything else is
+//     400 bad_evidence_ref); summed legacy base64 above 4M chars is 400
+//     evidence_too_large (the platform 413 has no readable message).
+//   action "dispute-upload-token" {orderId, kind, contentType} — buyer
+//     (or admin) of an order with no open dispute yet. Returns a
+//     short-lived Blob client-upload token (30 min) constrained to one
+//     pathname in the order's dispute folder, one content type, and the
+//     per-kind byte cap. The browser PUTs the file directly to Blob;
+//     missing BLOB_READ_WRITE_TOKEN is 500 blob_not_configured.
+//     PR #47 (K4). Rate key 'disputes'.
 //   action "extension-request" {orderId, days, reason} — seller only,
 //     shipped only, days 1-30; one open request per order.
 //   action "extension-decide" {requestId, approve} — buyer only.
@@ -104,6 +115,12 @@
 const lib = require('./payments/_lib.js');
 const db = require('./payments/_db.js');
 const ai = require('./payments/_ai.js');
+// PR #47 (K4): the Blob client token is generated here (local HMAC
+// signing, no network). The browser PUTs the file bytes directly to
+// the Blob control plane with it; the dispute submit then carries tiny
+// Blob URLs instead of base64. Only the token generator is imported —
+// the browser never loads the SDK (the app's CSP forbids it).
+const { generateClientTokenFromReadWriteToken } = require('@vercel/blob/client');
 
 const MAX_TRACKING_LEN = 200;
 const MAX_TRACKING_URL_LEN = 500;
@@ -122,6 +139,54 @@ const DISPUTE_DEADLINE_HOURS = 72;
 // requests do not move the deadline and do not count; 'support_approved'
 // counts the same as 'approved' (both extend the deadline).
 const MAX_APPROVED_EXTENSIONS_PER_ORDER = 2;
+
+// PR #47 (K4): Vercel Blob upload for dispute evidence. The dispute
+// submit used to carry a video (<=3 MB) + 4-6 photos as base64 in ONE
+// JSON body, which can exceed Vercel's 4.5 MB request ceiling — the
+// per-item cap (4.2M chars) never bounded the total. Evidence files
+// now upload directly to Blob (one file per PUT, each within the old
+// per-file caps); the submit carries only Blob URLs. The Blob control
+// plane URL is the one the @vercel/blob 2.x client put() uses
+// (x-api-version 13); the browser replicates that PUT with plain fetch
+// (the app's CSP forbids loading the SDK from a CDN).
+const BLOB_API_URL = 'https://vercel.com/api/blob';
+const BLOB_API_VERSION = '13';
+const BLOB_TOKEN_TTL_MS = 30 * 60 * 1000; // client tokens live 30 min
+const BLOB_MAX_URL_CHARS = 2000;
+// Per-kind byte caps mirror the old 4.2M-char base64 cap (~3.15 MB of
+// bytes): photos/diag are downscaled JPEGs, video is the 3 MB shrunk
+// webm (MediaRecorder on Android records video/webm; mp4 allowed too).
+const BLOB_MAX_BYTES = { photo: 3200000, video: 3145728, device_care: 3200000 };
+const BLOB_ALLOWED_TYPES = {
+  photo: ['image/jpeg'],
+  video: ['video/webm', 'video/mp4'],
+  device_care: ['image/jpeg'],
+};
+const BLOB_EXT = { 'image/jpeg': 'jpg', 'video/webm': 'webm', 'video/mp4': 'mp4' };
+// Total base64 guard for LEGACY submits (old app versions / queued
+// disputes that still carry data URLs): the platform 413 for an
+// oversize body carries no understandable message, so a summed base64
+// above this is refused here with evidence_too_large instead. Blob
+// URLs are tiny and never count toward the total — that is the point.
+const MAX_EVIDENCE_TOTAL_CHARS = 4000000;
+
+// A Blob URL is only accepted as dispute evidence when it lives in
+// this order's dispute folder on a Blob store host — an arbitrary
+// external URL (tracking pixel, huge file, another order's evidence)
+// is never accepted as evidence.
+function isBlobUrl(ref, orderId) {
+  if (typeof ref !== 'string' || ref.length > BLOB_MAX_URL_CHARS) return false;
+  let u;
+  try { u = new URL(ref); } catch (_) { return false; }
+  if (u.protocol !== 'https:') return false;
+  if (!u.hostname.endsWith('.blob.vercel-storage.com')) return false;
+  return u.pathname.indexOf('/disputes/' + orderId + '/') === 0;
+}
+function isEvidenceRef(ref, orderId) {
+  if (typeof ref !== 'string' || !ref) return false;
+  if (ref.indexOf('data:') === 0) return true; // legacy base64
+  return isBlobUrl(ref, orderId);
+}
 
 // F11 extension requests (moved verbatim from api/extensions.js).
 const DAY_MS = 24 * 3600 * 1000;
@@ -366,6 +431,9 @@ async function handlePost(req, res, reqId) {
   if (action === 'open-dispute') {
     return await handleOpenDispute(req, res, reqId);
   }
+  if (action === 'dispute-upload-token') {
+    return await handleDisputeUploadToken(req, res, reqId);
+  }
   if (action === 'extension-request' || action === 'extension-decide' ||
       action === 'extension-escalate' || action === 'extension-support-decide') {
     return await handleExtensionPost(req, res, reqId);
@@ -519,6 +587,81 @@ async function handlePost(req, res, reqId) {
 // codes, validation order and SQL are identical to the standalone files.
 // ---------------------------------------------------------------------------
 
+// PR #47 (K4): issue a short-lived Blob client-upload token for ONE
+// dispute evidence file. The dispute does not exist yet at upload time,
+// so the caller is checked against the ORDER (buyer or admin) and the
+// order must have no open dispute. The token constrains the upload to
+// one pathname in this order's folder, one content type, and the
+// per-kind byte cap; it expires in 30 min. The browser PUTs the file
+// directly to the Blob control plane with this token — no file bytes
+// ever travel through a serverless function (10 s cap, 4.5 MB ceiling).
+// Missing BLOB_READ_WRITE_TOKEN (the Blob store is not created yet) is
+// 500 blob_not_configured — never a silent queue, never a base64
+// fallback. Rate key 'disputes'.
+async function handleDisputeUploadToken(req, res, reqId) {
+  const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!accessToken) {
+    return lib.genericError(res, 401, 'missing_access_token', reqId);
+  }
+  const body = req.body || {};
+  const orderId = typeof body.orderId === 'string' ? body.orderId.trim() : '';
+  const kind = typeof body.kind === 'string' ? body.kind.trim() : '';
+  const contentType = typeof body.contentType === 'string' ? body.contentType.trim().toLowerCase() : '';
+  if (!lib.isValidPiUid(orderId)) {
+    return lib.genericError(res, 400, 'bad_order_id', reqId);
+  }
+  if (kind !== 'photo' && kind !== 'video' && kind !== 'device_care') {
+    return lib.genericError(res, 400, 'bad_evidence_kind', reqId);
+  }
+  if (BLOB_ALLOWED_TYPES[kind].indexOf(contentType) < 0) {
+    return lib.genericError(res, 400, 'bad_content_type', reqId);
+  }
+  const me = await lib.piGetMe(accessToken);
+  if (!me) {
+    return lib.genericError(res, 401, 'invalid_access_token', reqId);
+  }
+  const rwToken = process.env.BLOB_READ_WRITE_TOKEN || '';
+  if (!rwToken) {
+    return lib.genericError(res, 500, 'blob_not_configured', reqId);
+  }
+  const order = await db.queryOne(
+    'SELECT id, server_order_id, buyer_uid, seller_uid, status, network FROM orders WHERE server_order_id = $1',
+    [orderId]);
+  if (!order) return lib.genericError(res, 404, 'order_not_found', reqId);
+  if (order.network !== db.network()) return lib.genericError(res, 422, 'wrong_network', reqId);
+  const isBuyer = order.buyer_uid === me.uid;
+  const isAdmin = lib.isAdminUsername(me.username);
+  if (!isBuyer && !isAdmin) return lib.genericError(res, 403, 'not_a_party', reqId);
+  const existing = await db.queryOne(
+    'SELECT id FROM disputes WHERE order_id = $1 AND status = \'open\'',
+    [order.id]);
+  if (existing) return lib.genericError(res, 409, 'dispute_exists', reqId);
+  const pathname = 'disputes/' + orderId + '/' + kind + '.' + BLOB_EXT[contentType];
+  let token;
+  try {
+    token = await generateClientTokenFromReadWriteToken({
+      token: rwToken,
+      pathname: pathname,
+      allowedContentTypes: BLOB_ALLOWED_TYPES[kind],
+      maximumSizeInBytes: BLOB_MAX_BYTES[kind],
+      validUntil: Date.now() + BLOB_TOKEN_TTL_MS,
+      addRandomSuffix: true,
+    });
+  } catch (err) {
+    try { console.error('blob token error [' + reqId + ']:', String((err && err.message) || err)); } catch (e) {}
+    return lib.genericError(res, 500, 'blob_token_failed', reqId);
+  }
+  return res.status(200).json({
+    ok: true,
+    token: token,
+    pathname: pathname,
+    uploadUrl: BLOB_API_URL + '/?pathname=' + encodeURIComponent(pathname),
+    apiVersion: BLOB_API_VERSION,
+    expiresAt: new Date(Date.now() + BLOB_TOKEN_TTL_MS).toISOString(),
+    requestId: reqId,
+  });
+}
+
 async function handleOpenDispute(req, res, reqId) {
   const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   if (!accessToken) {
@@ -544,15 +687,30 @@ async function handleOpenDispute(req, res, reqId) {
   if (photos.length < MIN_PHOTOS || photos.length > MAX_PHOTOS || !video) {
     return lib.genericError(res, 409, 'missing_dispute_evidence', reqId);
   }
-  for (const p of photos) {
-    if (typeof p !== 'string' || p.length > MAX_EVIDENCE_CHARS) {
+  // PR #47 (K4): each evidence item is either a legacy base64 data URL
+  // (per-item cap as before) or a Vercel Blob URL in this order's
+  // dispute folder (length-capped; anything else is refused). A total
+  // guard covers legacy base64 submits only: the platform 413 for an
+  // oversize body carries no understandable message, so summed base64
+  // above the total is refused here with evidence_too_large instead.
+  // Blob URLs are tiny and never count toward the total — that is the
+  // point of the change.
+  const evidenceRefs = photos.concat([video]).concat(diag ? [diag] : []);
+  let base64Total = 0;
+  for (const r of evidenceRefs) {
+    if (typeof r !== 'string' || !r) {
       return lib.genericError(res, 400, 'evidence_too_large', reqId);
     }
+    if (r.indexOf('data:') === 0) {
+      if (r.length > MAX_EVIDENCE_CHARS) {
+        return lib.genericError(res, 400, 'evidence_too_large', reqId);
+      }
+      base64Total += r.length;
+    } else if (!isBlobUrl(r, orderId)) {
+      return lib.genericError(res, 400, 'bad_evidence_ref', reqId);
+    }
   }
-  if (video.length > MAX_EVIDENCE_CHARS) {
-    return lib.genericError(res, 400, 'evidence_too_large', reqId);
-  }
-  if (diag && diag.length > MAX_EVIDENCE_CHARS) {
+  if (base64Total > MAX_EVIDENCE_TOTAL_CHARS) {
     return lib.genericError(res, 400, 'evidence_too_large', reqId);
   }
   const me = await lib.piGetMe(accessToken);
@@ -1200,7 +1358,7 @@ module.exports = async (req, res) => {
   let rateKey = 'orders';
   if (req.method === 'POST') {
     const a = (req.body || {}).action;
-    if (a === 'open-dispute' || a === 'dispute-decide' || a === 'order-fetch') rateKey = 'disputes';
+    if (a === 'open-dispute' || a === 'dispute-decide' || a === 'order-fetch' || a === 'dispute-upload-token') rateKey = 'disputes';
     else if (a === 'extension-request' || a === 'extension-decide' ||
              a === 'extension-escalate' || a === 'extension-support-decide') rateKey = 'extensions';
     else if (a === 'ai-start' || a === 'ai-status') rateKey = 'ai';
