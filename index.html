@@ -2006,7 +2006,7 @@ function applyLang(code){
    admin room additionally requires the Pi username to be one of the
    app's admin Pi usernames. */
 var obRole = "buyer"; /* first screen entry role: buyer | seller | admin */
-var ADMIN_PI_USERNAMES = ["motasemhamed"]; /* Pi usernames allowed into the admin room (the app owner's Pi account). F7 (M4): UI gate only — the server list (env ADMIN_PI_USERNAMES, _lib.js) is authoritative for admin money actions. */
+var ADMIN_PI_UIDS = ["ffa50fa0-0cff-4e81-8914-d1a2bb8dc6d8"]; /* Pi uids allowed into the admin room (the app owner's Pi account). PR #54 (H-6): UI gate only — the server list (env ADMIN_PI_UIDS, _lib.js) is authoritative for admin money actions. */
 function renderObRoleUI(){
   document.querySelectorAll("#obRoles .rolecard").forEach(function(b){
     var on = b.getAttribute("data-role")===obRole;
@@ -2261,7 +2261,7 @@ document.getElementById("obForm").addEventListener("submit", function(e){
      user's cart, inbox, drafts or verification state. */
   try{ var _pd=JSON.parse(localStorage.getItem(JIRO_STORE_KEY)||"null"); var _pn=_pd&&_pd.profile?_pd.profile.piUsername:null; if(_pn && String(_pn).toLowerCase()!==String(piAuth.username).toLowerCase()) clearPersonalState(); }catch(e){}
   if(obRole==="admin"){
-    if(ADMIN_PI_USERNAMES.indexOf(String(piAuth.username).toLowerCase())<0){ err.textContent=t("zAdminPiOnly"); err.style.display="block"; return; }
+    if(ADMIN_PI_UIDS.indexOf(String(piAuth.uid).toLowerCase())<0){ err.textContent=t("zAdminPiOnly"); err.style.display="block"; return; }
     profile = {name:piAuth.username, piUsername:piAuth.username, role:"admin", language:lang, country:"", governorate:"", interests:[], authMethod:"pi"};
     clearObDraft();
     enterApp("admin");

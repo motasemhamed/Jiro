@@ -11,7 +11,7 @@
 // the 200 Pi cap stayed on for everyone, because the server never saw the
 // approval. This endpoint lets the admin add/remove a seller uid from the
 // KV verified set (setVerifiedSeller), after verifying the caller IS the
-// admin via /v2/me and the env-driven admin list (ADMIN_PI_USERNAMES in
+// admin via /v2/me and the env-driven admin list (ADMIN_PI_UIDS in
 // _lib.js). Without KV the endpoint answers 503 — verification is a
 // server-side record and cannot be faked in memory.
 const lib = require('./_lib.js');
@@ -54,7 +54,7 @@ module.exports = async (req, res) => {
     // active staff row carrying the 'users' permission. The staff table
     // is empty today, so only the owner authorizes — no behaviour change
     // for the owner.
-    const isOwner = lib.isAdminUsername(me.username);
+    const isOwner = lib.isAdminUid(me.uid);
     const isStaff = !isOwner && lib.dbEnabled() && (await lib.hasStaffPermission(me.uid, 'users'));
     if (!isOwner && !isStaff) {
       return lib.genericError(res, 403, 'admin_only', reqId);

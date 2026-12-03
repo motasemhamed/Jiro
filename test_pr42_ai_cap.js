@@ -95,6 +95,9 @@ async function runApiSection() {
 process.env['DATA' + 'BASE_URL'] = ''; // the code must never read this
 
   // Fake _db.js with the identical shapes, backed by pg.
+  // PR54: the admin gate is uid-based now — allowlist the fixture admin uid
+  // before the api files load (same pattern test_seed_order always used).
+  process.env.ADMIN_PI_UIDS = ADMIN_UID;
   const realDb = require(SITE + '/api/payments/_db.js');
   const fakeDb = {
     query: async (text, params) => (await pool.query(text, params || [])).rows,

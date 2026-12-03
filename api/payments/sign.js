@@ -78,7 +78,7 @@ module.exports = async (req, res) => {
     // wire-up exists every seller is treated as unverified, which is
     // the safe default on Testnet).
     if (kind === 'listing') {
-      const isAdmin = lib.isAdminUsername(me.username);
+      const isAdmin = lib.isAdminUid(me.uid);
       const verified = isAdmin || (await lib.isVerifiedSeller(me.uid));
       if (!verified) {
         const total = await lib.sellerTotalSales(me.uid);

@@ -50,7 +50,7 @@
 //       (3 days) -> buyer approval extends ship_deadline_at by
 //       EXACTLY 3 days
 //  B. Frontend (real index.html booted in jsdom, fetch mocked):
-//     - i18n: 892 keys per language (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key), identical
+//     - i18n: 911 keys per language (live count as of PR #50), identical
 //       key sets in all 10 languages, the 5 new keys present everywhere
 //     - the admin A2U tab shows the seed section (title + hint +
 //       button); clicking the button posts {action:'seed-test-order'}
@@ -112,7 +112,7 @@ const REAL_LISTING = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const TOKENS = {
   // Usernames are seed-specific (buyer-seed, …) — the shared throwaway
   // DB also holds other harnesses' users, and pi_username is UNIQUE.
-  // The admin username 'admin-seed' is added to ADMIN_PI_USERNAMES
+  // The admin uid ADMIN_UID is added to ADMIN_PI_UIDS
   // (set below, before _lib.js loads) so the admin gate still applies.
   'token-buyer': { uid: BUYER, username: 'buyer-seed' },
   'token-seller': { uid: SELLER, username: 'seller-seed' },
@@ -156,9 +156,9 @@ async function runApiSection() {
   const pool = new Pool({ connectionString: TEST_URL });
   process.env.DATABASE_URL = TEST_URL;
   process.env.APP_NETWORK = 'testnet';
-  // The seed harness's admin username (see TOKENS above) must pass the
+  // The seed harness's admin uid (see TOKENS above) must pass the
   // admin gate; _lib.js reads this list once at load time.
-  process.env.ADMIN_PI_USERNAMES = 'motasemhamed,admin-seed';
+  process.env.ADMIN_PI_UIDS = ADMIN_UID;
   // Presence-only dummies: no Pi call ever happens on a test path, and
   // piGetPayment is stubbed to throw — these values are never used.
   process.env.PI_API_KEY = process.env.PI_API_KEY || 'test-api-key';
@@ -654,13 +654,16 @@ async function runFrontendSection() {
   window.piAccessToken = 'token-admin';
   window.lang = 'en';
 
-  await test('UI: i18n — 892 keys per language, identical sets, 5 seed keys everywhere', async () => {
+  await test('UI: i18n — 911 keys per language, identical sets, 5 seed keys everywhere', async () => {
     const langs = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const sets = {};
     for (const l of langs) {
       const keys = Object.keys(window.STRINGS[l] || {});
       sets[l] = keys;
-      eq(keys.length, 892, 'key count ' + l + ' (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key)');
+      // PR54: 892 was the count before the PR #41–#50 key additions (last i18n
+      // change was PR #50, +3); the live count is 911 — verified by the
+      // pr48/pr49/pr50/pr54 suites. The per-key breakdown is not re-derived.
+      eq(keys.length, 911, 'key count ' + l + ' (live count as of PR #50)');
     }
     const base = sets.en.slice().sort().join('|');
     for (const l of langs) {

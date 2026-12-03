@@ -32,7 +32,7 @@ completion must run on a server with the Server API Key.
   kind: `release` | `refund` | `partial_seller` | `partial_buyer` | `a2u`.
   Performs the real App-to-User transfer with the official `pi-backend`
   package (create → submit → complete). Authorised for the admin
-  (motasemhamed) or for the buyer of the verified original U2A payment;
+  (the owner Pi uid) or for the buyer of the verified original U2A payment;
   the amount can never exceed that original payment. One A2U at a time
   (serialised); idempotent per kind+orderId — a retry resumes the stored
   payment instead of creating a second one.
@@ -293,10 +293,10 @@ console checklist item `process_transaction` flips to true.
   changes), F3 145/145, F4 76/76, F5 167/167 still pass.
 
 ## F7 (instinct audit 2026-11-28, verified 2026-11-28)
-- **H2:** new `POST /api/payments/admin` (verify-seller/unverify-seller) — the admin's verification approval now also writes the seller uid into the KV verified set, after verifying the caller is the admin via /v2/me + env ADMIN_PI_USERNAMES. The frontend approval handler calls it (uid from the request, else a listing the seller owns). Without a uid the server call is skipped and the admin is told. Cross-device verification requests still need Plan B (C4).
+- **H2:** new `POST /api/payments/admin` (verify-seller/unverify-seller) — the admin's verification approval now also writes the seller uid into the KV verified set, after verifying the caller is the admin via /v2/me + env ADMIN_PI_UIDS. The frontend approval handler calls it (uid from the request, else a listing the seller owns). Without a uid the server call is skipped and the admin is told. Cross-device verification requests still need Plan B (C4).
 - **H3:** an admin session never auto-enters from a restore — loadState refuses admin profiles and forces a fresh Pi.authenticate after every reload.
 - **H4:** orderIsBuyer/orderIsSeller/listingIsMine compare by Pi uid first, display name only as the legacy fallback.
-- **M4:** ADMIN_PI_USERNAMES from the env var (comma-separated, default motasemhamed), case-insensitive isAdminUsername(); the frontend list stays as the UI gate only. Set ADMIN_PI_USERNAMES in Vercel (project jiro-site) to change the admin list without a deploy.
+- **M4 (PR #54 / H-6):** ADMIN_PI_UIDS from the env var (comma-separated 36-char UUIDs, default the owner uid), case-insensitive isAdminUid(); the frontend list stays as the UI gate only. Set ADMIN_PI_UIDS in Vercel (project jiro-site) to change the admin list without a deploy.
 - **M5:** saveState quota fallback strips EVERY data: URL in the blob (recursive) and surfaces a total failure (toast zSaveFailed + console.error + _saveFailed flag) instead of silent loss.
 - **M6:** saveState serializes first and skips the other-tab reload when the state is dirty (unsaved changes win; the other tab reloads via the storage event).
 - **M7:** resumeIncompletePayment matches the stuck payment by Pi metadata (lib.matchIncompletePayment); a non-matching resumed payment is recorded under ITS OWN key and never returned as this call's result.
