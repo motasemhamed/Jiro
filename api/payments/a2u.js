@@ -86,7 +86,7 @@ module.exports = async (req, res) => {
     if (!me) {
       return lib.genericError(res, 401, 'invalid_access_token', reqId);
     }
-    isAdmin = lib.isAdminUsername(me.username);
+    isAdmin = lib.isAdminUid(me.uid);
     if (!isAdmin) return lib.genericError(res, 403, 'admin_only', reqId);
 
     const uid = body.uid;

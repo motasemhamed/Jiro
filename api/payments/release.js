@@ -16,7 +16,7 @@
 //
 // Authorisation (F4):
 //   - kind "a2u" (direct payout, e.g. the 5 Testnet wallets): admin only.
-//   - release/refund/partial_*: the admin (Pi username motasemhamed), OR the
+//   - release/refund/partial_*: the admin (Pi uid, env ADMIN_PI_UIDS), OR the
 //     buyer of the original completed U2A payment (verified against Pi's own
 //     record). A seller can never release their own escrow (they are neither
 //     admin nor the buyer of the original payment).
@@ -48,7 +48,7 @@
 // and records a non-matching resumed payment under ITS OWN key — it is
 // returned as this call's result only when the metadata matches. The old
 // arr[0] + 'a2u:a2u:' dead key is gone. Admin check now uses
-// lib.isAdminUsername (env ADMIN_PI_USERNAMES). Errors carry requestId.
+// lib.isAdminUid (env ADMIN_PI_UIDS). Errors carry requestId.
 //
 // F8 (2026-11-28): the stepped A2U endpoint (api/payments/a2u.js) is now
 // the primary A2U path — the frontend drives create -> submit -> complete
@@ -181,7 +181,7 @@ module.exports = async (req, res) => {
     if (!me) {
       return lib.genericError(res, 401, 'invalid_access_token', reqId);
     }
-    isAdmin = lib.isAdminUsername(me.username);
+    isAdmin = lib.isAdminUid(me.uid);
 
     // 2) Authorisation + amount binding + recipient resolution (F4).
     // A refund / buyer-partial always goes back to the original payer: the

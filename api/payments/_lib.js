@@ -54,7 +54,7 @@
 // - CSP is enforced by the meta tag in index.html + vercel.json.
 //
 // F7 (instinct audit 2026-11-28, verified 2026-11-28):
-// - M4: ADMIN_PI_USERNAMES from env (isAdminUsername), fallback owner.
+// - H-6 (PR #54): ADMIN_PI_UIDS from env (isAdminUid), fallback owner uid.
 // - H8-shipping: expectedOrderTotal enforces method vs shipping charge.
 // - M1/L4: request ids (newRequestId, genericError reqId + X-Request-Id).
 // - M7: matchIncompletePayment / incompletePaymentKey for the stuck
@@ -67,16 +67,6 @@
 //   (create/submit/complete), a 5-row batch 15, plus step retries.
 const crypto = require('crypto');
 const PI_API_BASE = 'https://api.minepi.com/v2';
-// F7 (M4): the admin list comes from the env var ADMIN_PI_USERNAMES
-// (comma-separated, e.g. "motasemhamed,other-admin") and falls back to
-// the owner when the var is absent, so nothing breaks. The frontend
-// keeps its own copy as the UI gate only — this server list is
-// authoritative for every money-moving admin check.
-const ADMIN_PI_USERNAMES = (process.env.ADMIN_PI_USERNAMES || 'motasemhamed').split(',').map(function (s) { return s.trim().toLowerCase(); }).filter(function (s) { return !!s; });
-function isAdminUsername(username) {
-  if (!username) return false;
-  return ADMIN_PI_USERNAMES.indexOf(String(username).trim().toLowerCase()) >= 0;
-}
 const APP_SLUG = 'jiro-gzyr';
 
 // Seeded (demo) listing catalog: id -> [pricePi, sellerName]. Extracted from
@@ -92,6 +82,20 @@ const BUNDLE_RATE = 0.05; // 5% off a seller's items when buying 2+ from them
 const BOOST_PRICE_PI = 2.5; // flat boost fee (F1): no commission, no shipping
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function isValidPiUid(u) { return typeof u === 'string' && UUID_RE.test(u.trim()); }
+
+// PR #54 (H-6): admin rights are keyed on the caller's Pi uid (immutable),
+// never on the Pi username (usernames can change). The list comes from the
+// env var ADMIN_PI_UIDS (comma-separated 36-char UUIDs) and falls back to
+// the owner's uid when the var is absent, so nothing breaks. A malformed
+// entry is ignored — never granted, never fails open. The frontend keeps
+// its own copy as the UI gate only — this server list is authoritative for
+// every money-moving admin check.
+const OWNER_PI_UID = 'ffa50fa0-0cff-4e81-8914-d1a2bb8dc6d8';
+const ADMIN_PI_UIDS = (process.env.ADMIN_PI_UIDS || OWNER_PI_UID).split(',').map(function (s) { return s.trim().toLowerCase(); }).filter(function (s) { return isValidPiUid(s); });
+function isAdminUid(uid) {
+  if (!uid) return false;
+  return ADMIN_PI_UIDS.indexOf(String(uid).trim().toLowerCase()) >= 0;
+}
 
 // Plan B seed (live purchase test, 2026-11-29): the canonical test
 // marker is the 'test-seed:' prefix on an order's pi_payment_id
@@ -1110,8 +1114,8 @@ async function dbSetVerification(uid, approved, decidedByUid) {
   return true;
 }
 
-// C16 (staff permissions, DB only): the owner (ADMIN_PI_USERNAMES) always
-// passes via isAdminUsername in the caller; anyone else needs an active
+// C16 (staff permissions, DB only): the owner (ADMIN_PI_UIDS) always
+// passes via isAdminUid in the caller; anyone else needs an active
 // staff row carrying the named permission. Without a DB there are no staff
 // rows, so only the owner authorizes.
 async function hasStaffPermission(uid, permission) {
@@ -2016,7 +2020,7 @@ async function recordAdminAudit(fields) {
 
 module.exports = {
   PI_API_BASE,
-  ADMIN_PI_USERNAMES,
+  ADMIN_PI_UIDS,
   APP_SLUG,
   SEED_CATALOG,
   COUPONS,
@@ -2053,7 +2057,7 @@ module.exports = {
   resumeIncompletePayment,
   genericError,
   newRequestId,
-  isAdminUsername,
+  isAdminUid,
   incompletePaymentMeta,
   matchIncompletePayment,
   incompletePaymentKey,
