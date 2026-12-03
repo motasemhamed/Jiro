@@ -909,6 +909,8 @@ var lang = detectLanguage();
 var profile = null; /* {name, piUsername, language, country, governorate, interests[]} */
 var piAuth = null; /* {username, uid, sdk, serverVerified} — set by Pi.authenticate (SDK only), cleared on sign out */
 var view = {name:"home"};
+/* PR #51 (D5): in-app navigation history — back buttons return to the previous view instead of always going home. */
+var navHistory=[];
 var orders = []; var nextOrderId = 1;
 var disputes = []; var nextDisputeId = 1;
 var dispFormState = {}; /* per-order dispute form: {open, reason, ev} — survives the 30s orders re-render so an open form and its typed text are never wiped */
@@ -2203,7 +2205,7 @@ function signOut(){
     if(profile.role==="admin" && adminSessionStart){ attendance.push({staffId:0, loginAt:adminSessionStart, logoutAt:Date.now()}); adminSessionStart=null; }
   }
   var _outUid=piAuth && piAuth.uid;
-  profile=null; piAuth=null; piAccessToken=null; view={name:"home"};
+  profile=null; piAuth=null; piAccessToken=null; view={name:"home"}; navHistory=[];
   clearPersonalState(); saveState(); /* M14: the next user on this device starts with an empty cart, inbox and drafts */
   /* WAVE 5 (D8-13): the signed-out user's queued jobs leave with them —
      otherwise the dot keeps its old state and the next sign-in can read
@@ -2292,11 +2294,26 @@ function renderNav(){
     nav.appendChild(b);
   });
 }
-function setView(v){
+function sameView(a,b){
+  if(!a || !b) return false;
+  return a.name===b.name && a.id===b.id && a.listingId===b.listingId && a.seller===b.seller && a.sellerUid===b.sellerUid;
+}
+function goBack(){
+  var prev=navHistory.pop();
+  if(prev) setView(prev, {fromBack:true});
+  else setView({name:"home"});
+}
+function setView(v, opts){
   if(monitorTimer){ clearInterval(monitorTimer); monitorTimer=null; }
   /* jiro-2 mounts each view fresh: product checkout state and chat selection reset per visit */
   if(v.name==="product"){ prodState={shipping:appShippingFor(null,"shipping"), tax:0, insFee:0, phases:[], paying:false, paid:false, payError:""}; }
   if(v.name==="chat" && !v.listingId) chatState.listingId=null;
+  if(!opts || !opts.fromBack){
+    if(view && !sameView(view, v)){
+      navHistory.push({name:view.name, id:view.id, listingId:view.listingId, seller:view.seller, sellerUid:view.sellerUid});
+      if(navHistory.length>50) navHistory.shift();
+    }
+  }
   view=v; renderNav(); renderSidebar(); renderView(); window.scrollTo(0,0);
 }
 document.getElementById("logoHome").addEventListener("click", function(){ if(profile) setView({name:"home"}); });
@@ -2489,7 +2506,7 @@ function renderProduct(m, id){
   });
   var _cpRem=m.querySelector("#prod-coupon-remove");
   if(_cpRem) _cpRem.addEventListener("click", function(){ prodState.coupon=null; renderProduct(m, l.id); });
-  m.querySelector("#p-back").addEventListener("click", function(){ setView({name:"home"}); });
+  m.querySelector("#p-back").addEventListener("click", function(){ goBack(); });
   m.querySelector("#p-chat").addEventListener("click", function(){ setView({name:"chat", listingId:l.id}); });
   var _payBtn=m.querySelector("#p-pay"); if(_payBtn) _payBtn.addEventListener("click", function(){ payForListing(m, l); });
 }
@@ -4825,7 +4842,7 @@ function renderChat(m, initialListingId){
     m.innerHTML="<div class=\"narrow\"><h1 class=\"viewtitle\">"+esc(t("chat"))+"</h1>"
       + "<p class=\"emptybox\">"+esc(t("xChatListingGone"))+"</p>"
       + "<button type=\"button\" class=\"backbtn\" id=\"chat-gone-back\">← "+esc(t("back"))+"</button></div>";
-    m.querySelector("#chat-gone-back").addEventListener("click", function(){ chatState.listingId=null; setView({name:"home"}); });
+    m.querySelector("#chat-gone-back").addEventListener("click", function(){ chatState.listingId=null; goBack(); });
     return;
   }
   /* WAVE 5 (D6-06): the "as seller" side belongs to the listing's seller
@@ -7229,7 +7246,7 @@ function renderShop(m, sellerName, sellerUid){
     + "</div>";
   m.innerHTML=h;
   wireCardActions(m); refreshCardActions(m);
-  m.querySelector("#shop-back").addEventListener("click", function(){ setView({name:"home"}); });
+  m.querySelector("#shop-back").addEventListener("click", function(){ goBack(); });
   m.querySelectorAll("[data-open]").forEach(function(b){ b.addEventListener("click", function(){ setView({name:"product", id:Number(b.getAttribute("data-open"))}); }); });
   var blk=m.querySelector("#shop-block");
   if(blk) blk.addEventListener("click", function(){
