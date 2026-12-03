@@ -2155,7 +2155,7 @@ function clearPersonalState(){
      or verification state. The marketplace record (listings, orders,
      disputes, staff, log) is shared and stays. */
   cartItems={}; wishlistIds=[]; savedIds=[]; compareIds=[]; historyIds=[]; cartCoupon=null;
-  notifs=[]; messagesByListing={}; drafts=[]; myVerification={status:"none"};
+  notifs=[]; messagesByListing={}; drafts=[]; myVerification={status:"none"}; verifyQueue=[]; verifiedUsers={}; /* PR #46 (X5-02): the verification queue must not survive sign-out — it could be re-pushed under the next user's uid */
   clearSellDraft(); /* M14: the in-progress listing draft is per-user too */
   blockedSellers=[]; savedSearches=[];
   wishlistPriceWatch={}; savePriceWatch(); /* WAVE 5 (D8-17): the price-watch baseline is per-user, like the wishlist itself */
@@ -3300,7 +3300,7 @@ function syncPersonalSlice(collection, key){
     if(collection === "qa"){ var q = (typeof qaByListing !== "undefined" && qaByListing[key]) ? qaByListing[key] : []; return { listingId: key, qa: stripDataUrls(JSON.parse(JSON.stringify(q))) }; }
     if(collection === "listingViews") return { views: (typeof listingViews !== "undefined" ? listingViews : {}) || {} };
     if(collection === "settings") return { settingsState: settingsState || {}, appSettings: appSettings || {}, lang: lang, themeMode: themeMode };
-    if(collection === "verification") return { myVerification: myVerification || {}, verifyQueue: verifyQueue || [], verifiedUsers: verifiedUsers || [] };
+    if(collection === "verification") return stripDataUrls(JSON.parse(JSON.stringify({ myVerification: myVerification || {}, verifyQueue: verifyQueue || [], verifiedUsers: verifiedUsers || [] }))); /* PR #46 (X5-01): ID photos + selfies never leave the device — the shared store gets metadata only, like every other collection. Deep copy first: stripDataUrls nulls data: URLs in place, and must never touch the live queue. */
     if(collection === "blockedSellers") return { ids: (blockedSellers || []).slice() };
     if(collection === "sellDraft"){ var d = null; try{ d = JSON.parse(localStorage.getItem(syncSellDraftKey()) || "null"); }catch(e){} return { draft: d ? stripDataUrls(d) : null }; }
   }catch(e){ return null; }
@@ -3684,8 +3684,31 @@ function syncApplyOne(collection, key, payload){
     }
     if(collection === "verification"){
       if(payload){
-        if(payload.myVerification) myVerification = payload.myVerification;
-        if(payload.verifyQueue) verifyQueue = payload.verifyQueue;
+        if(payload.myVerification) myVerification = stripDataUrls(JSON.parse(JSON.stringify(payload.myVerification)));
+        if(payload.verifyQueue){
+          /* PR #46 (X5-01): the server copy never carries ID photos /
+             selfies (the push slice strips them), so an incoming row
+             must never clobber the photos still on this device — the
+             admin reviews them from the local queue (the queue is
+             local-device by design, F7). Merge by id: incoming
+             metadata wins, local media survives when the incoming
+             entry has none. Any data: URL that arrives from the server
+             (a pre-fix row) is stripped on the spot and the clean slice
+             is pushed back, so the shared store is scrubbed too. */
+          var _vqRaw = JSON.parse(JSON.stringify(payload.verifyQueue));
+          var _hadLegacyMedia = JSON.stringify(_vqRaw).indexOf("data:") !== -1;
+          var _vq = stripDataUrls(_vqRaw);
+          var _localById = {};
+          (verifyQueue || []).forEach(function(v){ if(v && v.id != null) _localById[v.id] = v; });
+          verifyQueue = _vq.map(function(v){
+            var l = v && v.id != null ? _localById[v.id] : null;
+            if(l){ if(!v.idPhoto && l.idPhoto) v.idPhoto = l.idPhoto; if(!v.selfie && l.selfie) v.selfie = l.selfie; }
+            return v;
+          });
+          if(_hadLegacyMedia){
+            try{ var _clean = syncPersonalSlice("verification", "main"); if(_clean) syncEnqueue({ kind: "personal", collection: "verification", key: key, payload: _clean, updatedAt: Date.now() }); }catch(e){}
+          }
+        }
         if(payload.verifiedUsers) verifiedUsers = payload.verifiedUsers;
       }
       return true;
