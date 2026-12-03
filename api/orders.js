@@ -116,6 +116,12 @@ const MAX_EVIDENCE_CHARS = 4200000;
 const MIN_PHOTOS = 4;
 const MAX_PHOTOS = 6;
 const DISPUTE_DEADLINE_HOURS = 72;
+// PR #45 (M7): cap on APPROVED extensions per order. Each approval
+// pushes the ship deadline by up to 30 days, so without a cap a seller
+// could extend forever by being rejected and re-requesting. Rejected
+// requests do not move the deadline and do not count; 'support_approved'
+// counts the same as 'approved' (both extend the deadline).
+const MAX_APPROVED_EXTENSIONS_PER_ORDER = 2;
 
 // F11 extension requests (moved verbatim from api/extensions.js).
 const DAY_MS = 24 * 3600 * 1000;
@@ -206,6 +212,19 @@ async function handleGet(req, res, reqId) {
       return lib.genericError(res, 401, 'invalid_access_token', reqId);
     }
     return await handleDisputeDetail(req, res, reqId, me);
+  }
+  // PR #45 (L3): GET /api/orders?audit=1 — the admin audit log
+  // (see handleAuditList). Admin-only.
+  if (q.audit === '1' || q.audit === 1) {
+    const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!accessToken) {
+      return lib.genericError(res, 401, 'missing_access_token', reqId);
+    }
+    const me = await lib.piGetMe(accessToken);
+    if (!me) {
+      return lib.genericError(res, 401, 'invalid_access_token', reqId);
+    }
+    return await handleAuditList(req, res, reqId, me);
   }
   // GET /api/orders — the caller's orders (buyer OR seller), latest
   // first, cap 50. READ ONLY: moves no money and changes no state.
@@ -661,6 +680,14 @@ async function handleExtensionRequest(req, res, reqId, me) {
       'SELECT id FROM extension_requests WHERE order_id = $1 AND status IN (\'pending\', \'escalated\')',
       [order.id]);
     if (open) return { error: [409, 'extension_open_exists'] };
+    // PR #45 (M7): count cap on APPROVED extensions, enforced inside
+    // the tx (after the open-request check, before the INSERT).
+    const approvedCount = await tx.queryOne(
+      'SELECT count(*)::int AS n FROM extension_requests WHERE order_id = $1 AND status IN (\'approved\', \'support_approved\')',
+      [order.id]);
+    if (approvedCount && Number(approvedCount.n || 0) >= MAX_APPROVED_EXTENSIONS_PER_ORDER) {
+      return { error: [409, 'extension_limit_reached'] };
+    }
     const inserted = await tx.queryOne(
       'INSERT INTO extension_requests (order_id, requested_by_uid, buyer_uid, requested_days, reason, status) ' +
       'VALUES ($1, $2, $3, $4, $5, \'pending\') RETURNING id, requested_days, reason, status, created_at',
@@ -874,6 +901,36 @@ async function handleDisputeList(req, res, reqId, me) {
   });
 }
 
+// PR #45 (L3): admin audit read — GET /api/orders?audit=1. Admin-only,
+// latest first, cap 50 (mirrors the disputes-list pattern). Answers 500
+// audit_not_configured when the admin_audit table is missing
+// (migration 007 not applied yet) — the same shape as PR #43's
+// review_not_configured. The client need not show it in this PR.
+async function handleAuditList(req, res, reqId, me) {
+  if (!lib.isAdminUsername(me.username)) {
+    return lib.genericError(res, 403, 'not_admin', reqId);
+  }
+  let rows;
+  try {
+    rows = await db.query(
+      'SELECT id, actor_uid, action, target_type, target_id, decision, detail, created_at FROM admin_audit ORDER BY created_at DESC LIMIT 50'
+    );
+  } catch (_) {
+    return lib.genericError(res, 500, 'audit_not_configured', reqId);
+  }
+  const out = rows.map((r) => ({
+    id: r.id,
+    actorUid: r.actor_uid,
+    action: r.action,
+    targetType: r.target_type,
+    targetId: r.target_id,
+    decision: r.decision,
+    detail: r.detail || {},
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : null,
+  }));
+  return res.status(200).json({ ok: true, audit: out, requestId: reqId });
+}
+
 // PR #44 (K5): per-dispute detail read — GET /api/orders?dispute=<uuid>.
 // The list no longer carries evidence bytes, so the admin (or a party)
 // fetches ONE dispute's full evidence here, on demand, when judging it.
@@ -1009,6 +1066,15 @@ async function handleDisputeDecide(req, res, reqId) {
   });
   if (decided.error) {
     return lib.genericError(res, decided.error[0], decided.error[1], reqId);
+  }
+  // PR #45 (L3): log fresh decisions only — an idempotent replay
+  // (alreadyRecorded) must not write a second row for the same decision.
+  if (!decided.alreadyRecorded) {
+    await lib.recordAdminAudit({
+      actorUid: me.uid, action: 'dispute_decide', targetType: 'dispute',
+      targetId: disputeId, decision: decided.decision,
+      detail: { releasePi: decided.releasePi, refundPi: decided.refundPi },
+    });
   }
   return res.status(200).json({
     ok: true, requestId: reqId, disputeId: disputeId, decision: decided.decision,

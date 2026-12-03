@@ -171,6 +171,17 @@ async function handleReviewAction(req, res, reqId, me, approve) {
     'UPDATE listings SET review_status = $1, reviewed_by_uid = $2, reviewed_at = now(), review_reason = $3, updated_at = now() ' +
     'WHERE id = $4 RETURNING id, status, review_status',
     [target, String(me.uid), reason, uuid]);
+  // PR #45 (L3): log real review changes only — an idempotent
+  // re-approve/re-reject (row.review_status already equals the target)
+  // must not write a second row for the same decision.
+  if (row.review_status !== target) {
+    await lib.recordAdminAudit({
+      actorUid: me.uid,
+      action: approve ? 'listing_review_approve' : 'listing_review_reject',
+      targetType: 'listing', targetId: uuid, decision: target,
+      detail: { reason: reason },
+    });
+  }
   return res.status(200).json({
     ok: true,
     id: uuid,

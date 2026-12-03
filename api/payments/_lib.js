@@ -1889,6 +1889,32 @@ function genericError(res, status, code, reqId) {
   return res.status(status).json({ error: code, requestId: id });
 }
 
+// PR #45 (L3): admin audit log — one row per admin decision (dispute
+// decide, listing review approve/reject, insurance approve&pay).
+// Best-effort by design: writes to admin_audit (migration 007) when the
+// DB is enabled and returns true; returns false — NEVER throws — when
+// the DB is off or the table is missing (migration not yet applied), so
+// a decision is never blocked by the audit write. Callers log only real
+// state changes (a fresh decision / a review flip), never idempotent
+// replays, so one decision is one row.
+async function recordAdminAudit(fields) {
+  if (!dbEnabled()) return false;
+  try {
+    await dbm().query(
+      'INSERT INTO admin_audit (actor_uid, action, target_type, target_id, decision, detail) VALUES ($1, $2, $3, $4, $5, $6::jsonb)',
+      [
+        String((fields && fields.actorUid) || ''),
+        String((fields && fields.action) || ''),
+        (fields && fields.targetType) ? String(fields.targetType) : null,
+        (fields && fields.targetId) ? String(fields.targetId) : null,
+        (fields && fields.decision) ? String(fields.decision) : null,
+        JSON.stringify((fields && fields.detail) || {}),
+      ]
+    );
+    return true;
+  } catch (_) { return false; }
+}
+
 module.exports = {
   PI_API_BASE,
   ADMIN_PI_USERNAMES,
@@ -1975,4 +2001,5 @@ module.exports = {
   dbSetVerification, dbLoadOrderForPayout, dbSellerShareForOrder,
   dbOrderSellerUid, listingIsSold,
   isTestPaymentId, isTestOrder, TEST_SEED_PREFIX,
+  recordAdminAudit,
 };

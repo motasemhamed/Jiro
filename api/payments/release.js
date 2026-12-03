@@ -334,6 +334,18 @@ module.exports = async (req, res) => {
     // confirmation/refund is refused the same way ('released'/'refunded'
     // are terminal). gateRec is still used below for the toStatus pick.
     if (!lib.dbEnabled() && gateRec) {
+      // PR #45 (H4): this gate checked refunded/confirmed/early-release
+      // but never disputes. A record that says dispute_open refuses
+      // every money move with the same 422 the DB path returns — except
+      // insurance, which IS the admin's dispute/cover decision.
+      // Honest caveat: disputes are DB-only (handleOpenDispute uses
+      // db.withTx unconditionally), so on the non-DB path no writer sets
+      // this status today — the KV record's status is only ever
+      // 'approved'/'completed'. The guard is correct-by-construction and
+      // becomes live for any record that does carry dispute_open.
+      if (kind !== 'insurance' && gateRec.status === 'dispute_open') {
+        return lib.genericError(res, 422, 'dispute_open', reqId);
+      }
       const lid = listingId ? lib.listingIdNorm(listingId) : '';
       const confirmedListings = gateRec.confirmedListings || {};
       const refundedListings = gateRec.refundedListings || {};
@@ -531,6 +543,18 @@ module.exports = async (req, res) => {
       await lib.setReleaseEntry(key, { state: 'done', paymentId, txid, result });
       return result;
     });
+
+    // PR #45 (L3): an insurance approve&pay is an admin decision — log
+    // it (best-effort; a missing admin_audit table never fails a payout
+    // that already moved). On the non-DB path recordAdminAudit returns
+    // false silently — there is no audit table without the DB.
+    if (kind === 'insurance') {
+      await lib.recordAdminAudit({
+        actorUid: me.uid, action: 'insurance_pay', targetType: 'order',
+        targetId: serverOrderId || origPaymentId, decision: 'approved',
+        detail: { amount: amount, paymentId: payout && payout.paymentId },
+      });
+    }
 
     // F10 (C2): record the outcome on the server order record so the
     // gate above can refuse a later refund/release for it. Best-effort:
