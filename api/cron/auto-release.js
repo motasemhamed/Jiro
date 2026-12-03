@@ -107,6 +107,19 @@ async function handler(req, res) {
       paidSwept = { checked: 0, order_created: 0, refunded: 0, already: 0, failed: 0, skipped: 1, reason: 'sweeper_error' };
     }
   }
+  // PR #46 (DB3-15): stale-'processing' payout sweeper — fail orphaned
+  // attempts (no Pi ids, older than STALE_PROCESSING_MINUTES) so the
+  // ledger stops counting them and a retry can proceed. Only when
+  // budget remains; a sweep failure never fails the run.
+  let staleSwept = null;
+  const _remaining2 = TIME_BUDGET_MS - (Date.now() - started);
+  if (_remaining2 > 2500) {
+    try {
+      staleSwept = await releaseDb.sweepStalePayouts({ maxRows: 10, budgetMs: _remaining2 - 1500 });
+    } catch (e) {
+      staleSwept = { checked: 0, swept: 0, ids: [], payments: [], skipped: 1, reason: 'sweeper_error' };
+    }
+  }
   return res.status(200).json({
     ok: true,
     network,
@@ -116,6 +129,7 @@ async function handler(req, res) {
     stoppedEarly,
     aiSwept,
     paidSwept,
+    staleSwept,
     ms: Date.now() - started,
     results,
   });
