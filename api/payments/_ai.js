@@ -148,6 +148,34 @@ function mediaPart(ref) {
   return { inlineData: { mimeType: p.mime, data: p.b64 } };
 }
 
+// PR #47 (K4): dispute evidence now lives in Vercel Blob as https URLs
+// instead of base64 data URLs. A Blob URL is fetched here (bounded:
+// 5 s, 4.5 MB of bytes) and sent inline exactly like a legacy data
+// URL; a fetch failure, a non-OK answer, or an oversize file returns
+// null, so the item is skipped with a limitation note — the same
+// graceful degradation an unreadable data URL gets today. Listing
+// media and receipt evidence are still base64 and take the mediaPart
+// path below.
+async function mediaPartAsync(ref) {
+  if (typeof ref === 'string' && /^https?:\/\//i.test(ref)) {
+    let res;
+    try {
+      res = await lib.withTimeout(fetch(ref), 5000, 'blob-evidence');
+    } catch (e) { return null; }
+    if (!res || !res.ok) return null;
+    let buf;
+    try { buf = Buffer.from(await res.arrayBuffer()); } catch (e) { return null; }
+    if (!buf.length || buf.length > 4500000) return null;
+    const ct = (res.headers && res.headers.get ? String(res.headers.get('content-type') || '') : '').split(';')[0].trim();
+    const mime = ct ||
+      (/\.mp4(\?|$)/i.test(ref) ? 'video/mp4' :
+       /\.webm(\?|$)/i.test(ref) ? 'video/webm' :
+       /\.png(\?|$)/i.test(ref) ? 'image/png' : 'image/jpeg');
+    return { inlineData: { mimeType: mime, data: buf.toString('base64') } };
+  }
+  return mediaPart(ref);
+}
+
 function isVideoRef(ref) {
   const p = parseDataUrl(ref);
   return !!p && p.mime.indexOf('video/') === 0;
@@ -719,14 +747,14 @@ async function advanceAiRun(opts) {
     if (step === 'analyze_seller') {
       const parts = [{ text: buildSellerPrompt(ev, lang) }];
       const limitations = [];
-      ev.listingMedia.forEach(function (m, i) {
+      for (const m of ev.listingMedia) {
         const n = ev.listingMedia.filter(function (x) { return x.kind === m.kind; }).indexOf(m) + 1;
         const ref = m.kind === 'photo' ? 'listing_photo_' + n : m.kind === 'video' ? 'listing_video' : 'listing_diag';
-        const part = mediaPart(m.storage_ref);
-        if (!part) { limitations.push(ref + ': unreadable or too large, skipped'); return; }
+        const part = await mediaPartAsync(m.storage_ref);
+        if (!part) { limitations.push(ref + ': unreadable or too large, skipped'); continue; }
         parts.push({ text: '--- ' + ref + ' ---' });
         parts.push(part);
-      });
+      }
       const out = await callGemini({
         model: run.model, systemText: systemEvidence(lang),
         parts: parts, jsonSchema: analyzeSchema(lang),
@@ -747,7 +775,7 @@ async function advanceAiRun(opts) {
     if (step === 'analyze_buyer') {
       const parts = [{ text: buildBuyerPrompt(ev, lang) }];
       const limitations = [];
-      ev.disputeEvidence.concat(ev.receiptEvidence).forEach(function (m) {
+      for (const m of ev.disputeEvidence.concat(ev.receiptEvidence)) {
         const inDispute = ev.disputeEvidence.indexOf(m) >= 0;
         const arr = inDispute ? ev.disputeEvidence : ev.receiptEvidence;
         const n = arr.filter(function (x) { return x.kind === m.kind; }).indexOf(m) + 1;
@@ -755,11 +783,11 @@ async function advanceAiRun(opts) {
         const ref = m.kind === 'photo' ? prefix + '_photo_' + n
           : m.kind === 'video' ? prefix + '_video'
           : prefix + '_diag';
-        const part = mediaPart(m.storage_ref);
-        if (!part) { limitations.push(ref + ': unreadable or too large, skipped'); return; }
+        const part = await mediaPartAsync(m.storage_ref);
+        if (!part) { limitations.push(ref + ': unreadable or too large, skipped'); continue; }
         parts.push({ text: '--- ' + ref + ' ---' });
         parts.push(part);
-      });
+      }
       const out = await callGemini({
         model: run.model, systemText: systemEvidence(lang),
         parts: parts, jsonSchema: analyzeSchema(lang),
@@ -793,12 +821,12 @@ async function advanceAiRun(opts) {
       const dg = ev.listingMedia.filter(function (m) { return m.kind === 'diagnostic'; })[0] ||
         ev.disputeEvidence.filter(function (m) { return m.kind === 'device_care'; })[0];
       if (dg) picks.push({ ref: 'diag', storage: dg.storage_ref });
-      picks.slice(0, MAX_IMAGES_PER_CALL).forEach(function (p) {
-        const part = mediaPart(p.storage);
-        if (!part) return;
+      for (const p of picks.slice(0, MAX_IMAGES_PER_CALL)) {
+        const part = await mediaPartAsync(p.storage);
+        if (!part) continue;
         parts.push({ text: '--- ' + p.ref + ' ---' });
         parts.push(part);
-      });
+      }
       const out = await callGemini({
         model: run.model, systemText: systemEvidence(lang),
         parts: parts, jsonSchema: compareSchema(lang),
@@ -990,4 +1018,5 @@ module.exports = {
   _validAnalysis: validAnalysis,
   _validComparison: validComparison,
   _parseDataUrl: parseDataUrl,
+  _mediaPartAsync: mediaPartAsync,
 };
