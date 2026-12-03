@@ -192,165 +192,167 @@ async function handleReviewAction(req, res, reqId, me, approve) {
 }
 
 async function handlePost(req, res, reqId) {
-  const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-  if (!accessToken) {
-    return lib.genericError(res, 401, 'missing_access_token', reqId);
-  }
-  const body = req.body || {};
-  const uuid = typeof body.uuid === 'string' ? body.uuid.trim() : '';
-  if (!isUuid(uuid)) {
-    return lib.genericError(res, 400, 'bad_listing_id', reqId);
-  }
-  const me = await lib.piGetMe(accessToken);
-  if (!me) {
-    return lib.genericError(res, 401, 'invalid_access_token', reqId);
-  }
-  // PR #43: admin review actions live in this file (no new endpoint —
-  // Vercel is at the 12-function cap). They run before the publish
-  // validation below: an approve/reject carries only {action, uuid,
-  // reason?} and must never be judged as a publish body.
-  if (body.action === 'review-approve' || body.action === 'review-reject') {
-    return handleReviewAction(req, res, reqId, me, body.action === 'review-approve');
-  }
-  // Sync Center (PR #33): listing removal syncs too. The owner's outbox
-  // replays a remove when the publish could not reach the server. Only the
-  // listing's own seller may remove it; the feed only serves status='active',
-  // so a removed listing disappears for every other phone. A remove carries
-  // only {uuid, remove:true} — no title, price or media — so it must run
-  // BEFORE the publish validation below, or every remove would 400.
-  if (body.remove === true) {
-    const row = await db.queryOne('SELECT seller_uid FROM listings WHERE id = $1', [uuid]);
-    if (!row) {
-      return lib.genericError(res, 404, 'listing_not_found', reqId);
+  let result;
+  let uuid;
+  let photos;
+  try {
+    const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!accessToken) {
+      return lib.genericError(res, 401, 'missing_access_token', reqId);
     }
-    if (String(row.seller_uid) !== String(me.uid)) {
-      return lib.genericError(res, 403, 'not_a_party', reqId);
+    const body = req.body || {};
+    uuid = typeof body.uuid === 'string' ? body.uuid.trim() : '';
+    if (!isUuid(uuid)) {
+      return lib.genericError(res, 400, 'bad_listing_id', reqId);
     }
-    await db.query("UPDATE listings SET status = 'removed', updated_at = now() WHERE id = $1", [uuid]);
-    return res.status(200).json({ ok: true, id: uuid, status: 'removed', requestId: reqId });
-  }
-  const title = cleanStr(body.title, MAX_STR);
-  const pricePi = lib.round2(Number(body.pricePi));
-  if (!title || !(pricePi > 0) || pricePi > 10000) {
-    return lib.genericError(res, 400, 'bad_listing', reqId);
-  }
-  const condition = body.condition === 'new' ? 'new' : 'used';
-  const photos = Array.isArray(body.photos) ? body.photos : [];
-  if (photos.length > MAX_PHOTOS) {
-    return lib.genericError(res, 400, 'too_many_photos', reqId);
-  }
-  for (const p of photos) {
-    if (typeof p !== 'string' || p.length > MAX_MEDIA_LEN) {
-      return lib.genericError(res, 400, 'bad_photo', reqId);
+    const me = await lib.piGetMe(accessToken);
+    if (!me) {
+      return lib.genericError(res, 401, 'invalid_access_token', reqId);
     }
-  }
-  const videoUrl = typeof body.videoUrl === 'string' && body.videoUrl ? body.videoUrl : null;
-  const diagnosticUrl = typeof body.diagnosticUrl === 'string' && body.diagnosticUrl ? body.diagnosticUrl : null;
-  if ((videoUrl && videoUrl.length > MAX_MEDIA_LEN) || (diagnosticUrl && diagnosticUrl.length > MAX_MEDIA_LEN)) {
-    return lib.genericError(res, 400, 'bad_media', reqId);
-  }
-  // F11: a publish needs at least 1 photo AND 1 video (10-15s, enforced
-  // in the browser at attach time). The DEFERRABLE listing_media gate at
-  // COMMIT is the backstop; this explicit pre-check answers 409 early.
-  if (photos.length < 1 || !videoUrl) {
-    return lib.genericError(res, 409, 'missing_listing_media', reqId);
-  }
-  const sellerUid = typeof body.sellerUid === 'string' ? body.sellerUid.trim() : '';
-  if (sellerUid !== String(me.uid)) {
-    return lib.genericError(res, 403, 'not_a_party', reqId);
-  }
-  const displayPrice = lib.round2(pricePi * 1.02);
-  const description = cleanStr(body.description, MAX_TEXT);
-  const defects = cleanStr(body.defects, MAX_TEXT);
-  const category = cleanStr(body.category, MAX_STR) || null;
-  const subcategory = cleanOpt(body.subcategory, MAX_STR);
-  const brand = cleanOpt(body.brand, MAX_STR);
-  const grade = cleanOpt(body.grade, 20) || 'good';
-  const country = cleanOpt(body.country, MAX_STR);
-  const city = cleanOpt(body.city, MAX_STR);
-  const hasVideo = body.hasVideo === true;
-  const hasDiagnostic = body.hasDiagnostic === true;
-  // WAVE 3 (D4-03): POST /api/listings enforces the publish rules — the
-  // client gates are not the backstop. Same values as the client sell
-  // form: description + defects non-empty, grade in the set, battery
-  // 1..100 with a charge-cycle count for a used phone/computer, a
-  // diagnostic for any phone/computer, and the 200 Pi unverified-seller
-  // cap. battery/chargeCycles are validate-only (no columns exist — no
-  // migration); description/defects keep the existing truncation.
-  // A missing grade takes the client default ('good', the sell form's
-  // fallback) instead of 400ing: the pre-existing API contract accepts
-  // grade-less publishes, and the form never sends one — a supplied
-  // grade outside the set is still rejected.
-  const GRADES = ['excellent', 'veryGood', 'good', 'acceptable'];
-  if (!description || !defects) {
-    return lib.genericError(res, 400, 'bad_listing', reqId);
-  }
-  if (GRADES.indexOf(grade) < 0) {
-    return lib.genericError(res, 400, 'bad_listing', reqId);
-  }
-  const isDeviceCat = category === 'phones' || category === 'computers';
-  if (isDeviceCat && !diagnosticUrl && !hasDiagnostic) {
-    return lib.genericError(res, 400, 'bad_listing', reqId);
-  }
-  if (isDeviceCat && condition === 'used') {
-    const batt = Number(body.batteryHealth);
-    const cycles = Number(body.chargeCycles);
-    if (!(batt >= 1 && batt <= 100) || !Number.isFinite(cycles) || !(cycles > 0)) {
+    // PR #43: admin review actions live in this file (no new endpoint —
+    // Vercel is at the 12-function cap). They run before the publish
+    // validation below: an approve/reject carries only {action, uuid,
+    // reason?} and must never be judged as a publish body.
+    if (body.action === 'review-approve' || body.action === 'review-reject') {
+      return handleReviewAction(req, res, reqId, me, body.action === 'review-approve');
+    }
+    // Sync Center (PR #33): listing removal syncs too. The owner's outbox
+    // replays a remove when the publish could not reach the server. Only the
+    // listing's own seller may remove it; the feed only serves status='active',
+    // so a removed listing disappears for every other phone. A remove carries
+    // only {uuid, remove:true} — no title, price or media — so it must run
+    // BEFORE the publish validation below, or every remove would 400.
+    if (body.remove === true) {
+      const row = await db.queryOne('SELECT seller_uid FROM listings WHERE id = $1', [uuid]);
+      if (!row) {
+        return lib.genericError(res, 404, 'listing_not_found', reqId);
+      }
+      if (String(row.seller_uid) !== String(me.uid)) {
+        return lib.genericError(res, 403, 'not_a_party', reqId);
+      }
+      await db.query("UPDATE listings SET status = 'removed', updated_at = now() WHERE id = $1", [uuid]);
+      return res.status(200).json({ ok: true, id: uuid, status: 'removed', requestId: reqId });
+    }
+    const title = cleanStr(body.title, MAX_STR);
+    const pricePi = lib.round2(Number(body.pricePi));
+    if (!title || !(pricePi > 0) || pricePi > 10000) {
       return lib.genericError(res, 400, 'bad_listing', reqId);
     }
-  }
-  // The cap mirrors sign.js (422 cap_exceeded): pricePi here IS the
-  // seller price, so total + pricePi > 200 is the same test. The admin
-  // is exempt, like at sign time; the seller is me.uid (the 403 above
-  // already proved sellerUid === me.uid).
-  if (!lib.isAdminUsername(me.username) && !(await lib.isVerifiedSeller(me.uid))) {
-    const total = await lib.sellerTotalSales(me.uid);
-    if (lib.round2(total + pricePi) > 200) {
-      return lib.genericError(res, 422, 'cap_exceeded', reqId);
+    const condition = body.condition === 'new' ? 'new' : 'used';
+    photos = Array.isArray(body.photos) ? body.photos : [];
+    if (photos.length > MAX_PHOTOS) {
+      return lib.genericError(res, 400, 'too_many_photos', reqId);
     }
-  }
-  // WAVE 3 (cluster AB, D8-20): a paid boost is a server write, verified
-  // against the payment. The client sends boostedUntil (ms) + the boost
-  // payment id after a confirmed boost piPay. The boost is only ever
-  // EXTENDED on proof of a completed boost payment for this listing by
-  // this seller — a body without proof (a re-sync from another device,
-  // a stale local copy) leaves the stored value untouched, so ordinary
-  // re-syncs never clear or forge a boost.
-  let boostUntilMs = null;
-  let boostVerified = false;
-  if (body.boostedUntil != null) {
-    const bu = Number(body.boostedUntil);
-    if (Number.isFinite(bu) && bu > Date.now() && bu <= Date.now() + 7 * 24 * 3600 * 1000) {
-      boostUntilMs = bu;
+    for (const p of photos) {
+      if (typeof p !== 'string' || p.length > MAX_MEDIA_LEN) {
+        return lib.genericError(res, 400, 'bad_photo', reqId);
+      }
     }
-  }
-  if (boostUntilMs && typeof body.boostPaymentId === 'string' && body.boostPaymentId) {
-    const prow = await db.queryOne(
-      "SELECT 1 AS ok FROM payments WHERE pi_payment_id = $1 AND payer_uid = $2 AND status = 'completed' AND order_payload ->> 'boost' = 'true' AND order_payload ->> 'listingId' = $3",
-      [body.boostPaymentId.trim(), String(me.uid), uuid]
-    );
-    boostVerified = !!(prow && prow.ok);
-  }
-  const boostedUntilIso = (boostVerified && boostUntilMs) ? new Date(boostUntilMs).toISOString() : null;
-  // PR #43: the review state on publish. A NEW listing is pending
-  // (hidden until an admin approves it). A re-publish of an already
-  // APPROVED listing keeps it approved — routine re-syncs must never
-  // hide a live listing; a re-publish of a pending/rejected listing
-  // puts it back in the queue (pending) and clears the old reviewer.
-  // When migration 006 is not applied yet the columns are omitted
-  // entirely (old SQL, old behaviour).
-  const reviewOn = await reviewEnabled();
-  const reviewCols = reviewOn ? ', review_status, reviewed_by_uid, reviewed_at, review_reason' : '';
-  const reviewVals = reviewOn ? ', $22, $23, $24, $25' : '';
-  const reviewSet = reviewOn ?
-    ", review_status = CASE WHEN listings.review_status = 'approved' THEN 'approved' ELSE 'pending' END" +
-    ", reviewed_by_uid = CASE WHEN listings.review_status = 'approved' THEN listings.reviewed_by_uid ELSE NULL END" +
-    ", reviewed_at = CASE WHEN listings.review_status = 'approved' THEN listings.reviewed_at ELSE NULL END" +
-    ", review_reason = CASE WHEN listings.review_status = 'approved' THEN listings.review_reason ELSE NULL END" : '';
-  const reviewReturning = reviewOn ? ', review_status' : '';
-  const reviewParams = reviewOn ? ['pending', null, null, null] : [];
-  let result;
-  try {
+    const videoUrl = typeof body.videoUrl === 'string' && body.videoUrl ? body.videoUrl : null;
+    const diagnosticUrl = typeof body.diagnosticUrl === 'string' && body.diagnosticUrl ? body.diagnosticUrl : null;
+    if ((videoUrl && videoUrl.length > MAX_MEDIA_LEN) || (diagnosticUrl && diagnosticUrl.length > MAX_MEDIA_LEN)) {
+      return lib.genericError(res, 400, 'bad_media', reqId);
+    }
+    // F11: a publish needs at least 1 photo AND 1 video (10-15s, enforced
+    // in the browser at attach time). The DEFERRABLE listing_media gate at
+    // COMMIT is the backstop; this explicit pre-check answers 409 early.
+    if (photos.length < 1 || !videoUrl) {
+      return lib.genericError(res, 409, 'missing_listing_media', reqId);
+    }
+    const sellerUid = typeof body.sellerUid === 'string' ? body.sellerUid.trim() : '';
+    if (sellerUid !== String(me.uid)) {
+      return lib.genericError(res, 403, 'not_a_party', reqId);
+    }
+    const displayPrice = lib.round2(pricePi * 1.02);
+    const description = cleanStr(body.description, MAX_TEXT);
+    const defects = cleanStr(body.defects, MAX_TEXT);
+    const category = cleanStr(body.category, MAX_STR) || null;
+    const subcategory = cleanOpt(body.subcategory, MAX_STR);
+    const brand = cleanOpt(body.brand, MAX_STR);
+    const grade = cleanOpt(body.grade, 20) || 'good';
+    const country = cleanOpt(body.country, MAX_STR);
+    const city = cleanOpt(body.city, MAX_STR);
+    const hasVideo = body.hasVideo === true;
+    const hasDiagnostic = body.hasDiagnostic === true;
+    // WAVE 3 (D4-03): POST /api/listings enforces the publish rules — the
+    // client gates are not the backstop. Same values as the client sell
+    // form: description + defects non-empty, grade in the set, battery
+    // 1..100 with a charge-cycle count for a used phone/computer, a
+    // diagnostic for any phone/computer, and the 200 Pi unverified-seller
+    // cap. battery/chargeCycles are validate-only (no columns exist — no
+    // migration); description/defects keep the existing truncation.
+    // A missing grade takes the client default ('good', the sell form's
+    // fallback) instead of 400ing: the pre-existing API contract accepts
+    // grade-less publishes, and the form never sends one — a supplied
+    // grade outside the set is still rejected.
+    const GRADES = ['excellent', 'veryGood', 'good', 'acceptable'];
+    if (!description || !defects) {
+      return lib.genericError(res, 400, 'bad_listing', reqId);
+    }
+    if (GRADES.indexOf(grade) < 0) {
+      return lib.genericError(res, 400, 'bad_listing', reqId);
+    }
+    const isDeviceCat = category === 'phones' || category === 'computers';
+    if (isDeviceCat && !diagnosticUrl && !hasDiagnostic) {
+      return lib.genericError(res, 400, 'bad_listing', reqId);
+    }
+    if (isDeviceCat && condition === 'used') {
+      const batt = Number(body.batteryHealth);
+      const cycles = Number(body.chargeCycles);
+      if (!(batt >= 1 && batt <= 100) || !Number.isFinite(cycles) || !(cycles > 0)) {
+        return lib.genericError(res, 400, 'bad_listing', reqId);
+      }
+    }
+    // The cap mirrors sign.js (422 cap_exceeded): pricePi here IS the
+    // seller price, so total + pricePi > 200 is the same test. The admin
+    // is exempt, like at sign time; the seller is me.uid (the 403 above
+    // already proved sellerUid === me.uid).
+    if (!lib.isAdminUsername(me.username) && !(await lib.isVerifiedSeller(me.uid))) {
+      const total = await lib.sellerTotalSales(me.uid);
+      if (lib.round2(total + pricePi) > 200) {
+        return lib.genericError(res, 422, 'cap_exceeded', reqId);
+      }
+    }
+    // WAVE 3 (cluster AB, D8-20): a paid boost is a server write, verified
+    // against the payment. The client sends boostedUntil (ms) + the boost
+    // payment id after a confirmed boost piPay. The boost is only ever
+    // EXTENDED on proof of a completed boost payment for this listing by
+    // this seller — a body without proof (a re-sync from another device,
+    // a stale local copy) leaves the stored value untouched, so ordinary
+    // re-syncs never clear or forge a boost.
+    let boostUntilMs = null;
+    let boostVerified = false;
+    if (body.boostedUntil != null) {
+      const bu = Number(body.boostedUntil);
+      if (Number.isFinite(bu) && bu > Date.now() && bu <= Date.now() + 7 * 24 * 3600 * 1000) {
+        boostUntilMs = bu;
+      }
+    }
+    if (boostUntilMs && typeof body.boostPaymentId === 'string' && body.boostPaymentId) {
+      const prow = await db.queryOne(
+        "SELECT 1 AS ok FROM payments WHERE pi_payment_id = $1 AND payer_uid = $2 AND status = 'completed' AND order_payload ->> 'boost' = 'true' AND order_payload ->> 'listingId' = $3",
+        [body.boostPaymentId.trim(), String(me.uid), uuid]
+      );
+      boostVerified = !!(prow && prow.ok);
+    }
+    const boostedUntilIso = (boostVerified && boostUntilMs) ? new Date(boostUntilMs).toISOString() : null;
+    // PR #43: the review state on publish. A NEW listing is pending
+    // (hidden until an admin approves it). A re-publish of an already
+    // APPROVED listing keeps it approved — routine re-syncs must never
+    // hide a live listing; a re-publish of a pending/rejected listing
+    // puts it back in the queue (pending) and clears the old reviewer.
+    // When migration 006 is not applied yet the columns are omitted
+    // entirely (old SQL, old behaviour).
+    const reviewOn = await reviewEnabled();
+    const reviewCols = reviewOn ? ', review_status, reviewed_by_uid, reviewed_at, review_reason' : '';
+    const reviewVals = reviewOn ? ', $22, $23, $24, $25' : '';
+    const reviewSet = reviewOn ?
+      ", review_status = CASE WHEN listings.review_status = 'approved' THEN 'approved' ELSE 'pending' END" +
+      ", reviewed_by_uid = CASE WHEN listings.review_status = 'approved' THEN listings.reviewed_by_uid ELSE NULL END" +
+      ", reviewed_at = CASE WHEN listings.review_status = 'approved' THEN listings.reviewed_at ELSE NULL END" +
+      ", review_reason = CASE WHEN listings.review_status = 'approved' THEN listings.review_reason ELSE NULL END" : '';
+    const reviewReturning = reviewOn ? ', review_status' : '';
+    const reviewParams = reviewOn ? ['pending', null, null, null] : [];
     result = await db.withTx(async (tx) => {
       await lib.dbUpsertUser(me.uid, me.username || null);
       const existing = await tx.queryOne(
@@ -562,16 +564,16 @@ module.exports = async (req, res) => {
   if (await lib.checkRateLimit(req, res, 'listings')) return;
   try {
     if (req.method === 'POST') {
-      return handlePost(req, res, reqId);
+      return await handlePost(req, res, reqId);
     }
     if (req.method === 'GET') {
       const q = req.query || {};
       // PR #43: the admin review queue (and the seller's own listings)
       // are query actions on this file — no new endpoint.
-      if (q.action === 'review-queue') return handleReviewQueue(req, res, reqId);
-      if (q.mine === '1') return handleGetMine(req, res, reqId);
-      if (q.id) return handleGetOne(req, res, reqId);
-      return handleGetFeed(req, res, reqId);
+      if (q.action === 'review-queue') return await handleReviewQueue(req, res, reqId);
+      if (q.mine === '1') return await handleGetMine(req, res, reqId);
+      if (q.id) return await handleGetOne(req, res, reqId);
+      return await handleGetFeed(req, res, reqId);
     }
     return lib.genericError(res, 405, 'method_not_allowed', reqId);
   } catch (err) {

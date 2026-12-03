@@ -355,13 +355,13 @@ module.exports = async (req, res) => {
   if (await lib.checkRateLimit(req, res, 'ratings')) return;
   try {
     if (req.method === 'POST') {
-      return handlePost(req, res, reqId);
+      return await handlePost(req, res, reqId);
     }
     if (req.method === 'GET') {
       const q = req.query || {};
-      if (q.orderId) return handleGetOrderState(req, res, reqId);
-      if (q.listingId) return handleGetListingReviews(req, res, reqId);
-      if (q.uid) return handleGetProfile(req, res, reqId);
+      if (q.orderId) return await handleGetOrderState(req, res, reqId);
+      if (q.listingId) return await handleGetListingReviews(req, res, reqId);
+      if (q.uid) return await handleGetProfile(req, res, reqId);
       return lib.genericError(res, 400, 'bad_request', reqId);
     }
     return lib.genericError(res, 405, 'method_not_allowed', reqId);
