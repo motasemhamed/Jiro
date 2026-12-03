@@ -174,6 +174,9 @@ async function runApiSection() {
   // assertions can run; idempotent.
   await pool.query(fs.readFileSync(MIGRATION_007, 'utf-8'));
 
+  // PR54: the admin gate is uid-based now — allowlist the fixture admin uid
+  // before the api files load (same pattern test_seed_order always used).
+  process.env.ADMIN_PI_UIDS = ADMIN45;
   const realDb = require(path.join(SITE, 'api', 'payments', '_db.js'));
   const fakeDb = {
     query: async (text, params) => (await pool.query(text, params || [])).rows,

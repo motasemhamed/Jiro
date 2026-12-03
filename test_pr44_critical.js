@@ -311,6 +311,9 @@ async function runApiSection() {
   process.env.APP_WALLET_SEED = process.env.APP_WALLET_SEED || ('S' + 'A'.repeat(55));
   process.env.AI_API_KEY = 'AIza-test-dummy-key-for-harness-only';
 
+  // PR54: the admin gate is uid-based now — allowlist the fixture admin uid
+  // before the api files load (same pattern test_seed_order always used).
+  process.env.ADMIN_PI_UIDS = ADMIN44;
   const realDb = require(path.join(SITE, 'api', 'payments', '_db.js'));
   const fakeDb = {
     query: async (text, params) => (await pool.query(text, params || [])).rows,

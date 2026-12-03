@@ -228,6 +228,9 @@ async function runApiSection() {
   };
   const dbPath = require.resolve(SITE + '/api/payments/_db.js');
   require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: fakeDb };
+  // PR54: the admin gate is uid-based now — allowlist the fixture admin uid
+  // before the api files load (same pattern test_seed_order always used).
+  process.env.ADMIN_PI_UIDS = ADMIN_UID;
   const lib = require(SITE + '/api/payments/_lib.js');
   lib.piGetMe = async (token) => TOKENS[token] || null;
   const orders = require(SITE + '/api/orders.js');
