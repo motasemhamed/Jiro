@@ -920,7 +920,7 @@ async function runFrontendSection() {
   const aiPosts = (action) => fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === action);
 
   // ---- merged i18n --------------------------------------------------------
-  await test('UI: merged i18n is 907 keys/language with all 26 xAi keys', async () => {
+  await test('UI: merged i18n is 908 keys/language with all 26 xAi keys', async () => {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const KEYS = ['xAiCompare', 'xAiCompareHint', 'xAiComparing', 'xAiReadyTitle',
@@ -942,7 +942,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 907, 'merged count is 907 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key + 1 PR #39 photo-attach-failed key + 7 PR #41 paid-without-order/confirm keys + 4 PR #43 review keys + 2 PR #47 Blob keys + 1 PR #48 overdue key)');
+    eq(uniq[0], 908, 'merged count is 908 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key + 1 PR #39 photo-attach-failed key + 7 PR #41 paid-without-order/confirm keys + 4 PR #43 review keys + 2 PR #47 Blob keys + 1 PR #48 overdue key + 1 PR #49 deliver-no-tracking key)');
   });
 
   // ---- admin disputes view --------------------------------------------------

@@ -98,7 +98,10 @@
 //     seller or an admin. The state machine sets delivered_at and
 //     release_at (delivery + 5 days); the buyer confirm and the cron
 //     release can then run. The seller taps this when the carrier's app
-//     shows delivered.
+//     shows delivered. PR #49 (H7): the row must already carry carrier +
+//     tracking (recorded at ship) — without them the state machine
+//     raises missing_tracking (migration 010), so the 5-day timer can
+//     never start on an order with zero shipping proof.
 //   action "pickup-delivered": escrow_paid -> delivered, PICKUP only
 //     (migration 002, 2026-12-01). Caller must be the order's BUYER or
 //     an admin — never the seller. A pickup order has no carrier/tracking
@@ -483,8 +486,8 @@ async function handlePost(req, res, reqId) {
   try {
     result = await db.withTx(async (tx) => {
       const order = await tx.queryOne(
-        'SELECT id, server_order_id, buyer_uid, seller_uid, status, network ' +
-        'FROM orders WHERE server_order_id = $1',
+        'SELECT id, server_order_id, buyer_uid, seller_uid, status, network, ' +
+        'tracking_carrier, tracking_number FROM orders WHERE server_order_id = $1',
         [orderId]);
       if (!order) return { error: [404, 'order_not_found'] };
       if (order.network !== db.network()) return { error: [422, 'wrong_network'] };
@@ -532,6 +535,17 @@ async function handlePost(req, res, reqId) {
           'SELECT status, delivered_at, release_at FROM orders WHERE id = $1',
           [order.id]);
         return { status: status, row: after };
+      }
+      // PR #49 (H7): the deliver mark starts the 5-day inspection window
+      // (release_at = delivery + 5 days), so it must never land on an
+      // order with no carrier + tracking recorded. The ship step writes
+      // them, but this is the check that the row actually HAS them —
+      // a legacy shipped-without-tracking row is refused here (and by
+      // transition_order itself, migration 010) instead of starting
+      // the timer with zero shipping proof. Same 400 missing_tracking
+      // code as the ship step, so the client treats it uniformly.
+      if (!order.tracking_carrier || !order.tracking_number) {
+        return { error: [400, 'missing_tracking'] };
       }
       const status = await db.transitionOrder(tx, {
         orderId: order.id,
