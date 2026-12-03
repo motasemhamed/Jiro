@@ -10,7 +10,7 @@
 //        connect (the upload PUT), and nothing else new.
 //      - xBlobUploadFailed + xBlobNotConfigured exist in all 10 languages
 //        (EN+AR authored, the other 8 machine-translated — flagged for
-//        his review); total i18n keys are 908/language (904 + 2 PR #47 + 1 PR #48 + 1 PR #49).
+//        his review); total i18n keys are 911/language (904 + 2 PR #47 + 1 PR #48 + 1 PR #49 + 3 PR #50).
 //      - blobUploadDisputeEvidence exists and PUTs to the Blob control
 //        plane with x-api-version, Bearer client token, x-access public
 //        and x-add-random-suffix; the dispute submit uploads photos,
@@ -51,7 +51,7 @@
 //        the PUT carries the SDK's headers; a blob_not_configured token
 //        failure rejects with that code (never a silent queue); a
 //        non-data-URL input rejects immediately.
-//      - window.STRINGS is 908 keys/language with both new keys + 1 PR #48 key + 1 PR #49 key.
+//      - window.STRINGS is 911 keys/language with both new keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys.
 //
 // The suite touches only its own rows (fixed pr47 UUIDs) and deletes
 // them in `finally`. It NEVER reads DATABASE_URL. All paths are
@@ -694,7 +694,7 @@ async function runClientSection() {
     }
   });
 
-  await test('(d4) window.STRINGS is 908 keys/language with both new keys + 1 PR #48 key + 1 PR #49 key', async () => {
+  await test('(d4) window.STRINGS is 911 keys/language with both new keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys', async () => {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const counts = {};
@@ -707,7 +707,7 @@ async function runClientSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 908, 'merged count is 908 (904 + 2 PR #47 keys + 1 PR #48 key + 1 PR #49 key)');
+    eq(uniq[0], 911, 'merged count is 911 (904 + 2 PR #47 keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys)');
   });
 }
 

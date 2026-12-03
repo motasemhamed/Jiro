@@ -28,7 +28,7 @@
 //     tracking is recorded locally (deliveryProof or the server row's
 //     trackingCarrier/trackingNumber), with a named toast
 //     xDeliverNoTracking × 10 languages (en+ar authored, other 8
-//     machine-translated, for his review); total keys 908/language.
+//     machine-translated, for his review); total keys 911/language after PR #50.
 //   - UNCHANGED: tracking URL stays optional (no carrier registry
 //     exists, so "required where the carrier has one" is not
 //     determinable); release still requires ONLY buyer receive or the
@@ -660,7 +660,7 @@ async function runFrontendSection() {
     eq(o.status, 'escrow_paid', 'order 503 stays escrow_paid');
   });
 
-  await test('(c4) window.STRINGS is 908 keys/language with xDeliverNoTracking translated', async () => {
+  await test('(c4) window.STRINGS is 911 keys/language with xDeliverNoTracking translated', async () => {
     const STRINGS = w.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const counts = {};
@@ -672,7 +672,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 908, 'merged count is 908 (907 + 1 PR #49 key)');
+    eq(uniq[0], 911, 'merged count is 911 (907 + 1 PR #49 key + 3 PR #50 keys)');
     eq(STRINGS.en.xDeliverNoTracking, 'No tracking recorded for this order — ship it with the carrier name and tracking number first.', 'en value is authored');
     eq(STRINGS.ar.xDeliverNoTracking, 'مفيش تتبع مسجل للطلب ده — اشحنه الأول باسم شركة الشحن ورقم التتبع.', 'ar value is authored');
   });
