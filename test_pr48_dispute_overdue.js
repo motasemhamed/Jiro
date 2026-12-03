@@ -18,7 +18,7 @@
 //     line, and overdue disputes sort first (already sorted; now
 //     server-aware). One new i18n key xOverdueDisputes × 10 languages
 //     (en+ar authored, other 8 machine-translated, for his review);
-//     total keys are 908/language (906 + 1 PR #48 + 1 PR #49).
+//     total keys are 911/language (906 + 1 PR #48 + 1 PR #49 + 3 PR #50).
 //
 // Run from this scratch root:
 //   TEST_DATABASE_URL="postgres://jirotest:$(cat ~/.pgtest-pw)@localhost:5432/<db>"
@@ -517,7 +517,7 @@ async function runFrontendSection() {
     assert(h.indexOf('Overdue — escalated to a senior arbitrator') >= 0, 'the overdue card shows the red overdue badge');
   });
 
-  await test('(c4) window.STRINGS is 908 keys/language with xOverdueDisputes translated', async () => {
+  await test('(c4) window.STRINGS is 911 keys/language with xOverdueDisputes translated', async () => {
     const STRINGS = w.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const counts = {};
@@ -529,7 +529,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 908, 'merged count is 908 (906 + 1 PR #48 key + 1 PR #49 key)');
+    eq(uniq[0], 911, 'merged count is 911 (906 + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys)');
     eq(STRINGS.en.xOverdueDisputes, 'Overdue disputes', 'en value is authored');
     eq(STRINGS.ar.xOverdueDisputes, 'نزاعات متأخرة', 'ar value is authored');
   });
