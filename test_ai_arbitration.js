@@ -810,7 +810,8 @@ async function runFrontendSection() {
   function fakeFetch(url, opts) {
     const u = new URL(String(url), 'http://localhost');
     const method = (opts && opts.method) || 'GET';
-    const body = opts && opts.body ? JSON.parse(opts.body) : null;
+    let body = null;
+    try { body = opts && opts.body ? JSON.parse(opts.body) : null; } catch (_) { body = null; }
     fake.calls.push({ method, path: u.pathname + u.search, body });
     const ok = (obj) => Promise.resolve({
       ok: true, status: 200,
@@ -821,6 +822,20 @@ async function runFrontendSection() {
       json: async () => ({ ok: false, error: code }),
       text: async () => JSON.stringify({ ok: false, error: code }),
     });
+    // PR #47 (K4): the dispute submit uploads evidence to Vercel Blob
+    // first — a data: URL fetch (bytes), the token POST, and the Blob
+    // control-plane PUT all need answers from this fake.
+    if (String(url).indexOf('data:') === 0) {
+      const b64 = String(url).split(',')[1] || '';
+      return Promise.resolve({ ok: true, status: 200, blob: async () => new Blob([Buffer.from(b64, 'base64')]), json: async () => ({}), text: async () => '' });
+    }
+    if (u.pathname === '/api/orders' && method === 'POST' && body && body.action === 'dispute-upload-token') {
+      return ok({ ok: true, token: 'vercel_blob_client_teststore47_FAKE', pathname: 'disputes/' + body.orderId + '/' + body.kind + '.jpg', uploadUrl: 'https://vercel.com/api/blob/?pathname=' + encodeURIComponent('disputes/' + body.orderId + '/' + body.kind + '.jpg'), apiVersion: '13', expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString() });
+    }
+    if (u.hostname === 'vercel.com' && u.pathname === '/api/blob/' && method === 'PUT') {
+      const pathname = u.searchParams.get('pathname') || '';
+      return ok({ url: 'https://teststore47.public.blob.vercel-storage.com/' + pathname.replace(/\.jpg$/, '-x9f2.jpg'), downloadUrl: 'https://teststore47.public.blob.vercel-storage.com/' + pathname, pathname: pathname, contentType: 'image/jpeg' });
+    }
     if (u.pathname === '/api/orders' && method === 'GET' && u.searchParams.get('extensions') === '1') return ok({ ok: true, requests: fake.extRequests });
     if (u.pathname === '/api/orders' && method === 'GET') return ok({ ok: true, orders: [] });
     if (u.pathname === '/api/listings' && method === 'GET') return ok({ ok: true, listings: [] });
@@ -905,7 +920,7 @@ async function runFrontendSection() {
   const aiPosts = (action) => fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === action);
 
   // ---- merged i18n --------------------------------------------------------
-  await test('UI: merged i18n is 904 keys/language with all 26 xAi keys', async () => {
+  await test('UI: merged i18n is 906 keys/language with all 26 xAi keys', async () => {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const KEYS = ['xAiCompare', 'xAiCompareHint', 'xAiComparing', 'xAiReadyTitle',
@@ -927,7 +942,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 904, 'merged count is 904 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key + 1 PR #39 photo-attach-failed key + 7 PR #41 paid-without-order/confirm keys + 4 PR #43 review keys)');
+    eq(uniq[0], 906, 'merged count is 906 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key + 1 PR #39 photo-attach-failed key + 7 PR #41 paid-without-order/confirm keys + 4 PR #43 review keys + 2 PR #47 Blob keys)');
   });
 
   // ---- admin disputes view --------------------------------------------------
