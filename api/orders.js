@@ -493,7 +493,7 @@ async function handlePost(req, res, reqId) {
       if (order.network !== db.network()) return { error: [422, 'wrong_network'] };
       const isSeller = order.seller_uid === me.uid;
       const isBuyer = order.buyer_uid === me.uid;
-      const isAdmin = lib.isAdminUsername(me.username);
+      const isAdmin = lib.isAdminUid(me.uid);
       // Pickup handover: the BUYER confirms the handover (never the
       // seller — he must not release money to himself). Ship/deliver
       // stay seller-or-admin as before.
@@ -644,7 +644,7 @@ async function handleDisputeUploadToken(req, res, reqId) {
   if (!order) return lib.genericError(res, 404, 'order_not_found', reqId);
   if (order.network !== db.network()) return lib.genericError(res, 422, 'wrong_network', reqId);
   const isBuyer = order.buyer_uid === me.uid;
-  const isAdmin = lib.isAdminUsername(me.username);
+  const isAdmin = lib.isAdminUid(me.uid);
   if (!isBuyer && !isAdmin) return lib.genericError(res, 403, 'not_a_party', reqId);
   const existing = await db.queryOne(
     'SELECT id FROM disputes WHERE order_id = $1 AND status = \'open\'',
@@ -732,7 +732,7 @@ async function handleOpenDispute(req, res, reqId) {
     return lib.genericError(res, 401, 'invalid_access_token', reqId);
   }
   const callerUid = me.uid;
-  const isAdmin = lib.isAdminUsername(me.username);
+  const isAdmin = lib.isAdminUid(me.uid);
   const result = await db.withTx(async (tx) => {
     const order = await tx.queryOne(
       'SELECT o.id, o.server_order_id, o.buyer_uid, o.seller_uid, o.status, o.network ' +
@@ -941,7 +941,7 @@ async function handleExtensionSupportDecide(req, res, reqId, me) {
   if (!lib.isValidPiUid(requestId)) {
     return lib.genericError(res, 400, 'bad_request_id', reqId);
   }
-  if (!lib.isAdminUsername(me.username)) {
+  if (!lib.isAdminUid(me.uid)) {
     return lib.genericError(res, 403, 'not_admin', reqId);
   }
   if ([...note].length > 300) {
@@ -971,7 +971,7 @@ async function handleExtensionSupportDecide(req, res, reqId, me) {
 }
 
 async function handleExtensionList(req, res, reqId, me) {
-  const isAdmin = lib.isAdminUsername(me.username);
+  const isAdmin = lib.isAdminUid(me.uid);
   const rows = await db.query(
     'SELECT er.id, er.order_id, er.requested_by_uid, er.buyer_uid, er.requested_days, ' +
     'er.reason, er.status, er.courier_proof_ref, er.courier_proof_kind, ' +
@@ -1053,7 +1053,7 @@ function mapDisputeRow(d, evs, isAdmin, withEvidence) {
 }
 
 async function handleDisputeList(req, res, reqId, me) {
-  const isAdmin = lib.isAdminUsername(me.username);
+  const isAdmin = lib.isAdminUid(me.uid);
   const rows = await db.query(
     'SELECT d.*, o.server_order_id, o.listing_id, o.amount_total_pi, l.title AS listing_title ' +
     'FROM disputes d JOIN orders o ON o.id = d.order_id ' +
@@ -1086,7 +1086,7 @@ async function handleDisputeList(req, res, reqId, me) {
 // (migration 007 not applied yet) — the same shape as PR #43's
 // review_not_configured. The client need not show it in this PR.
 async function handleAuditList(req, res, reqId, me) {
-  if (!lib.isAdminUsername(me.username)) {
+  if (!lib.isAdminUid(me.uid)) {
     return lib.genericError(res, 403, 'not_admin', reqId);
   }
   let rows;
@@ -1122,7 +1122,7 @@ async function handleDisputeDetail(req, res, reqId, me) {
   if (!AI_UUID_RE.test(disputeId)) {
     return lib.genericError(res, 400, 'bad_dispute_id', reqId);
   }
-  const isAdmin = lib.isAdminUsername(me.username);
+  const isAdmin = lib.isAdminUid(me.uid);
   const row = await db.queryOne(
     'SELECT d.*, o.server_order_id, o.listing_id, o.amount_total_pi, l.title AS listing_title ' +
     'FROM disputes d JOIN orders o ON o.id = d.order_id ' +
@@ -1182,7 +1182,7 @@ async function handleDisputeDecide(req, res, reqId) {
   if (!me) {
     return lib.genericError(res, 401, 'invalid_access_token', reqId);
   }
-  if (!lib.isAdminUsername(me.username)) {
+  if (!lib.isAdminUid(me.uid)) {
     return lib.genericError(res, 403, 'not_admin', reqId);
   }
   const body = req.body || {};
@@ -1284,7 +1284,7 @@ async function handleOrderFetch(req, res, reqId) {
   if (!me) {
     return lib.genericError(res, 401, 'invalid_access_token', reqId);
   }
-  if (!lib.isAdminUsername(me.username)) {
+  if (!lib.isAdminUid(me.uid)) {
     return lib.genericError(res, 403, 'not_admin', reqId);
   }
   const body = req.body || {};
@@ -1321,7 +1321,7 @@ async function handleAiPost(req, res, reqId) {
   if (!me) {
     return lib.genericError(res, 401, 'invalid_access_token', reqId);
   }
-  if (!lib.isAdminUsername(me.username)) {
+  if (!lib.isAdminUid(me.uid)) {
     return lib.genericError(res, 403, 'not_admin', reqId);
   }
   const body = req.body || {};
