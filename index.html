@@ -4909,7 +4909,8 @@ function disputeCardHTML(d){
   if(_dpOrder && _dpOrder.deliveryProof){
     var _p=_dpOrder.deliveryProof;
     _dpLine="<p class=\"meta\">"+esc(t("xDeliveryProof"))+": "+esc(_p.carrier||"")+" · "+esc(t("xTrackingNo"))+": "+esc(_p.trackingNo||"");
-    if(_p.trackingUrl) _dpLine+=" · <a target=\"_blank\" rel=\"noopener\" href=\""+esc(_p.trackingUrl)+"\">"+esc(t("xTrackShipment"))+"</a>";
+    if(_p.trackingUrl && /^https?:\/\//i.test(_p.trackingUrl)) _dpLine+=" · <a target=\"_blank\" rel=\"noopener\" href=\""+esc(_p.trackingUrl)+"\">"+esc(t("xTrackShipment"))+"</a>";
+    else if(_p.trackingUrl) _dpLine+=" · "+esc(_p.trackingUrl);
     var _at=_dpOrder.trackingRecordedAt||_p.at;
     if(_at) _dpLine+=" · "+fmtDateTime(_at);
     _dpLine+="</p>";
@@ -5232,7 +5233,7 @@ function admStaffHTML(){
       + "<div class=\"acts\"><button type=\"button\" class=\"obtn obtn-sand\" data-staff-toggle=\""+s.id+"\" aria-expanded=\""+open+"\">"+esc(t("admPermissions"))+" "+(open?"▴":"▾")+"</button>"
       + "<button type=\"button\" class=\"obtn obtn-sand\" data-goto=\"payroll\">"+esc(t("admTabPayroll"))+"</button></div>"
       + (open ? "<div class=\"admform\"><div class=\"grid2\"><div><label class=\"fl\" for=\"st-job-"+s.id+"\">"+esc(t("admJobTitle"))+"</label><select class=\"inp\" id=\"st-job-"+s.id+"\""+(s.you?" disabled":"")+">"+JOBS.map(function(j){ return "<option value=\""+j+"\""+(s.job===j?" selected":"")+">"+esc(t(j))+"</option>"; }).join("")+"</select></div>"
-        + "<div><label class=\"fl\" for=\"st-rate-"+s.id+"\">"+esc(t("admHourlyRate"))+"</label><input class=\"inp\" id=\"st-rate-"+s.id+"\" type=\"text\" inputmode=\"decimal\" min=\"1\" value=\""+s.hourlyRate+"\""+(s.you?" disabled":"")+"/></div></div>"
+        + "<div><label class=\"fl\" for=\"st-rate-"+s.id+"\">"+esc(t("admHourlyRate"))+"</label><input class=\"inp\" id=\"st-rate-"+s.id+"\" type=\"text\" inputmode=\"decimal\" min=\"1\" value=\""+esc(s.hourlyRate)+"\""+(s.you?" disabled":"")+"/></div></div>"
         + (s.you ? "" : "<button type=\"button\" class=\"obtn obtn-sand\" data-staff-save=\""+s.id+"\" style=\"align-self:flex-start\">"+esc(t("admSaveChanges"))+"</button>")
         + "<p class=\"side-subh\" style=\"margin-top:.3rem\">"+esc(t("admPermissions"))+"</p><div class=\"permgrid\">"
         + PERMS.map(function(p){ return "<button type=\"button\" class=\"permchip"+(s.perms[p]?" on":"")+"\" data-perm=\""+p+"\" data-sid=\""+s.id+"\" aria-pressed=\""+!!s.perms[p]+"\""+(s.you?" disabled":"")+">"+esc(t(PERM_LABEL[p]))+"</button>"; }).join("")
@@ -7036,7 +7037,8 @@ function orderExtrasLine(o){
   var h="<div style=\"margin-top:.6rem;display:flex;flex-direction:column;gap:.3rem;font-size:.85rem\">";
   h += "<p>🚚 <b>"+esc(t("xDeliveryMethod"))+":</b> "+esc(o.method==="pickup" ? t("xPickupMethod") : t("xShipMethod"))+(o.insurance ? " · 🛡 "+esc(t("xInsurance")) : "")+"</p>";
   if(o.deliveryProof) h += "<p>📦 "+esc(o.deliveryProof.carrier)+" · "+esc(t("xTrackingNo"))+": "+esc(o.deliveryProof.trackingNo)+"</p>";
-  if(o.deliveryProof && o.deliveryProof.trackingUrl) h += "<p><a class=\"obtn\" style=\"text-decoration:none\" target=\"_blank\" rel=\"noopener\" href=\""+esc(o.deliveryProof.trackingUrl)+"\">🔍 "+esc(t("xTrackShipment"))+"</a></p>";
+  if(o.deliveryProof && o.deliveryProof.trackingUrl && /^https?:\/\//i.test(o.deliveryProof.trackingUrl)) h += "<p><a class=\"obtn\" style=\"text-decoration:none\" target=\"_blank\" rel=\"noopener\" href=\""+esc(o.deliveryProof.trackingUrl)+"\">🔍 "+esc(t("xTrackShipment"))+"</a></p>";
+  else if(o.deliveryProof && o.deliveryProof.trackingUrl) h += "<p>"+esc(o.deliveryProof.trackingUrl)+"</p>";
   if(o.oversold) h += "<p style=\"color:var(--danger);font-weight:800\">⚠ "+esc(t("zOversold"))+"</p>";
   if(o.plan) h += "<p>💳 "+esc(t("xPlanNote"))+" — 4 × "+fmt(round2(o.totalPi/4))+" π"+"</p>";
   if(o.status==="partial_refund" && o.partialRefund!=null) h += "<p style=\"color:#a07d10;font-weight:800\">⚖ "+esc(t("xPartialRefundLine"))+": "+fmt(o.partialRefund)+" π"+" "+esc(t("xRefundedToBuyer"))+" · "+fmt(round2((o.sellerPrice||0)-o.partialRefund))+" π"+" "+esc(t("xReleasedToSeller"))+" · "+fmt(round2(o.totalPi-(o.sellerPrice||0)))+" π"+" "+esc(t("xFeesKept"))+"</p>";
