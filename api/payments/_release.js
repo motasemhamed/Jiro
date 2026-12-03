@@ -259,6 +259,26 @@ async function payViaPi(spec) {
 //   requireReleaseAt — the 5-day window must have passed (mode 'auto' only)
 //   requireNoOpenDispute — no open dispute (the sweep only)
 //   pay — optional pay stub: (paySpec) => { paymentId, txid } (tests)
+// PR #45 (H3): the dispute re-check. The claim-time guard
+// (requireNoOpenDispute, below) can be outrun by a dispute opened
+// between the claim and the Pi payment, so the guard is re-checked
+// twice with a fresh one-shot read: immediately before Step 2 (the Pi
+// payment) and again at the start of the finalize transaction. Both
+// re-checks use the same requireNoOpenDispute flag as the claim, so
+// dispute-decision payouts are unaffected — by payout time their
+// dispute is already 'decided', never 'open'. The residual window is
+// only the Pi call itself (a dispute opened during the seconds-long
+// call is caught by the finalize check, which fails loudly instead of
+// silently releasing); it cannot be closed without holding a DB lock
+// across a slow Pi call.
+async function hasOpenDispute(orderId) {
+  const row = await db.queryOne(
+    'SELECT id FROM disputes WHERE order_id = $1 AND status = $2 LIMIT 1',
+    [orderId, 'open']
+  );
+  return !!row;
+}
+
 async function executeDbPayout(opts) {
   const kind = opts.kind;
   const network = db.network();
@@ -422,7 +442,8 @@ async function executeDbPayout(opts) {
       // buyer/cron only; escrow_paid -> cancelled is buyer/admin only.
       // Any other (from, to) the claim already edge-checked stays the
       // finalize's job. The row is claimed first (and stays 'processing'
-      // with no Pi ids — the stale-row path clears it after 30 min), so
+      // with no Pi ids — the stale-row path clears it after 10 min
+      // (STALE_PROCESSING_MINUTES), so
       // a refused attempt is recorded exactly like the finalize-failed
       // attempt it replaces; the handler still answers 502
       // payout_failed, so the client sees the same failure it saw
@@ -456,6 +477,25 @@ async function executeDbPayout(opts) {
   }
 
   if (claim.outcome !== 'claimed') return claim;
+
+  // PR #45 (H3): re-check immediately before the Pi payment. A dispute
+  // opened after the claim is refused here — the claimed payout row is
+  // failed (same key-freeing as the stale-row path) so no later retry
+  // can resume it, and the caller gets the claim-time vocabulary
+  // { outcome: 'skipped', reason: 'dispute_open' } (release.js maps it
+  // to 422). Dispute-decision payouts never reach this branch: their
+  // dispute is 'decided' by payout time.
+  if (opts.requireNoOpenDispute && claim.order) {
+    if (await hasOpenDispute(claim.order.id)) {
+      await db.withTx(async (tx) => {
+        await tx.query(
+          "UPDATE payouts SET status = 'failed', idempotency_key = idempotency_key || ':stale-failed:' || id::text WHERE id = $1 AND status = 'processing'",
+          [claim.payoutId]
+        );
+      });
+      return { outcome: 'skipped', reason: 'dispute_open' };
+    }
+  }
 
   // Step 2 — pay with Pi (outside any transaction; Pi calls are slow).
   const paySpec = {
@@ -532,6 +572,18 @@ async function executeDbPayout(opts) {
   }
   try {
     await db.withTx(async (tx) => {
+      // PR #45 (H3): re-check inside the finalize — a dispute opened
+      // during the Pi call itself must not be finalised as a clean
+      // release. Throwing rolls the whole tx back (the payout stays
+      // 'processing' with the Pi ids, the existing finalize-failure
+      // mode) and the caller gets 'finalize_failed: dispute_open'.
+      if (opts.requireNoOpenDispute && claim.order) {
+        const openDispute = await tx.queryOne(
+          'SELECT id FROM disputes WHERE order_id = $1 AND status = $2 LIMIT 1',
+          [claim.order.id, 'open']
+        );
+        if (openDispute) throw new Error('dispute_open');
+      }
       const updated = await tx.query(
         'UPDATE payouts SET status = $1, pi_payment_id = $2, txid = $3, result = $4::jsonb WHERE id = $5 AND status = $6 RETURNING id',
         ['completed', paid.paymentId, paid.txid, JSON.stringify(result), claim.payoutId, 'processing']
