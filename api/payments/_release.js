@@ -410,6 +410,39 @@ async function executeDbPayout(opts) {
       if (!lib.isValidPiUid(recipientUid)) {
         return { outcome: 'failed', reason: 'bad_recipient_uid' };
       }
+      // PR #46 (DB3-01/B2-07): the ACTOR gate — BEFORE the payout row
+      // is claimed. It used to run AFTER the INSERT: a refused attempt
+      // left a 'processing' row behind, and payout_ledger_total counts
+      // processing rows, so the wedge blocked a legitimate retry with
+      // payout_exceeds_remaining until the stale-row path cleared it
+      // (10 min). Now a refused attempt writes nothing and the retry
+      // proceeds immediately.
+      // WAVE 3 (cluster S, D6-01): the gate itself — BEFORE Step 2 pays
+      // Pi. transition_order() enforces the same rules in the finalize,
+      // but the finalize runs AFTER Step 2 already completed the Pi
+      // payment, so a buyer could move escrow during an open dispute
+      // (the gate in release.js lets any original payer call
+      // refund/release/partial). Mirror the payout-relevant branches of
+      // transition_order() here: dispute decisions are arbitrator/admin
+      // only; delivered -> released is buyer/cron only; escrow_paid ->
+      // cancelled is buyer/admin only. Any other (from, to) the claim
+      // already edge-checked stays the finalize's job. The handler
+      // still answers 502 payout_failed, so the client sees the same
+      // failure it saw before — only now no money moved and no row
+      // was written.
+      if (order && opts.toStatus) {
+        let actorOk = true;
+        if (order.status === 'dispute_open' && (opts.toStatus === 'released' || opts.toStatus === 'refunded' || opts.toStatus === 'resolved_partial')) {
+          actorOk = (actorRole === 'admin' || actorRole === 'arbitrator');
+        } else if (order.status === 'delivered' && opts.toStatus === 'released') {
+          actorOk = (actorRole === 'buyer' || actorRole === 'cron');
+        } else if (order.status === 'escrow_paid' && opts.toStatus === 'cancelled') {
+          actorOk = (actorRole === 'buyer' || actorRole === 'admin');
+        }
+        if (!actorOk) {
+          return { outcome: 'failed', reason: 'invalid_actor', status: order.status, detail: actorRole + ' cannot move ' + order.status + ' -> ' + opts.toStatus };
+        }
+      }
       const idemKey = opts.idemKey || (kind === 'a2u'
         ? ('a2u:' + recipientUid + ':' + amount + ':' + (memo || '') + (opts.attemptId ? ':' + opts.attemptId : ''))
         : (kind + ':' + (order ? order.server_order_id : '') + ':' + (listingId || '') + (opts.attemptId ? ':' + opts.attemptId : '')));
@@ -430,37 +463,6 @@ async function executeDbPayout(opts) {
           order && lib.isTestOrder(order) ? 'test-seed' : null,
         ]
       );
-      // WAVE 3 (cluster S, D6-01): the ACTOR gate — AFTER the payout row
-      // is claimed, BEFORE Step 2 pays Pi. transition_order() enforces
-      // the same rules in the finalize, but the finalize runs AFTER Step
-      // 2 already completed the Pi payment, so a buyer could move escrow
-      // during an open dispute (the gate in release.js lets any original
-      // payer call refund/release/partial) and the payout would sit
-      // 'processing' with the dispute still open. Mirror the
-      // payout-relevant branches of transition_order() here: dispute
-      // decisions are arbitrator/admin only; delivered -> released is
-      // buyer/cron only; escrow_paid -> cancelled is buyer/admin only.
-      // Any other (from, to) the claim already edge-checked stays the
-      // finalize's job. The row is claimed first (and stays 'processing'
-      // with no Pi ids — the stale-row path clears it after 10 min
-      // (STALE_PROCESSING_MINUTES), so
-      // a refused attempt is recorded exactly like the finalize-failed
-      // attempt it replaces; the handler still answers 502
-      // payout_failed, so the client sees the same failure it saw
-      // before — only now no money moved.
-      if (order && opts.toStatus) {
-        let actorOk = true;
-        if (order.status === 'dispute_open' && (opts.toStatus === 'released' || opts.toStatus === 'refunded' || opts.toStatus === 'resolved_partial')) {
-          actorOk = (actorRole === 'admin' || actorRole === 'arbitrator');
-        } else if (order.status === 'delivered' && opts.toStatus === 'released') {
-          actorOk = (actorRole === 'buyer' || actorRole === 'cron');
-        } else if (order.status === 'escrow_paid' && opts.toStatus === 'cancelled') {
-          actorOk = (actorRole === 'buyer' || actorRole === 'admin');
-        }
-        if (!actorOk) {
-          return { outcome: 'failed', reason: 'invalid_actor', status: order.status, detail: actorRole + ' cannot move ' + order.status + ' -> ' + opts.toStatus };
-        }
-      }
       return {
         outcome: 'claimed', order: order, payoutId: inserted[0].id, attemptId: attemptId,
         amount: amount, recipientUid: recipientUid, memo: memo, metadata: metadata, idemKey: idemKey,
@@ -907,10 +909,58 @@ async function sweepPaidWithoutOrder(opts) {
   return out;
 }
 
+// PR #46 (DB3-15): sweeper for stale 'processing' payout rows. A
+// processing row with NO Pi ids older than STALE_PROCESSING_MINUTES
+// is an orphaned attempt (the invocation died before/during the Pi
+// call — a live invocation lasts at most ~10s). The stale-row path
+// clears it after 10 min (STALE_PROCESSING_MINUTES): it is marked
+// failed and its idempotency key freed (same ':stale-failed:' rename
+// as the claim path), so the ledger stops counting it and a retry can
+// proceed. Rows WITH Pi ids are never touched here — they may have
+// completed at Pi and are resolved by the claim's resume path.
+// Returns { checked, swept, ids, payments } — the ids surface as
+// payout_needs_review for support.
+async function sweepStalePayouts(opts) {
+  const maxRows = (opts && opts.maxRows) || 10;
+  const budgetMs = (opts && opts.budgetMs) || TIME_BUDGET_MS;
+  const deadline = Date.now() + budgetMs;
+  const out = { checked: 0, swept: 0, ids: [], payments: [] };
+  if (!lib.dbEnabled()) return Object.assign(out, { skipped: 1, reason: 'db_disabled' });
+  const cutoff = new Date(Date.now() - STALE_PROCESSING_MINUTES * 60 * 1000).toISOString();
+  let rows = [];
+  try {
+    rows = await db.query(
+      "SELECT id, orig_payment_id FROM payouts WHERE status = 'processing' AND pi_payment_id IS NULL AND txid IS NULL AND created_at < $1 ORDER BY created_at ASC LIMIT $2",
+      [cutoff, maxRows]
+    );
+  } catch (_) {
+    return Object.assign(out, { skipped: 1, reason: 'db_error' });
+  }
+  for (const r of rows) {
+    if (Date.now() > deadline - 500) { out.skipped = (out.skipped || 0) + 1; break; }
+    out.checked += 1;
+    try {
+      const done = await db.query(
+        "UPDATE payouts SET status = 'failed', idempotency_key = idempotency_key || ':stale-failed:' || id::text WHERE id = $1 AND status = 'processing' AND pi_payment_id IS NULL AND txid IS NULL RETURNING id",
+        [r.id]
+      );
+      if (done && done.length) {
+        out.swept += 1;
+        out.ids.push(String(r.id));
+        if (r.orig_payment_id) out.payments.push(String(r.orig_payment_id));
+      }
+    } catch (_) {
+      out.failed = (out.failed || 0) + 1;
+    }
+  }
+  return out;
+}
+
 module.exports = {
   executeDbPayout,
   recoverPaidWithoutOrder,
   sweepPaidWithoutOrder,
+  sweepStalePayouts,
   ledgerUpsert,
   ledgerGet,
   releaseOrderFromDb,

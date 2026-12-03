@@ -598,7 +598,11 @@ async function verifyUserPayment(apiKey, me, paymentId, opts) {
       }
       if (o.order.priceSigKind !== 'agreed' && !o.order.bidSig) {
         for (const entry of soldIds) {
-          const row = await dbGetListingRow('listing', entry.id);
+          // PR #46 (B2-05): getListingRecord falls back to the sign-time
+          // KV record, so the price check also applies to legacy numeric
+          // ids (dbGetListingRow is UUID-only and returned null for them,
+          // skipping the check entirely).
+          const row = await getListingRecord('listing', entry.id);
           if (row && row.price != null && entry.displayPrice > 0 && Math.abs(row.price - entry.displayPrice) > 0.001) {
             return { ok: false, code: 'listing_price_changed' };
           }
@@ -871,7 +875,26 @@ function dbIsUuidListingId(v) {
 // seller re-lists deliberately with a new listing. A cancelled order
 // does NOT block: the pre-ship cancel restores the listing to active.
 async function listingIsSold(listingId) {
-  if (!dbEnabled() || !dbIsUuidListingId(listingId)) return false;
+  if (!dbEnabled()) return false;
+  if (!dbIsUuidListingId(listingId)) {
+    // PR #46 (B2-05): legacy numeric ids have no listings row — the
+    // sold-mark lives in legacy_listing_sales (migration 008). A
+    // cancelled order does not block, same rule as the UUID path.
+    if (!isValidListingId(listingId)) return false;
+    try {
+      const row = await dbm().queryOne(
+        'SELECT 1 AS x FROM legacy_listing_sales s LEFT JOIN orders o ON o.id = s.order_id WHERE s.listing_id = $1 AND (o.id IS NULL OR o.status <> $2) LIMIT 1',
+        [listingIdNorm(listingId), 'cancelled']
+      );
+      return !!row;
+    } catch (e) {
+      // Code-first deploy (migration 008 not applied yet): no table
+      // to read — degrade to the old behaviour rather than failing
+      // the payment. Once 008 lands the check is live.
+      if (String((e && e.message) || '').indexOf('does not exist') !== -1) return false;
+      throw e;
+    }
+  }
   const db = dbm();
   const row = await db.queryOne('SELECT status FROM listings WHERE id = $1', [String(listingId).trim()]);
   if (row && row.status === 'sold') return true;
@@ -1186,7 +1209,15 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
   const db = dbm();
   const rec = orderRecordFrom(paymentId, buyerUid, order, amount);
   const total = round2(Number(amount) || 0);
-  const sellers = Object.keys(rec.sellersByListing || {});
+  // PR #46 (B2-05): sellersByListing maps listing id -> seller uid, so
+  // the SELLERS are its VALUES, not its keys. The old code took the
+  // keys (listing ids): orders.seller_uid was written as the listing
+  // id for every single-listing order, dbUpsertUser created bogus users
+  // rows keyed by listing id, and a numeric listing id ('7') violated
+  // users_pi_uid_check and failed the whole order. The cron's
+  // auto-release (releaseOrderFromDb) passes no recipientUid, so it
+  // would have paid that listing id too. Values fix all three at once.
+  const sellers = [...new Set(Object.values(rec.sellersByListing || {}))];
   let sellerShare = 0;
   for (const su of Object.keys(rec.sellerAmounts || {})) {
     sellerShare = round2(sellerShare + round2(Number(rec.sellerAmounts[su]) * 0.98 / 1.02));
@@ -1209,6 +1240,31 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
   } else if (order.listingId && order.sellerUid && dbIsUuidListingId(String(order.listingId))) {
     lines.push({
       listingId: String(order.listingId).trim(),
+      sellerUid: String(order.sellerUid),
+      displayPrice: round2(Number(order.displayPrice) || 0),
+      qty: 1,
+    });
+  }
+  // PR #46 (B2-05): legacy numeric ids cannot go in the UUID
+  // order_items column, so their sold-mark lives in
+  // legacy_listing_sales (migration 008), written in the same tx
+  // below. Their seller info stays in the payments row's order
+  // payload, as before.
+  const legacyLines = [];
+  if (Array.isArray(order.items) && order.items.length) {
+    for (const it of order.items) {
+      if (!it || it.id == null || !it.sellerUid) continue;
+      if (dbIsUuidListingId(String(it.id)) || !isValidListingId(it.id)) continue;
+      legacyLines.push({
+        listingId: listingIdNorm(it.id),
+        sellerUid: String(it.sellerUid),
+        displayPrice: round2(Number(it.displayPrice) || 0),
+        qty: Math.max(1, Math.floor(Number(it.qty) || 1)),
+      });
+    }
+  } else if (order.listingId && order.sellerUid && !dbIsUuidListingId(String(order.listingId)) && isValidListingId(order.listingId)) {
+    legacyLines.push({
+      listingId: listingIdNorm(order.listingId),
       sellerUid: String(order.sellerUid),
       displayPrice: round2(Number(order.displayPrice) || 0),
       qty: 1,
@@ -1284,6 +1340,49 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
         throw new Error('listing_sold');
       }
       // No row, or the 'removed' stub: a never-posted listing — proceed.
+    }
+    // PR #46 (B2-05): the atomic sold-mark for legacy numeric ids.
+    // INSERT ... ON CONFLICT DO NOTHING is the guard: the loser of a
+    // race gets 0 rows and re-reads — a live (non-cancelled) mark
+    // throws listing_sold and the whole tx rolls back, exactly like
+    // the UUID UPDATE guard above. A cancelled order's mark is
+    // reclaimable by the next buyer; the reclaim UPDATE is guarded by
+    // the old order_id, and a 0-row result re-reads once (a concurrent
+    // reclaim wins the row and the re-read sees its live order).
+    for (const ln of legacyLines) {
+      try {
+        const marked = await tx.query(
+          'INSERT INTO legacy_listing_sales (listing_id, order_id) VALUES ($1, $2) ON CONFLICT (listing_id) DO NOTHING RETURNING listing_id',
+          [ln.listingId, orderRow.id]
+        );
+        if (marked.length) continue;
+        // A mark exists. It blocks only when its order is live; a
+        // cancelled order's mark is reclaimable by the next buyer. The
+        // reclaim UPDATE carries RETURNING (an UPDATE without it always
+        // reports 0 rows) and retries once after a lost race.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const ex = await tx.queryOne(
+            'SELECT s.order_id, o.status FROM legacy_listing_sales s LEFT JOIN orders o ON o.id = s.order_id WHERE s.listing_id = $1',
+            [ln.listingId]
+          );
+          if (ex && ex.order_id && String(ex.order_id) === String(orderRow.id)) break; // already ours
+          if (ex && ex.status && ex.status !== 'cancelled') throw new Error('listing_sold');
+          const reclaimed = await tx.query(
+            'UPDATE legacy_listing_sales SET order_id = $2, created_at = now() WHERE listing_id = $1 AND order_id = $3 RETURNING listing_id',
+            [ln.listingId, orderRow.id, ex ? ex.order_id : null]
+          );
+          if (reclaimed.length) break;
+          if (attempt === 1) throw new Error('listing_sold');
+        }
+      } catch (e) {
+        // Code-first deploy (migration 008 not applied yet): no table
+        // to write — proceed as before rather than failing the order.
+        // Once 008 lands the guard is live. The listing_sold throw
+        // above must never be swallowed: it carries no 'does not exist'.
+        if (e && e.message === 'listing_sold') throw e;
+        if (String((e && e.message) || '').indexOf('does not exist') !== -1) continue;
+        throw e;
+      }
     }
     for (const ln of lines) {
       await tx.query(
