@@ -120,6 +120,20 @@ async function handler(req, res) {
       staleSwept = { checked: 0, swept: 0, ids: [], payments: [], skipped: 1, reason: 'sweeper_error' };
     }
   }
+  // PR #48 (DB3-02): overdue-dispute escalation sweep — mark open
+  // disputes past their 72h deadline as escalated and log one audit row
+  // each, so the admin sees them. Escalation only: this never decides
+  // a dispute and never moves money. Only when budget remains; a sweep
+  // failure never fails the run.
+  let overdueSwept = null;
+  const _remaining3 = TIME_BUDGET_MS - (Date.now() - started);
+  if (_remaining3 > 2500) {
+    try {
+      overdueSwept = await releaseDb.sweepOverdueDisputes({ maxRows: 10, budgetMs: _remaining3 - 1500 });
+    } catch (e) {
+      overdueSwept = { checked: 0, escalated: 0, ids: [], orderIds: [], skipped: 1, reason: 'sweeper_error' };
+    }
+  }
   return res.status(200).json({
     ok: true,
     network,
@@ -130,6 +144,7 @@ async function handler(req, res) {
     aiSwept,
     paidSwept,
     staleSwept,
+    overdueSwept,
     ms: Date.now() - started,
     results,
   });
