@@ -608,6 +608,9 @@ async function verifyUserPayment(apiKey, me, paymentId, opts) {
       }
       for (const entry of soldIds) {
         if (await listingIsSold(entry.id)) return { ok: false, code: 'listing_sold' };
+        // PR #59: a demo listing is never for sale — refuse with a named
+        // code before the Pi approve call, so no escrow ever starts.
+        if (await listingIsDemo(entry.id)) return { ok: false, code: 'demo_not_for_sale' };
       }
       if (o.order.priceSigKind !== 'agreed' && !o.order.bidSig) {
         for (const entry of soldIds) {
@@ -916,6 +919,17 @@ async function listingIsSold(listingId) {
     [String(listingId).trim()]
   );
   return !!paid;
+}
+// PR #59: demo listings are never for sale. A UUID row with is_demo
+// set is a demo product (migration 013); non-UUID ids are never demo
+// (legacy rows predate the demo flag). Errors fail CLOSED (throw) — a
+// DB failure must not let a demo row be bought; verifyUserPayment and
+// dbCreateOrderRecord both rely on this.
+async function listingIsDemo(listingId) {
+  if (!dbEnabled()) return false;
+  if (!dbIsUuidListingId(listingId)) return false;
+  const row = await dbm().queryOne('SELECT is_demo FROM listings WHERE id = $1', [String(listingId).trim()]);
+  return !!(row && row.is_demo);
 }
 async function dbGetListingRow(kind, listingId) {
   if (!dbIsUuidListingId(listingId)) return null;
@@ -1305,6 +1319,17 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
   // transition can gate on it. Anything else defaults to 'ship'.
   const deliveryMethod = order.method === 'pickup' ? 'pickup' : 'ship';
   return db.withTx(async (tx) => {
+    // PR #59: a demo listing is never for sale — refuse BEFORE any
+    // write, so a crafted order for a demo row creates no order, no
+    // items, no user rows. verifyUserPayment catches it earlier in the
+    // normal flow; this is the last line of defence (recover / replay).
+    if (lines.length) {
+      const demoRow = await tx.queryOne(
+        'SELECT id FROM listings WHERE id = ANY($1::uuid[]) AND is_demo LIMIT 1',
+        [lines.map((ln) => ln.listingId)]
+      );
+      if (demoRow) throw new Error('demo_not_for_sale');
+    }
     await dbUpsertUser(buyerUid, null);
     for (const su of sellers) await dbUpsertUser(su, null);
     // Ensure the listings stub exists for the single listing (FK).
@@ -2111,7 +2136,7 @@ module.exports = {
   dbEnabled, hasStaffPermission, dbUpsertUser, dbCreateOrderRecord,
   dbOrderRecord, dbGetPaymentRow, dbCreateRefundOrderRecord,
   dbSetVerification, dbLoadOrderForPayout, dbSellerShareForOrder,
-  dbOrderSellerUid, listingIsSold,
+  dbOrderSellerUid, listingIsSold, listingIsDemo,
   isTestPaymentId, isTestOrder, TEST_SEED_PREFIX,
   recordAdminAudit,
 };
