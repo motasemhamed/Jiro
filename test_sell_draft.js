@@ -119,7 +119,7 @@ async function main() {
   const storedDraft = () => { const raw = window.localStorage.getItem(DRAFT_KEY); return raw ? JSON.parse(raw) : null; };
   const goSell = async () => { window.setView({ name: 'sell' }); await flush(); };
 
-  window.profile = { name: 'Seller One', piUsername: 'seller1', piUid: SELLER, role: 'seller', authMethod: 'pi', interests: [] };
+  window.profile = { name: 'Seller One', piUsername: 'seller1', piUid: SELLER, role: 'seller', authMethod: 'pi', interests: [], country: 'Egypt', governorate: 'Cairo', language: 'en' }; /* PR #60: a real saved profile always carries country/city — the choice screen pre-fills them and Continue validates them */
   window.piAuth = { uid: SELLER, username: 'seller1', sdk: true, savedAt: Date.now() };
   window.piAccessToken = 'token-seller';
   window.lang = 'en';
@@ -217,7 +217,12 @@ async function main() {
     const w2 = dom2.window;
     const d2 = w2.document;
     await flush();
-    /* boot restores the saved seller session and enters the sell view */
+    /* PR #60: boot stops at the role-choice screen first (no auto-enter);
+       the saved seller role is pre-selected, so Continue enters the sell view. */
+    assert(w2._restoredSession === true, 'fresh boot: restored session flagged');
+    assert(d2.querySelector('#appshell').style.display === 'none', 'fresh boot: choice screen shown first, app not entered yet');
+    d2.querySelector('#obForm').dispatchEvent(new w2.Event('submit', { bubbles: true, cancelable: true }));
+    await flush();
     eq(d2.querySelector('#sell-title').value, 'Draft Camera', 'fresh boot: title');
     eq(d2.querySelector('#sell-desc').value, 'A draft camera for autosave', 'fresh boot: description');
     eq(d2.querySelector('#sell-price').value, '120', 'fresh boot: price');

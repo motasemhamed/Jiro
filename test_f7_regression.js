@@ -337,6 +337,9 @@ function makeSandbox(store) {
     enterApp: function (r) { sandbox._entered = r; },
     updateBell: function () {},
     _entered: null,
+    _restoredSession: false,
+    _prefilled: false,
+    prefillChoiceFromProfile: function () { sandbox._prefilled = true; }, // PR #60: loadState pre-fills the choice screen instead of auto-entering
   };
   const ctx = vm.createContext(sandbox);
   const fns = ['stripDataUrls', 'reloadIfNewer', 'saveState', 'loadState', 'loadSellDraft', 'loadPriceWatch',
@@ -384,8 +387,8 @@ function frontendTests() {
     const blob2 = JSON.stringify({ v: 3, lang: 'en', profile: { piUsername: 'seller1', name: 'seller1', role: 'seller', authMethod: 'pi' }, piAuth: { username: 'seller1', uid: 'uid-2', sdk: true, savedAt: Date.now() } });
     sb2.localStorage.setItem('jiro_state_v3', blob2);
     const r2 = vm.runInContext('loadState()', ctx2);
-    ok(r2 === true && sb2.profile && sb2.profile.role === 'seller' && sb2._entered === 'sell',
-      'H3: a non-admin restore still auto-enters normally');
+    ok(r2 === true && sb2.profile && sb2.profile.role === 'seller' && sb2._entered === null && sb2._restoredSession === true && sb2._prefilled === true,
+      'H3: a non-admin restore no longer auto-enters (PR #60: choice screen first, role pre-filled)');
     ok(html.indexOf('d.profile.role==="admin" && (!piAuth || !piAuth.sdk') < 0, 'H3: the old 7-day admin auto-enter rule is gone');
     ok(html.indexOf('if(d.profile.role==="admin"){ profile=null; piAuth=null; return false; }') >= 0, 'H3: admin restore refusal is in loadState');
   }
@@ -509,7 +512,7 @@ function frontendTests() {
   fs.writeFileSync('/tmp/i18n_f7_eval.js', i18nCodeFull);
   const STRINGS = require('/tmp/i18n_f7_eval.js').STRINGS;
   const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
-  for (const l of LANGS) ok(Object.keys(STRINGS[l]).length === 923, 'i18n: STRINGS.' + l + ' has 923 keys (final runtime)', Object.keys(STRINGS[l]).length);
+  for (const l of LANGS) ok(Object.keys(STRINGS[l]).length === 924, 'i18n: STRINGS.' + l + ' has 924 keys (final runtime)', Object.keys(STRINGS[l]).length);
   const enKeys = Object.keys(STRINGS.en).sort();
   for (const l of LANGS) ok(JSON.stringify(Object.keys(STRINGS[l]).sort()) === JSON.stringify(enKeys), 'i18n: STRINGS.' + l + ' key set is identical to EN');
   for (const k of ['xVerifyServerFail', 'zSaveFailed']) {

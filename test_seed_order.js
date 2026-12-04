@@ -654,7 +654,7 @@ async function runFrontendSection() {
   window.piAccessToken = 'token-admin';
   window.lang = 'en';
 
-  await test('UI: i18n — 923 keys per language, identical sets, 5 seed keys everywhere', async () => {
+  await test('UI: i18n — 924 keys per language, identical sets, 5 seed keys everywhere', async () => {
     const langs = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const sets = {};
     for (const l of langs) {
@@ -664,7 +664,7 @@ async function runFrontendSection() {
       // i18n change was PR #57, +7 health keys; the live count is 923 —
       // verified by the pr48/pr49/pr50/pr54 suites. The per-key breakdown is
       // not re-derived.
-      eq(keys.length, 923, 'key count ' + l + ' (live count as of PR #57 + 1 PR #59 demo key)');
+      eq(keys.length, 924, 'key count ' + l + ' (live count as of PR #57 + 1 PR #59 demo key + 1 PR #60 welcome-back key)');
     }
     const base = sets.en.slice().sort().join('|');
     for (const l of langs) {
