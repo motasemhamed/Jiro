@@ -5,6 +5,7 @@ const vm = require('vm');
 const { execSync } = require('child_process');
 const path = require('path');
 const SITE = path.join(__dirname, 'jiro-site');
+process.env.PRICE_SIGN_SECRET = 'test-secret-32-chars-long-abcdef'; // PR #55: signing needs the secret (no PI_API_KEY fallback)
 const LIB_PATH = SITE + '/api/payments/_lib.js';
 const html = fs.readFileSync(SITE + '/index.html', 'utf-8');
 let pass = 0, fail = 0;
