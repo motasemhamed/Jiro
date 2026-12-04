@@ -91,7 +91,9 @@ module.exports = async (req, res) => {
         return res.status(200).json({ ok: true, resumed: 'complete', verified: comp || lib.verifiedView(payment), serverOrderId: rec.serverOrderId || (comp && comp.serverOrderId) || null });
       }
       if (rec.recovered === 'refunded') {
-        return res.status(409).json({ error: 'listing_sold', requestId: reqId, refunded: true });
+        // PR #59: a demo refund carries the demo code, not listing_sold.
+        const _code = (rec.reason === 'demo_not_for_sale') ? 'demo_not_for_sale' : 'listing_sold';
+        return res.status(409).json({ error: _code, requestId: reqId, refunded: true });
       }
       if (rec.recovered === 'no_order') {
         return res.status(200).json({ ok: true, resumed: 'complete', verified: lib.verifiedView(payment), serverOrderId: null });
@@ -135,6 +137,9 @@ module.exports = async (req, res) => {
       order: apprRec.order,
     });
     if (!v.ok) {
+      // PR #59: verify refused a demo listing before the Pi /complete
+      // call — no money moved yet, so no refundPending on this 409.
+      if (v.code === 'demo_not_for_sale') return res.status(409).json({ error: 'demo_not_for_sale', requestId: reqId });
       const status = v.code === 'payment_not_found' ? 404 : 422;
       return lib.genericError(res, status, v.code, reqId);
     }
@@ -172,18 +177,27 @@ module.exports = async (req, res) => {
       // PR #41: retry the order write ONCE, then ledger + 502.
       let created = null;
       let _soldOut = false;
+      let _demoOut = false;
       let _lastErr = null;
-      for (let _a = 0; _a < 2 && !created && !_soldOut; _a++) {
+      for (let _a = 0; _a < 2 && !created && !_soldOut && !_demoOut; _a++) {
         try {
           created = await lib.dbCreateOrderRecord(identifier, me.uid, apprRec.order, verified.amount, serverOrderId);
         } catch (e) {
           _lastErr = e;
           if (e && e.message === 'listing_sold') _soldOut = true;
+          // PR #59: the order write refused a demo listing (money
+          // already moved at Pi) — ledger + 409 + refundPending, same
+          // shape as the sold path.
+          if (e && e.message === 'demo_not_for_sale') _demoOut = true;
         }
       }
       if (_soldOut) {
         try { await release.ledgerUpsert(identifier, { payer_uid: me.uid, amount_pi: verified.amount, reason: 'listing_sold', status: 'pending', last_error: 'listing sold between approve and resume' }); } catch (_) {}
         return res.status(409).json({ error: 'listing_sold', requestId: reqId, refundPending: true });
+      }
+      if (_demoOut) {
+        try { await release.ledgerUpsert(identifier, { payer_uid: me.uid, amount_pi: verified.amount, reason: 'demo_not_for_sale', status: 'pending', last_error: 'demo listing cannot be bought' }); } catch (_) {}
+        return res.status(409).json({ error: 'demo_not_for_sale', requestId: reqId, refundPending: true });
       }
       if (!created) {
         try { await release.ledgerUpsert(identifier, { payer_uid: me.uid, amount_pi: verified.amount, reason: 'db_order_create_failed', status: 'pending', last_error: String((_lastErr && _lastErr.message) || 'dbCreateOrderRecord returned null') }); } catch (_) {}

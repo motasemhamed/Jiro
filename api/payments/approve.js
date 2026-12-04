@@ -63,6 +63,9 @@ module.exports = async (req, res) => {
       order: body.order || null,
     });
     if (!v.ok) {
+      // PR #59: a demo listing is never for sale — 409 with the named
+      // code, before the Pi approve call, so no escrow ever starts.
+      if (v.code === 'demo_not_for_sale') return lib.genericError(res, 409, 'demo_not_for_sale', reqId);
       const status = v.code === 'payment_not_found' ? 404 : 422;
       return lib.genericError(res, status, v.code, reqId);
     }

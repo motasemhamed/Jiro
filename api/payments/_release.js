@@ -727,18 +727,23 @@ async function ledgerGet(paymentId) {
 // The payout is fail-closed (B2-02): on failure the payouts row stays
 // 'processing' with the Pi ids, so the next retry/cron resolves the
 // SAME payment instead of paying twice.
-async function refundShellOrder(paymentId, buyerUid, serverOrderId, amount, pay) {
+// PR #59: reason is 'listing_sold' by default; a demo-listing refund
+// passes 'demo_not_for_sale' so the ledger and the caller's 409 carry
+// the real cause instead of mislabelling it as a sold listing.
+async function refundShellOrder(paymentId, buyerUid, serverOrderId, amount, pay, reason) {
+  const _reason = (reason === 'demo_not_for_sale') ? 'demo_not_for_sale' : 'listing_sold';
+  const _memo = (_reason === 'demo_not_for_sale') ? 'Jiro refund — demo listing not for sale' : 'Jiro refund — listing sold';
   const out = await executeDbPayout({
     serverOrderId: serverOrderId, kind: 'refund', amount: amount,
-    recipientUid: buyerUid, memo: 'Jiro refund — listing sold',
+    recipientUid: buyerUid, memo: _memo,
     toStatus: 'cancelled', actorUid: buyerUid, actorRole: 'buyer',
     pay: pay || undefined,
   });
   if (out && out.outcome === 'released') {
-    await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'listing_sold', status: 'refunded', server_order_id: serverOrderId });
-    return { recovered: 'refunded', serverOrderId: serverOrderId, refundPaymentId: out.paymentId || null };
+    await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: _reason, status: 'refunded', server_order_id: serverOrderId });
+    return { recovered: 'refunded', serverOrderId: serverOrderId, refundPaymentId: out.paymentId || null, reason: _reason };
   }
-  await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'listing_sold', status: 'refund_failed', server_order_id: serverOrderId, last_error: String((out && (out.reason || out.outcome)) || 'refund payout failed') });
+  await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: _reason, status: 'refund_failed', server_order_id: serverOrderId, last_error: String((out && (out.reason || out.outcome)) || 'refund payout failed') });
   return { recovered: 'failed', reason: 'refund_failed', serverOrderId: serverOrderId };
 }
 
@@ -757,6 +762,24 @@ async function refundForSoldListing(paymentId, buyerUid, order, amount, pay) {
     return { recovered: 'failed', reason: 'refund_failed' };
   }
   return refundShellOrder(paymentId, buyerUid, shell.serverOrderId, amount, pay);
+}
+// PR #59: the demo parallel of refundForSoldListing — money already
+// moved at Pi for a listing that can never be sold, so refund the whole
+// paid amount via a refund shell, labelled demo_not_for_sale.
+async function refundForDemoListing(paymentId, buyerUid, order, amount, pay) {
+  await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'demo_not_for_sale', status: 'pending', last_error: 'demo listing cannot be bought' });
+  let shell = null;
+  try {
+    shell = await lib.dbCreateRefundOrderRecord(paymentId, buyerUid, order, amount, lib.newServerOrderId());
+  } catch (e) {
+    await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'demo_not_for_sale', status: 'refund_failed', last_error: 'refund shell failed: ' + String((e && e.message) || e) });
+    return { recovered: 'failed', reason: 'refund_failed' };
+  }
+  if (!shell) {
+    await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'demo_not_for_sale', status: 'refund_failed', last_error: 'refund shell failed: no seller/listing in payload' });
+    return { recovered: 'failed', reason: 'refund_failed' };
+  }
+  return refundShellOrder(paymentId, buyerUid, shell.serverOrderId, amount, pay, 'demo_not_for_sale');
 }
 
 // recoverPaidWithoutOrder({ paymentId, buyerUid, apiKey, pay? }):
@@ -799,9 +822,9 @@ async function recoverPaidWithoutOrder(opts) {
   const existing = await lib.dbOrderRecord(paymentId);
   if (existing && existing.serverOrderId) {
     const led = await ledgerGet(paymentId);
-    const resumeRefund = led && led.reason === 'listing_sold' && (led.status === 'pending' || led.status === 'refund_failed');
+    const resumeRefund = led && (led.reason === 'listing_sold' || led.reason === 'demo_not_for_sale') && (led.status === 'pending' || led.status === 'refund_failed');
     if (!resumeRefund) return { recovered: 'already', serverOrderId: existing.serverOrderId };
-    return refundShellOrder(paymentId, buyerUid, existing.serverOrderId, amount, pay);
+    return refundShellOrder(paymentId, buyerUid, existing.serverOrderId, amount, pay, led.reason);
   }
 
   let completed = null;
@@ -843,6 +866,11 @@ async function recoverPaidWithoutOrder(opts) {
   } catch (e) {
     if (e && e.message === 'listing_sold') {
       return refundForSoldListing(paymentId, buyerUid, order, amount, pay);
+    }
+    // PR #59: a demo listing reached the order write (approve-time
+    // verify was bypassed) — refund it the same way, labelled demo.
+    if (e && e.message === 'demo_not_for_sale') {
+      return refundForDemoListing(paymentId, buyerUid, order, amount, pay);
     }
     await ledgerUpsert(paymentId, { payer_uid: buyerUid, amount_pi: amount, reason: 'db_order_create_failed', status: 'pending', last_error: String((e && e.message) || e) });
     return { recovered: 'failed', reason: 'db_order_create_failed' };

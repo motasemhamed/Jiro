@@ -11,7 +11,7 @@
 //       only, plus a priceSig that VERIFIES the way approve.js checks it
 //       (lib.verifyPriceSig with the same key/kind/price/uid)
 //     - GET /api/listings?id= returns the one listing with ALL its media
-//     - demo listings and legacy stubs never appear in the feed
+//     - demo listings appear in the feed (isDemo, after real rows); legacy stubs never appear
 //     - non-seller publish refused (403), second seller cannot overwrite
 //       the first seller's listing (403), bad uuid / bad price -> 400
 //     - re-publish by the same seller updates content and replaces media
@@ -59,7 +59,7 @@
 'use strict';
 
 const fs = require('fs');
-const SITE = '/home/hatch/workspace/your_files/jiro-payment-deploy/jiro-site';
+const SITE = __dirname + '/jiro-site'; // PR #59: was the stale jiro-payment-deploy copy (T4-03) — this file now tests the code it ships with
 const HTML_PATH = SITE + '/index.html';
 
 let passed = 0, failed = 0, skipped = 0;
@@ -127,6 +127,7 @@ async function runApiSection() {
   const pool = new Pool({ connectionString: TEST_URL });
   process.env.DATABASE_URL = TEST_URL;
   process.env.PI_API_KEY = 'test-api-key-123';
+process.env.PRICE_SIGN_SECRET = process.env.PRICE_SIGN_SECRET || 'test-price-sign-secret-sync'; // PR #55: the feed signs prices — without this it 500s
 
   // Fake _db.js with the identical shapes, backed by pg (see header note).
   const realDb = require(SITE + '/api/payments/_db.js');
@@ -214,7 +215,7 @@ async function runApiSection() {
   async function seed() {
     await pool.query('INSERT INTO users (pi_uid, pi_username, display_name, is_verified_seller, created_at) VALUES ($1,$2,$3,$4,now()), ($5,$6,$7,$8,now()), ($9,$10,$11,$12,now()), ($13,$14,$15,$16,now()) ON CONFLICT (pi_uid) DO NOTHING',
       [BUYER, 'buyer1', 'Buyer One', false, SELLER, 'seller1', 'Seller One', true, SELLER2, 'seller2', 'Seller Two', false, ADMIN_UID, 'motasemhamed', 'Admin', false]);
-    await pool.query("INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, status, is_demo, legacy_stub, photo_count, has_video) VALUES ($1,$2,'Demo Camera',50,52.5,'testnet','active',TRUE,FALSE,1,TRUE) ON CONFLICT (id) DO NOTHING",
+    await pool.query("INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, status, review_status, is_demo, legacy_stub, photo_count, has_video) VALUES ($1,$2,'Demo Camera',50,52.5,'testnet','active','approved',TRUE,FALSE,1,TRUE) ON CONFLICT (id) DO NOTHING",
       [LISTING_B, SELLER]);
     await pool.query("INSERT INTO listings (id, seller_uid, title, price_pi, display_price_pi, network, status, is_demo, legacy_stub, photo_count) VALUES ($1,$2,'',100,102,'testnet','removed',FALSE,TRUE,0) ON CONFLICT (id) DO NOTHING",
       [LISTING_STUB, SELLER]);
@@ -251,7 +252,12 @@ async function runApiSection() {
       eq(r.body.id, LISTING_A, 'id'); eq(r.body.status, 'active', 'status');
       eq(r.body.photoCount, 2, 'photoCount');
     });
-    await test('API: feed (public, no token) shows it with first photo + verifiable priceSig; no demo, no stub', async () => {
+    await test('API: admin approves the published listing (PR #43 review gate — the feed serves approved rows only)', async () => {
+      const r = await call(listingsHandler, { method: 'POST', token: 'token-admin', body: { action: 'review-approve', uuid: LISTING_A } });
+      eq(r.statusCode, 200, 'status, got ' + r.statusCode + ' ' + JSON.stringify(r.body));
+      eq(r.body.reviewStatus, 'approved', 'reviewStatus');
+    });
+    await test('API: feed (public, no token) shows it with first photo + verifiable priceSig; demo row IS in the feed (isDemo), no stub', async () => {
       const r = await feed(null);
       eq(r.statusCode, 200, 'status');
       const row = r.body.listings.filter((x) => x.id === LISTING_A)[0];
@@ -262,7 +268,11 @@ async function runApiSection() {
       eq(row.photo, PHOTO1, 'first photo only');
       assert(typeof row.priceSig === 'string' && row.priceSig.length > 0, 'priceSig present');
       assert(lib.verifyPriceSig('test-api-key-123', 'listing', LISTING_A, 102, SELLER, row.priceSig), 'priceSig verifies like approve.js');
-      assert(!r.body.listings.some((x) => x.id === LISTING_B), 'demo listing never in feed');
+      const demoRow = r.body.listings.filter((x) => x.id === LISTING_B)[0];
+      assert(demoRow, 'demo listing IS in feed (PR #59)');
+      eq(demoRow.isDemo, true, 'demo row carries isDemo');
+      eq(demoRow.title, 'Demo Camera', 'demo title');
+      assert(r.body.listings.findIndex((x) => x.id === LISTING_A) < r.body.listings.findIndex((x) => x.id === LISTING_B), 'real listing sorts before the demo row');
       assert(!r.body.listings.some((x) => x.id === LISTING_STUB), 'legacy stub never in feed');
     });
     await test('API: GET ?id= returns one listing with ALL its media', async () => {
@@ -423,8 +433,8 @@ async function runFrontendSection() {
     }
     if (u.pathname === '/api/listings' && method === 'GET') {
       const rows = Object.keys(server.listings).map((k) => server.listings[k])
-        .filter((r) => r.status === 'active' && !r.demo)
-        .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
+        .filter((r) => r.status === 'active')
+        .sort((a, b) => ((a.demo ? 1 : 0) - (b.demo ? 1 : 0)) || ((b.createdAtMs || 0) - (a.createdAtMs || 0)))
         .map((r) => ({
           id: r.uuid, title: r.title, description: r.description, category: r.category,
           subcategory: r.subcategory || null, brand: r.brand || null, condition: r.condition || 'used',
@@ -433,7 +443,7 @@ async function runFrontendSection() {
           hasDiagnostic: !!r.hasDiagnostic,
           photoCount: (r.media || []).filter((m) => m.kind === 'photo').length,
           country: r.country || null, city: r.city || null, status: r.status,
-          sellerUid: r.sellerUid, sellerName: r.sellerName,
+          sellerUid: r.sellerUid, sellerName: r.sellerName, isDemo: !!r.demo,
           createdAt: new Date(r.createdAtMs).toISOString(), priceSig: 'sig-' + r.uuid,
           photo: ((r.media || []).filter((m) => m.kind === 'photo')[0] || {}).ref || null,
         }));
@@ -569,6 +579,16 @@ async function runFrontendSection() {
   winB.listings = [];
   winB.orders = [];
 
+  // PR #59: the server holds a seeded demo row (the client never posts
+  // demos — they arrive from the server seed), so Device B must see it
+  // in the merged feed with demo:true.
+  server.listings[DEMO_UUID] = {
+    uuid: DEMO_UUID, title: 'Demo Phone', description: 'demo', category: 'phones',
+    condition: 'used', pricePi: 10, defects: '', grade: 'good', hasVideo: false,
+    country: 'Egypt', city: 'Cairo', status: 'active', sellerUid: SELLER, sellerName: 'Seller One',
+    createdAtMs: NOW - D, demo: true, media: [{ kind: 'photo', ref: PHOTO1 }],
+  };
+
   await test('UI: second device fetching the feed sees the listing with its photo and can open it', async () => {
     await winB.fetchServerListings();
     await flush();
@@ -583,7 +603,10 @@ async function runFrontendSection() {
     assert(l.priceSig, 'priceSig carried on the row');
     assert(winB.listingHasPhoto(l), 'listingHasPhoto true — it may appear in the store');
     assert(winB.sortedListings().some((x) => x.uuid === LISTING_A), 'sortedListings includes it');
-    assert(!winB.serverListings.some((x) => x.demo), 'no demo rows in the merged feed');
+    assert(winB.serverListings.some((x) => x.demo), 'demo rows ARE in the merged feed (PR #59)');
+    const demoMerged = winB.serverListings.filter((x) => x.demo)[0];
+    eq(demoMerged.uuid, DEMO_UUID, 'the merged demo row is the seeded demo');
+    assert(winB.serverListings.findIndex((x) => x.uuid === LISTING_A) < winB.serverListings.findIndex((x) => x.demo), 'real listing sorts before the demo row');
   });
   await test('UI: home grid renders the server listing', async () => {
     winB.view = { name: 'home' };

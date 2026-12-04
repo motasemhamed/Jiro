@@ -22,12 +22,14 @@
 //   resurrects it); any other row becomes active.
 //
 // GET  /api/listings  (public, no auth)
-//   Active listings, latest first, cap 50. Each feed row carries ONLY
-//   its first photo (one listing_media row) to keep the payload sane,
-//   plus a server-computed priceSig (the HMAC the buy flow needs —
+//   Active listings, real listings first then demo rows, latest first,
+//   cap 300 (270 demo products + the real store). Each feed row carries
+//   ONLY its first photo (one listing_media row) to keep the payload
+//   sane, plus a server-computed priceSig (the HMAC the buy flow needs —
 //   computed with the same lib.signListingPrice the sign endpoint uses,
 //   so a server listing is purchasable with the buy flow unchanged).
-//   Never returns demo listings or legacy stubs.
+//   Never returns legacy stubs. Demo rows ARE returned (PR #59) with
+//   isDemo true — the client marks them «عرض تجريبي» and never sells them.
 // GET  /api/listings?id=<uuid>
 //   One listing with ALL its media (photos + video + diagnostic).
 //
@@ -116,6 +118,9 @@ function listingRowToFeed(row, photo, priceSig) {
     // migration has not been applied yet — the client maps it to 'live').
     reviewStatus: row.review_status || null,
     reviewReason: row.review_reason || null,
+    // PR #59: the demo flag travels with the row — the client renders
+    // the «عرض تجريبي» badge and disables buying from it.
+    isDemo: !!row.is_demo,
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
     // WAVE 3 (cluster AB, D8-20): serve the boost so other phones see
     // it — the column exists (boosted_until) but was never written or
@@ -430,13 +435,18 @@ async function handleGetFeed(req, res, reqId) {
     'SELECT l.*, u.pi_username AS seller_username, ' +
     '(SELECT m.storage_ref FROM listing_media m WHERE m.listing_id = l.id AND m.kind = $1 ORDER BY m.created_at ASC LIMIT 1) AS photo ' +
     'FROM listings l LEFT JOIN users u ON u.pi_uid = l.seller_uid ' +
-    "WHERE l.status = 'active' AND l.is_demo = FALSE AND l.legacy_stub = FALSE " +
+    "WHERE l.status = 'active' AND l.legacy_stub = FALSE " +
     (reviewOn ? "AND l.review_status = 'approved' " : '') +
     // F11 sunset: a non-demo listing with no video that is older than 30
     // days leaves the public feed (the seller still sees it in their
-    // dashboard with a prompt to add a video). Demo listings are exempt.
-    "AND NOT (NOT l.has_video AND l.created_at < now() - interval '30 days') " +
-    'ORDER BY l.created_at DESC LIMIT 50',
+    // dashboard with a prompt to add a video). Demo listings are exempt
+    // (PR #59: the old clause did NOT exempt them — a video-less demo
+    // row older than 30 days would have vanished).
+    "AND NOT (NOT l.has_video AND NOT l.is_demo AND l.created_at < now() - interval '30 days') " +
+    // PR #59: real listings first, demo rows after; 300 covers the 270
+    // demo products plus the real store (the old LIMIT 50 would have
+    // cut most demo rows out of the feed entirely).
+    'ORDER BY l.is_demo ASC, l.created_at DESC, l.title ASC LIMIT 300',
     ['photo']);
   const out = rows.map((r) => listingRowToFeed(r, r.photo, computePriceSig(r)));
   return res.status(200).json({ ok: true, listings: out, requestId: reqId });
@@ -460,8 +470,11 @@ async function handleGetMine(req, res, reqId) {
     'SELECT l.*, u.pi_username AS seller_username, ' +
     '(SELECT m.storage_ref FROM listing_media m WHERE m.listing_id = l.id AND m.kind = $1 ORDER BY m.created_at ASC LIMIT 1) AS photo ' +
     'FROM listings l LEFT JOIN users u ON u.pi_uid = l.seller_uid ' +
-    "WHERE l.seller_uid = $2 AND l.status = 'active' AND l.is_demo = FALSE AND l.legacy_stub = FALSE " +
-    'ORDER BY l.created_at DESC LIMIT 50',
+    "WHERE l.seller_uid = $2 AND l.status = 'active' AND l.legacy_stub = FALSE " +
+    // PR #59: the owner has 271 rows (1 real + 270 demo) — the old
+    // LIMIT 50 would have hidden most of their own listings, and the
+    // old is_demo filter hid every demo row from its own seller.
+    'ORDER BY l.created_at DESC LIMIT 300',
     ['photo', String(me.uid)]);
   const out = rows.map((r) => listingRowToFeed(r, r.photo, computePriceSig(r)));
   return res.status(200).json({ ok: true, listings: out, requestId: reqId });
@@ -480,7 +493,7 @@ async function handleGetOne(req, res, reqId) {
   // migration is applied). The admin reads it through the review
   // queue detail instead; the seller sees it in their dashboard.
   const reviewOn = await reviewEnabled();
-  if (!row || row.status !== 'active' || row.is_demo || row.legacy_stub ||
+  if (!row || row.status !== 'active' || row.legacy_stub ||
       (reviewOn && row.review_status !== 'approved')) {
     return lib.genericError(res, 404, 'listing_not_found', reqId);
   }
@@ -495,8 +508,8 @@ async function handleGetOne(req, res, reqId) {
 
 /* PR #43: the admin review queue — GET ?action=review-queue
    (admin-only). ?reviewStatus=pending (default) | rejected | all
-   lists active, non-demo, non-stub listings in that review state,
-   oldest first (review in order), cap 50, each with its first photo
+   lists active, non-stub listings in that review state (demo rows are
+   always approved, so they never appear here), oldest first (review in order), cap 50, each with its first photo
    and a hasVideo flag — the video itself is NOT in the list payload
    (one video is up to ~4.2M chars; 50 of them would break the 4.5 MB
    response ceiling — the K5 lesson). ?action=review-queue&id=<uuid>
@@ -547,7 +560,7 @@ async function handleReviewQueue(req, res, reqId) {
     'SELECT l.*, u.pi_username AS seller_username, ' +
     '(SELECT m.storage_ref FROM listing_media m WHERE m.listing_id = l.id AND m.kind = $1 ORDER BY m.created_at ASC LIMIT 1) AS photo ' +
     'FROM listings l LEFT JOIN users u ON u.pi_uid = l.seller_uid ' +
-    "WHERE l.status = 'active' AND l.is_demo = FALSE AND l.legacy_stub = FALSE AND l.review_status = ANY($2) " +
+    "WHERE l.status = 'active' AND l.legacy_stub = FALSE AND l.review_status = ANY($2) " +
     'ORDER BY l.created_at ASC LIMIT 50',
     ['photo', statuses]);
   const out = rows.map((r) => {
