@@ -17,7 +17,7 @@
 // - #7: demo (seeded) listings are NOT purchasable — any order for a catalog
 //   id is rejected outright.
 // - Missed gap: user-listing prices are verified by an HMAC signature
-//   (POST /api/payments/sign, key = PI_API_KEY) bound to listing id +
+//   (POST /api/payments/sign, key = PRICE_SIGN_SECRET) bound to listing id +
 //   display price + signer uid; the seller can never be the payer.
 // - Boost: a flat 2.5 Pi service fee — the order must say boost:true and
 //   the amount must match exactly.
@@ -121,7 +121,8 @@ function displayPriceOf(pricePi) { return round2(pricePi * (1 + COMMISSION_RATE)
 
 // ---- F1: listing price signatures -------------------------------------
 // A listing's price is signed server-side at publish time (sign.js) with
-// HMAC-SHA256 keyed by PI_API_KEY, over kind + listing id + display price +
+// HMAC-SHA256 keyed by PRICE_SIGN_SECRET (required — see priceSignKey),
+// over kind + listing id + display price +
 // signer uid. The signature travels in the order payload, so it crosses
 // Vercel's per-function isolates — unlike an in-memory registry, which
 // cannot be shared between sign.js and approve.js/complete.js (each api
@@ -158,11 +159,21 @@ function listingIdNorm(v) {
 function priceSigMessage(kind, listingId, price, uid) {
   return kind + ':' + listingIdNorm(listingId) + ':' + String(round2(Number(price))) + ':' + String(uid);
 }
-// F4 (M-key): prefer a dedicated signing secret. PRICE_SIGN_SECRET is a
-// random 32+ char string set in Vercel (project jiro-site). Until the
-// owner adds it, PI_API_KEY is the fallback (the old behaviour).
+// F4 (M-key) / PR #55 (M-5): PRICE_SIGN_SECRET is REQUIRED — the dedicated
+// signing secret (random 32+ char string, Vercel project jiro-site,
+// Production + Preview). There is NO fallback: when it is unset, this
+// throws price_sign_secret_missing instead of silently signing with
+// PI_API_KEY (the old behaviour, removed 2026-12-03 — the two keys must
+// never be the same key). apiKey is accepted for call compatibility only
+// and is NEVER used as the signing key.
 function priceSignKey(apiKey) {
-  return process.env.PRICE_SIGN_SECRET || apiKey;
+  const secret = process.env.PRICE_SIGN_SECRET;
+  if (!secret || secret.length === 0) {
+    const err = new Error('price_sign_secret_missing: PRICE_SIGN_SECRET is not set');
+    err.code = 'price_sign_secret_missing';
+    throw err;
+  }
+  return secret;
 }
 // F9 (P1): a same-owner re-sign UPDATES the registry price (in-memory +
 // KV via persistListingRecord in sign.js) — the newest signature is the
@@ -170,25 +181,23 @@ function priceSignKey(apiKey) {
 // an order carrying an old price is rejected after a re-sign.
 function signListingPrice(apiKey, kind, listingId, price, uid) {
   const msg = priceSigMessage(kind, listingId, price, uid);
-  const sig = crypto.createHmac('sha256', priceSignKey(apiKey)).update(msg).digest('hex');
+  const sig = crypto.createHmac('sha256', priceSignKey()).update(msg).digest('hex');
   listingPriceRegistry.set(kind + ':' + listingIdNorm(listingId), { kind, listingId: listingIdNorm(listingId), price: round2(Number(price)), uid: String(uid), sig, at: Date.now() });
   return sig;
 }
 function verifyPriceSig(apiKey, kind, listingId, price, uid, sig) {
-  if (!sig || typeof sig !== 'string' || !apiKey) return false;
+  if (!sig || typeof sig !== 'string') return false;
   const msg = priceSigMessage(kind, listingId, price, uid);
-  // F9 (P4): when PRICE_SIGN_SECRET is set (non-empty), ONLY it verifies.
-  // Signatures keyed by PI_API_KEY from before the secret existed NO LONGER
-  // verify once the secret is set — listings signed with the old key must
-  // be re-signed (see api/README.md). Without the secret, PI_API_KEY is
-  // the fallback (the old behaviour).
-  const secret = process.env.PRICE_SIGN_SECRET;
-  const keys = (secret && secret.length > 0) ? [secret] : [apiKey];
+  // PR #55 (M-5): ONLY PRICE_SIGN_SECRET verifies — resolved by
+  // priceSignKey(), which throws price_sign_secret_missing when the
+  // secret is unset (fail loudly, never fall back to PI_API_KEY).
+  // Signatures keyed by PI_API_KEY NEVER verify now, even ones made
+  // before the secret existed (see api/README.md). The apiKey argument
+  // is accepted for call compatibility only and is never used as the key.
+  const expect = crypto.createHmac('sha256', priceSignKey()).update(msg).digest('hex');
   let ok = false;
-  for (const k of keys) {
-    const expect = crypto.createHmac('sha256', k).update(msg).digest('hex');
-    if (sig.length !== expect.length) continue;
-    try { if (crypto.timingSafeEqual(Buffer.from(sig, 'utf8'), Buffer.from(expect, 'utf8'))) { ok = true; break; } } catch (_) {}
+  if (sig.length === expect.length) {
+    try { ok = crypto.timingSafeEqual(Buffer.from(sig, 'utf8'), Buffer.from(expect, 'utf8')); } catch (_) {}
   }
   if (!ok) return false;
   // Registry consistency (advisory, per-isolate): a recorded entry with the

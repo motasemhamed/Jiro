@@ -59,8 +59,10 @@ user's Pi access token as `Authorization: Bearer <accessToken>`.
   Maps (local dev only) and logs it once.
 - `PRICE_SIGN_SECRET` — a separate random 32+ character string for the
   listing-price HMAC (F4, M-key). The owner adds it in Vercel (project
-  `jiro-site`). Until it is set, `PI_API_KEY` is the fallback; signatures
-  made with either key keep verifying.
+  `jiro-site`, Production + Preview). **Required — there is no fallback
+  (PR #55 / M-5):** when it is unset, signing throws
+  `price_sign_secret_missing` and no signature verifies. Signatures
+  made with `PI_API_KEY` never verify.
 - `DATABASE_URL` — auto-injected by Vercel when the Neon database
   `jiro-testnet` is linked to the project (Production + Preview).
   Plan B: when this var is set, every registry below lives in Postgres
@@ -101,7 +103,7 @@ console checklist item `process_transaction` flips to true.
 - Amount verification covers the 42 seeded listings (price catalog in
   `_lib.js`) AND user-created listings: since F1 every user-listing price is
   signed server-side (`POST /api/payments/sign`, HMAC-SHA256 keyed by
-  `PI_API_KEY`) and the signature is verified before any payment is approved
+  `PRICE_SIGN_SECRET`) and the signature is verified before any payment is approved
   or completed. A server-side listing store is still needed for full
   verification (the in-memory registry is per warm instance).
 - No rate limiting (stateless functions, no external store). Vercel's
@@ -123,7 +125,7 @@ console checklist item `process_transaction` flips to true.
 - Demo (seeded, ids 1-42) listings are NOT purchasable: any order for a
   catalog id is rejected (`invalid:true` -> `payment_amount_mismatch`).
 - `POST /api/payments/sign` `{kind:"listing"|"agreed"|"bid", listingId, pricePi}`
-  + Bearer token: returns an HMAC-SHA256 signature (key `PI_API_KEY`) bound to
+  + Bearer token: returns an HMAC-SHA256 signature (key `PRICE_SIGN_SECRET`) bound to
   kind + listing id + display price + caller uid (`/v2/me`). The frontend
   signs at publish / offer-accept / bid time and stores `priceSig` +
   `priceSellerUid` on the listing/offer/bid. `approve`/`complete` verify the
@@ -202,8 +204,9 @@ console checklist item `process_transaction` flips to true.
   `jiro:verified:sellers` (populate it when the admin approves a
   verification — `setVerifiedSeller`; until that wire-up exists every
   seller is treated as unverified).
-- **M-key / M-tolerance / M-bundle / M-coupon:** HMAC prefers
-  `PRICE_SIGN_SECRET` (verify accepts either key); amount comparison is
+- **M-key / M-tolerance / M-bundle / M-coupon:** HMAC uses ONLY
+  `PRICE_SIGN_SECRET` (PR #55: no fallback — an unset secret fails
+  signing with `price_sign_secret_missing`); amount comparison is
   exact after rounding (0.001); the bundle discount groups by the signed
   `sellerUid`, never by client-supplied `sellerName`; coupons are
   single-use per user (KV `uid+code`, checked at approve/complete time,
@@ -391,10 +394,11 @@ console checklist item `process_transaction` flips to true.
   owned by THIS paymentId does not count as used); at complete the
   reservation is persisted (`markCouponUsed` checks the holder first and
   refuses when another paymentId holds it).
-- **P4 `verifyPriceSig` secret-only**: when `PRICE_SIGN_SECRET` is set
-  (non-empty), ONLY it verifies. **Old `PI_API_KEY`-keyed signatures break**
-  once the secret is set — listings signed with the old key must be
-  re-signed (the frontend re-signs at publish / sign-in time).
+- **P4 `verifyPriceSig` secret-only (PR #55)**: ONLY `PRICE_SIGN_SECRET`
+  verifies, and it is required — an unset secret makes signing throw
+  `price_sign_secret_missing`. **Old `PI_API_KEY`-keyed signatures never
+  verify** — listings signed with the old key must be re-signed (the
+  frontend re-signs at publish / sign-in time).
 - **P5 client IP**: prefer `x-real-ip`, else the LAST `x-forwarded-for`
   entry.
 - **P6 fail hard on Vercel without KV env**: `kvRequired` (500

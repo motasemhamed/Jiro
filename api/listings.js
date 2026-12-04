@@ -127,11 +127,16 @@ function listingRowToFeed(row, photo, priceSig) {
 }
 
 function computePriceSig(row) {
-  const apiKey = process.env.PI_API_KEY;
-  if (!apiKey) return null;
+  // PR #55 (M-5): signing needs PRICE_SIGN_SECRET only (resolved inside
+  // signListingPrice). A missing secret is a configuration failure:
+  // rethrow price_sign_secret_missing so the feed fails loudly (500)
+  // instead of silently serving unsigned listings that can never be
+  // bought. Any other signing error still degrades to null (the
+  // listing is served without a signature, as before).
   try {
-    return lib.signListingPrice(apiKey, 'listing', String(row.id), Number(row.display_price_pi), String(row.seller_uid));
-  } catch (_) {
+    return lib.signListingPrice(process.env.PI_API_KEY, 'listing', String(row.id), Number(row.display_price_pi), String(row.seller_uid));
+  } catch (err) {
+    if (err && err.code === 'price_sign_secret_missing') throw err;
     return null;
   }
 }
