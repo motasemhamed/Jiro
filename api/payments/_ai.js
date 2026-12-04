@@ -524,7 +524,7 @@ function validComparison(json, totalPi, sellerPi, lang) {
 }
 
 // --- run state ---------------------------------------------------------------
-function newRunSummary(evidenceVersion, forced, language) {
+function newRunSummary(evidenceVersion, forced, language, consent) {
   return {
     step: 'prepare',
     stepAttempts: 0,
@@ -535,6 +535,10 @@ function newRunSummary(evidenceVersion, forced, language) {
     language: language || 'ar',
     evidenceVersion: evidenceVersion,
     forced: !!forced,
+    // PR #56 (H-2, decision (ب)): the explicit consent for this run —
+    // { byUid, at } of the admin who confirmed sending the evidence to
+    // Google Gemini. Recorded in the ai_runs summary JSONB; no migration.
+    consent: consent || null,
     manifest: null,
     sellerAnalysis: null,
     buyerAnalysis: null,
@@ -608,6 +612,11 @@ async function startAiRun(opts) {
   if (!UUID_RE.test(String(disputeId || ''))) throw aiError('dispute_not_found', 404);
   const cfg = aiConfigured();
   if (!cfg.ok) throw aiError(cfg.reason, 422);
+  // PR #56 (H-2, decision (ب)): explicit consent is required to start a
+  // run. The endpoint (handleAiPost) enforces it first; this is defence
+  // in depth for direct callers. Without a consenting admin uid the run
+  // never starts — no ai_runs row, no ai_attempts increment.
+  if (!opts.consentByUid || !UUID_RE.test(String(opts.consentByUid))) throw aiError('ai_consent_required', 409);
   const ev = await loadEvidence(db, disputeId);
   if (!ev) throw aiError('dispute_not_found', 404);
   if (ev.dispute.status !== 'open') throw aiError('dispute_not_open', 409);
@@ -634,7 +643,7 @@ async function startAiRun(opts) {
   if (force && Number(ev.dispute.ai_attempts || 0) >= 3) {
     throw aiError('ai_attempts_exceeded', 409);
   }
-  const summary = newRunSummary(version, force, language);
+  const summary = newRunSummary(version, force, language, { byUid: opts.consentByUid, at: new Date().toISOString() });
   const rid = runId();
   const created = await db.withTx(async function (tx) {
     const locked = await tx.queryOne('SELECT * FROM disputes WHERE id = $1 FOR UPDATE', [disputeId]);
