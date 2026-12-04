@@ -467,11 +467,26 @@ CREATE TABLE IF NOT EXISTS verifications (
   decided_at       TIMESTAMPTZ,
   note             TEXT,
   created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+  updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- PR #64 (F4, migration 015, folded): appended here, in migration
+  -- order, so a fresh DB from this file is byte-identical to
+  -- pre-015 schema + migration 015 (PR #61 fold pattern).
+  id_name          TEXT,
+  video_ref        TEXT,
+  consent_at       TIMESTAMPTZ
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_verif_one_pending
   ON verifications (user_uid) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_verif_status ON verifications (status, submitted_at);
+-- PR #64 (F4, migration 015, folded): the column comments, same text.
+COMMENT ON COLUMN verifications.id_photo_ref IS
+  'Vercel Blob URL of the national-ID photo in verifications/<uid>/ — set by verification-submit (PR #64, F4). Returned only to the owning user and to admins via the verification queue.';
+COMMENT ON COLUMN verifications.selfie_ref IS
+  'Vercel Blob URL of the selfie holding the ID in verifications/<uid>/ — set by verification-submit (PR #64, F4). Returned only to the owning user and to admins via the verification queue.';
+COMMENT ON COLUMN verifications.video_ref IS
+  'Vercel Blob URL of the optional verification video in verifications/<uid>/ — set by verification-submit (PR #64, F4).';
+COMMENT ON COLUMN verifications.consent_at IS
+  'When the submitter explicitly consented to server storage + admin review of the documents (PR #64, F4). A submit without consent is refused with 409 verification_consent_required.';
 
 -- ---------------------------------------------------------------------------
 -- 16) staff + 17) staff_permissions — C16 fix: permissions enforced on the
