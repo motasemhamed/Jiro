@@ -12,7 +12,7 @@
 //     behavior change: catName() still falls back en -> ar -> key.
 //   - GUIDE (en+ar, 7 sections each) and LEGAL (en+ar) are byte-identical
 //     (sha256-checked). No api change, no migration, no new key in
-//     window.STRINGS (still 911/language), no new serverless function.
+//     window.STRINGS (915/language after the 4 PR #56 consent keys), no new serverless function.
 //
 // As-found evidence (all in jiro-site/index.html, base PR #51 tree):
 //   - CATEGORY_STRINGS had ONLY en + ar (2 of 10 languages), 27 keys each.
@@ -22,7 +22,8 @@
 //   - catName() is the single rendering path (25 call sites): sell form,
 //     admin filter, chips, category browser.
 //   - GUIDE = en + ar only (7 sections each, sha 89089401d4dae5ce);
-//     LEGAL = en + ar only (sha ad7fa21136d60878).
+//     LEGAL = en + ar only (sha 0d562d6a94f056d0 — PR #56 added privacy
+//     section 9, AI + hosting disclosure, to both languages).
 //
 // Run from this scratch root:
 //   TEST_DATABASE_URL=<redacted>
@@ -50,7 +51,7 @@ const ALL_KEYS = CATS.concat(MAIN_KEYS);
 const NEW_LANGS = ['zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
 
 const GUIDE_SHA = '89089401d4dae5ce';
-const LEGAL_SHA = 'ad7fa21136d60878';
+const LEGAL_SHA = '0d562d6a94f056d0'; // PR #56: section 9 (AI + hosting) added to both privacy packs
 
 let passed = 0, failed = 0, skipped = 0;
 const failures = [];
@@ -252,8 +253,8 @@ async function runFrontendSection() {
   const q = (sel, root) => (root || document).querySelector(sel);
   w.lang = 'en';
 
-  await test('(c1) window.STRINGS still 911 keys/language (no new key)', async () => {
-    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 911, 'STRINGS key count in ' + lang);
+  await test('(c1) window.STRINGS is 915 keys/language (PR #56 added 4 consent keys)', async () => {
+    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 915, 'STRINGS key count in ' + lang);
     await tick(10);
   });
 

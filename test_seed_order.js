@@ -654,16 +654,17 @@ async function runFrontendSection() {
   window.piAccessToken = 'token-admin';
   window.lang = 'en';
 
-  await test('UI: i18n — 911 keys per language, identical sets, 5 seed keys everywhere', async () => {
+  await test('UI: i18n — 915 keys per language, identical sets, 5 seed keys everywhere', async () => {
     const langs = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const sets = {};
     for (const l of langs) {
       const keys = Object.keys(window.STRINGS[l] || {});
       sets[l] = keys;
-      // PR54: 892 was the count before the PR #41–#50 key additions (last i18n
-      // change was PR #50, +3); the live count is 911 — verified by the
-      // pr48/pr49/pr50/pr54 suites. The per-key breakdown is not re-derived.
-      eq(keys.length, 911, 'key count ' + l + ' (live count as of PR #50)');
+      // PR54: 892 was the count before the PR #41–#50 key additions; the last
+      // i18n change was PR #56, +4 consent keys; the live count is 915 —
+      // verified by the pr48/pr49/pr50/pr54 suites. The per-key breakdown is
+      // not re-derived.
+      eq(keys.length, 915, 'key count ' + l + ' (live count as of PR #56)');
     }
     const base = sets.en.slice().sort().join('|');
     for (const l of langs) {

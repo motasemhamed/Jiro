@@ -697,7 +697,7 @@ async function runClientSection() {
     }
   });
 
-  await test('(d4) window.STRINGS is 911 keys/language with both new keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys', async () => {
+  await test('(d4) window.STRINGS is 915 keys/language with both new keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys', async () => {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const counts = {};
@@ -710,7 +710,7 @@ async function runClientSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 911, 'merged count is 911 (904 + 2 PR #47 keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys)');
+    eq(uniq[0], 915, 'merged count is 915 (904 + 2 PR #47 keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys)');
   });
 }
 
