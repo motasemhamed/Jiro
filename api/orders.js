@@ -1328,7 +1328,14 @@ async function handleAiPost(req, res, reqId) {
   const action = body.action;
   try {
     if (action === 'ai-start') {
-      const st = await ai.startAiRun({ disputeId: body.disputeId, force: !!body.force, lang: body.lang });
+      // PR #56 (H-2, decision (ب)): no AI run starts without the explicit
+      // consent confirmed in the admin dialog (body.consent === true).
+      // Checked before startAiRun so a refused start creates no ai_runs
+      // row and consumes no ai_attempt.
+      if (body.consent !== true) {
+        return lib.genericError(res, 409, 'ai_consent_required', reqId);
+      }
+      const st = await ai.startAiRun({ disputeId: body.disputeId, force: !!body.force, lang: body.lang, consentByUid: me.uid });
       return res.status(202).json({ ok: true, requestId: reqId, job: st });
     }
     if (action === 'ai-status') {
