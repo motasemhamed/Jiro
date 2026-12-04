@@ -1162,7 +1162,7 @@ function addToCart(id, silent){
   if(listingIsMine(l)){ if(!silent) toast(t("zOwnListing")); return; } /* B8: you cannot buy your own listing */
   if(l.sold || listingHasOpenOrder(id)){ if(!silent) toast(t("zAlreadySold")); return; } /* B8: a sold item cannot go in the cart */
   if(cartItems[id]){ if(!silent) toast(t("zOnlyOne")); return; } /* B8: each listing is one unique item — qty is capped at 1 */
-  if(listingIsDemo(l)){ if(!silent) toast(t("zDemoNotForSale")); return; } /* F1 (#7): demo listings are not for sale */
+  if(listingIsDemo(l) && !demoBuyAllowed()){ if(!silent) toast(t("zDemoNotForSale")); return; } /* F1 (#7): demo listings are not for sale — PR #65: Mainnet only; on Testnet demo products ARE buyable */
   cartItems[id]=1;
   if(!silent) toast(t("addedToCart"));
   renderSidebar();
@@ -1206,7 +1206,7 @@ function cardActionsHTML(l, cls){
   return "<div class=\""+(cls||"card-actions")+"\">"
     + "<button type=\"button\" class=\"act-btn\" data-wish=\""+l.id+"\" aria-pressed=\"false\">"+ICONS.heart+"<span class=\"albl\">"+esc(t("addToWishlist"))+"</span></button>"
     + "<button type=\"button\" class=\"act-btn\" data-save=\""+l.id+"\" aria-pressed=\"false\">"+ICONS.bookmark+"<span class=\"albl\">"+esc(t("saveItem"))+"</span></button>"
-    + (listingIsDemo(l) ? "<button type=\"button\" class=\"act-btn cart\" disabled title=\""+esc(t("zDemoNotForSale"))+"\">"+ICONS.cart+"<span class=\"albl\">"+esc(t("xDemoProduct"))+"</span></button>" : listingIsMine(l) ? "<button type=\"button\" class=\"act-btn cart\" disabled title=\""+esc(t("zOwnListing"))+"\">"+ICONS.cart+"<span class=\"albl\">"+esc(t("addToCart"))+"</span></button>" : "<button type=\"button\" class=\"act-btn cart\" data-cart=\""+l.id+"\">"+ICONS.cart+"<span class=\"albl\">"+esc(t("addToCart"))+"</span></button>") /* WAVE 5 (D6-08): your own listing's cart button is disabled up front, like the demo one — Pay was already disabled, the cart was not */
+    + ((listingIsDemo(l) && !demoBuyAllowed()) ? "<button type=\"button\" class=\"act-btn cart\" disabled title=\""+esc(t("zDemoNotForSale"))+"\">"+ICONS.cart+"<span class=\"albl\">"+esc(t("xDemoProduct"))+"</span></button>" : listingIsMine(l) ? "<button type=\"button\" class=\"act-btn cart\" disabled title=\""+esc(t("zOwnListing"))+"\">"+ICONS.cart+"<span class=\"albl\">"+esc(t("addToCart"))+"</span></button>" : "<button type=\"button\" class=\"act-btn cart\" data-cart=\""+l.id+"\">"+ICONS.cart+"<span class=\"albl\">"+esc(t("addToCart"))+"</span></button>") /* WAVE 5 (D6-08): your own listing's cart button is disabled up front, like the demo one — Pay was already disabled, the cart was not; PR #65: the demo cart lock is Mainnet-only */
     + "<button type=\"button\" class=\"act-btn\" data-compare=\""+l.id+"\" aria-pressed=\"false\">"+ICONS.compare+"<span class=\"albl\">"+esc(t("compareBtn"))+"</span></button>"
     + "</div>";
 }
@@ -1862,6 +1862,11 @@ function fetchMyVerificationStatus(m){
 function newListingUuid(){ if(typeof crypto!=="undefined" && crypto.randomUUID) return crypto.randomUUID(); var s="", h="0123456789abcdef"; for(var i=0;i<36;i++){ if(i===8||i===13||i===18||i===23){ s+="-"; continue; } s+=h[Math.floor(Math.random()*16)]; } return s; }
 function listingServerId(l){ return (l && l.uuid) ? l.uuid : (l ? l.id : null); }
 function listingIsDemo(l){ return !!l && l.demo===true; } /* F9 (C25): demo is a flag on the listing, not an id range — a real listing must never become "demo" by id reuse */
+/* PR #65: demo products are buyable on Testnet only (Test-Pi). On Mainnet
+   (PI_SANDBOX false — the Mainnet host) the demo lock stays exactly as
+   before: real Pi must never pay for a demo product that will never ship.
+   PI_SANDBOX is the existing runtime network flag (MAINNET_HOSTS). */
+function demoBuyAllowed(){ return !!PI_SANDBOX; }
 function isValidPiUid(u){ return typeof u==="string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(u.trim()); }
 function signPrice(kind, listingId, pricePi, extra){
   if(!piAccessToken) return Promise.reject(new Error("PI_AUTH_REQUIRED"));
@@ -2684,7 +2689,7 @@ function renderProduct(m, id){
     + (prodState.coupon ? "<button type=\"button\" class=\"obtn obtn-sand\" id=\"prod-coupon-remove\">"+esc(t("removeBtn"))+"</button>" : "") + "</div>"
     + "<p class=\"hint\" style=\"margin-top:.35rem\">"+esc(t("xCouponHint"))+"</p>"
     + "<p class=\"alert\" id=\"prod-coupon-err\" role=\"alert\" style=\"display:none;margin-top:.35rem\"></p>"
-    + "<button type=\"button\" class=\"btn btn-accent\" id=\"p-pay\" style=\"margin-top:1rem\" "+(prodState.paying||prodState.paid||l.sold||listingHasOpenOrder(l.id)||isMine||listingIsDemo(l)?"disabled":"")+">"+(prodState.paying ? esc(t("paying")) : l.sold ? esc(t("zAlreadySold")) : listingHasOpenOrder(l.id) ? esc(t("zAlreadyOrdered")) : isMine ? esc(t("zOwnListing")) : listingIsDemo(l) ? esc(t("zDemoNotForSale")) : "π · "+esc(t("payWithPi"))+" — Final pay")+"</button>" /* WAVE 5 (D8-27): the button stays disabled while another order is open for the same item — and says so, instead of failing only on submit */
+    + "<button type=\"button\" class=\"btn btn-accent\" id=\"p-pay\" style=\"margin-top:1rem\" "+(prodState.paying||prodState.paid||l.sold||listingHasOpenOrder(l.id)||isMine||(listingIsDemo(l) && !demoBuyAllowed())?"disabled":"")+">"+(prodState.paying ? esc(t("paying")) : l.sold ? esc(t("zAlreadySold")) : listingHasOpenOrder(l.id) ? esc(t("zAlreadyOrdered")) : isMine ? esc(t("zOwnListing")) : (listingIsDemo(l) && !demoBuyAllowed()) ? esc(t("zDemoNotForSale")) : "π · "+esc(t("payWithPi"))+" — Final pay")+"</button>" /* WAVE 5 (D8-27): the button stays disabled while another order is open for the same item — and says so, instead of failing only on submit; PR #65: the demo pay lock is Mainnet-only */
     + "<p class=\"note\" style=\"margin-top:.5rem;font-size:.8rem;font-weight:700;color:var(--ok)\">✓ "+esc(t("finalPayNote"))+"</p>"
     + (prodState.phases.length ? "<ol class=\"phases\">"
       + (prodState.phases.indexOf("created")>=0 ? "<li>✓ "+esc(t("payStep1"))+"</li>" : "")
@@ -2718,7 +2723,7 @@ function payForListing(m, l){
      own rules at payment time — anything a buyer-side script put into
      prodState is discarded here. */
   if(listingIsMine(l)){ prodState.payError=t("zOwnListing"); renderProduct(m, l.id); return; } /* B8: you cannot buy your own listing */
-  if(listingIsDemo(l)){ prodState.payError=t("zDemoNotForSale"); renderProduct(m, l.id); return; } /* F1 (#7): demo listings are not for sale */
+  if(listingIsDemo(l) && !demoBuyAllowed()){ prodState.payError=t("zDemoNotForSale"); renderProduct(m, l.id); return; } /* F1 (#7): demo listings are not for sale — PR #65: Mainnet only */
   if(!l.priceSig){ prodState.payError=t("zPriceNotVerified"); renderProduct(m, l.id); return; } /* F1: the price must be server-signed before any Pi charge */
   if(l.sold || listingHasOpenOrder(l.id)){ prodState.payError=t("zAlreadySold"); renderProduct(m, l.id); return; } /* B8: sold while you were looking — no payment starts */
   var ship = appShippingFor(l, prodState.method);
@@ -6557,8 +6562,8 @@ function renderCart(m){
        snapshot before any Pi charge is created — and take it out of the
        cart so it is not charged on the next checkout either. */
     var _snapBefore=snap.length;
-    var _dropped=snap.filter(function(s){ return listingIsMine(s.l) || listingIsDemo(s.l) || s.l.sold || listingHasOpenOrder(s.id); });
-    snap=snap.filter(function(s){ return !listingIsMine(s.l) && !listingIsDemo(s.l) && !s.l.sold && !listingHasOpenOrder(s.id); }); /* F1 (#7): demo listings never reach checkout */
+    var _dropped=snap.filter(function(s){ return listingIsMine(s.l) || (listingIsDemo(s.l) && !demoBuyAllowed()) || s.l.sold || listingHasOpenOrder(s.id); });
+    snap=snap.filter(function(s){ return !listingIsMine(s.l) && !(listingIsDemo(s.l) && !demoBuyAllowed()) && !s.l.sold && !listingHasOpenOrder(s.id); }); /* F1 (#7): demo listings never reach checkout — PR #65: Mainnet only; on Testnet they check out like any listing */
     if(snap.length<_snapBefore){ var _kept={}; snap.forEach(function(s){ _kept[s.id]=true; }); ids.forEach(function(id){ if(!_kept[id]) delete cartItems[id]; }); saveState(); /* WAVE 5 (D6-09/D8-26): say which items were dropped and why — the cart must never empty itself silently at checkout */ toast(_dropped.map(function(s){ var _why=listingIsMine(s.l)?t("zOwnListing"):listingIsDemo(s.l)?t("zDemoNotForSale"):t("zAlreadySold"); return s.l.title+" — "+_why; }).join(" · ")); renderCart(m); }
     if(snap.length===0){ cartPaying=false; btn.disabled=false; btn.textContent="π · "+t("checkoutCart"); return; }
     var sItemsTotal=0, sBySeller={};
@@ -6982,7 +6987,7 @@ function offerCardHTML(o, l, perspective){
 }
 function createOrderAtAgreedPrice(l, agreedDisplayPrice, memo, sig){
   if(listingIsMine(l)) return Promise.reject(new Error("LISTING_OWN")); /* B8: you cannot buy your own listing */
-  if(listingIsDemo(l)) return Promise.reject(new Error("DEMO_LISTING")); /* F1 (#7): demo listings are not for sale */
+  if(listingIsDemo(l) && !demoBuyAllowed()) return Promise.reject(new Error("DEMO_LISTING")); /* F1 (#7): demo listings are not for sale — PR #65: Mainnet only */
   if(l.sold || listingHasOpenOrder(l.id)) return Promise.reject(new Error("LISTING_UNAVAILABLE")); /* B8/M15: one item, one paid order */
   /* F1: an agreed price is only payable with the seller's server signature
      for it (signed when the offer was accepted / the bid was placed). Without

@@ -125,12 +125,14 @@ async function runSourceSection() {
     assert(listingsJs.indexOf('PR #59') >= 0, 'the PR #59 comment documents the feed change');
   });
 
-  await test('(a2) _lib.js: listingIsDemo + verify refusal + order-create throw', async () => {
+  await test('(a2) _lib.js: listingIsDemo + verify refusal + order-create throw (PR #65: Mainnet only)', async () => {
     assert(libJs.indexOf('async function listingIsDemo(listingId)') >= 0, 'listingIsDemo is defined');
     assert(libJs.indexOf('listingIsSold, listingIsDemo,') >= 0, 'listingIsDemo is exported');
-    assert(libJs.indexOf("if (await listingIsDemo(entry.id)) return { ok: false, code: 'demo_not_for_sale' };") >= 0, 'verifyUserPayment refuses demo rows with the named code');
+    assert(libJs.indexOf('function demoPurchasesAllowed()') >= 0, 'PR #65: demoPurchasesAllowed is defined');
+    assert(libJs.indexOf("if (!demoPurchasesAllowed() && await listingIsDemo(entry.id)) return { ok: false, code: 'demo_not_for_sale' };") >= 0, 'verifyUserPayment refuses demo rows with the named code when demo purchases are NOT allowed (Mainnet)');
     assert(libJs.indexOf("SELECT id FROM listings WHERE id = ANY($1::uuid[]) AND is_demo LIMIT 1") >= 0, 'dbCreateOrderRecord checks the lines for demo rows');
     assert(libJs.indexOf("if (demoRow) throw new Error('demo_not_for_sale');") >= 0, 'dbCreateOrderRecord throws demo_not_for_sale before any write');
+    assert(libJs.indexOf('if (lines.length && !demoPurchasesAllowed()) {') >= 0, 'PR #65: the order-create demo throw is gated on demoPurchasesAllowed');
     assert(libJs.indexOf('PR #59') >= 0, 'the PR #59 comment documents the demo guard');
   });
 
@@ -414,6 +416,18 @@ async function runApiSection() {
   function demoOrder(demo, sig) {
     return { listingId: demo.id, sellerUid: OWNER59, displayPrice: Number(demo.display_price_pi), shipping: 0.6, priceSig: sig || null };
   }
+  // PR #65: the demo refusal is Mainnet-only now. _db.network() reads
+  // APP_NETWORK on every call, so flipping the env flips the gate.
+  // The (b4)/(b5)/(b6) refusal tests run under mainnet; everything
+  // else in this suite runs under the default (testnet).
+  async function withNetwork(net, fn) {
+    const prev = process.env.APP_NETWORK;
+    process.env.APP_NETWORK = net;
+    try { return await fn(); } finally {
+      if (prev === undefined) delete process.env.APP_NETWORK;
+      else process.env.APP_NETWORK = prev;
+    }
+  }
   async function cleanAll() {
     // Deleting a row's media syncs listings.photo_count/has_video
     // (trg_listing_media_sync), which fires the DEFERRED media gate
@@ -501,9 +515,11 @@ async function runApiSection() {
       const demo = await demoRow();
       const order = { listingId: demo.id, sellerUid: OWNER59, displayPrice: Number(demo.display_price_pi), shipping: 0.6 };
       let threw = null;
-      try {
-        await lib.dbCreateOrderRecord(payid('b4'), BUYER59, order, round2(Number(demo.display_price_pi) + 0.6), oid(1));
-      } catch (e) { threw = e; }
+      await withNetwork('mainnet', async () => {
+        try {
+          await lib.dbCreateOrderRecord(payid('b4'), BUYER59, order, round2(Number(demo.display_price_pi) + 0.6), oid(1));
+        } catch (e) { threw = e; }
+      });
       assert(threw, 'dbCreateOrderRecord throws for a demo listing');
       eq(threw && threw.message, 'demo_not_for_sale', 'the throw names demo_not_for_sale');
       eq(await orderByPayment(payid('b4')), null, 'no orders row was created');
@@ -532,9 +548,10 @@ async function runApiSection() {
         return { ok: true, json: async () => dto, text: async () => JSON.stringify(dto) };
       };
       try {
+        // PR #65: the refusal is Mainnet-only — run the approve under mainnet.
         const req = fakeReq({ method: 'POST', token: 'token-buyer59', body: { paymentId: payid('b5'), order: demoOrder(demo, feedRow.priceSig) } });
         const res = fakeRes();
-        await approveHandler(req, res);
+        await withNetwork('mainnet', async () => { await approveHandler(req, res); });
         eq(res.statusCode, 409, 'status is 409, got ' + res.statusCode + ' ' + JSON.stringify(res.body));
         eq(res.body && res.body.error, 'demo_not_for_sale', 'error is demo_not_for_sale');
         eq(approveCalls, 0, 'no Pi approve call was made');
@@ -556,9 +573,10 @@ async function runApiSection() {
       const savedFetch = global.fetch;
       global.fetch = async () => ({ ok: true, json: async () => ({}), text: async () => ('') });
       try {
+        // PR #65: the refusal is Mainnet-only — run the complete under mainnet.
         const req = fakeReq({ method: 'POST', token: 'token-buyer59', body: { paymentId: payid('b6'), txid: 'tx-' + payid('b6'), order } });
         const res = fakeRes();
-        await completeHandler(req, res);
+        await withNetwork('mainnet', async () => { await completeHandler(req, res); });
         eq(res.statusCode, 409, 'status is 409, got ' + res.statusCode + ' ' + JSON.stringify(res.body));
         eq(res.body && res.body.error, 'demo_not_for_sale', 'error is demo_not_for_sale');
         eq(res.body && res.body.refundPending, true, 'refundPending is true (money moved at Pi)');
@@ -580,7 +598,11 @@ async function runApiSection() {
       const demo = await demoRow();
       const amount = round2(Number(demo.display_price_pi) + 0.6);
       const stubPay = async () => ({ paymentId: 'stub-refund-b7', txid: 'stub-refund-tx-b7' });
-      const out = await releaseDb.recoverPaidWithoutOrder({ paymentId: payid('b6'), buyerUid: BUYER59, apiKey: 'test-dummy-pi-key', pay: stubPay });
+      // PR #65: the demo refund is Mainnet-only — on Testnet the demo
+      // purchase succeeds, so recover finds the escrow order instead
+      // of refunding. Run the recover under mainnet.
+      const out = await withNetwork('mainnet', async () =>
+        releaseDb.recoverPaidWithoutOrder({ paymentId: payid('b6'), buyerUid: BUYER59, apiKey: 'test-dummy-pi-key', pay: stubPay }));
       eq(out.recovered, 'refunded', 'recovered=refunded, got ' + JSON.stringify(out));
       eq(out.reason, 'demo_not_for_sale', 'the refund carries the demo reason');
       assert(out.serverOrderId, 'refund shell has a server order id');
@@ -830,13 +852,21 @@ async function runFrontendSection() {
     assert(body.indexOf('Demo product') >= 0, 'the home grid shows the Demo product badge');
   });
 
-  await test('(c5) addToCart refuses a demo listing (toast + nothing in the cart); a real listing adds', async () => {
+  await test('(c5) addToCart refuses a demo listing on Mainnet (toast + nothing in the cart); Testnet ADDS it; a real listing adds on both', async () => {
     const demo = { id: 999002, uuid: 'demo-uuid-2', demo: true, title: 'Demo', category: 'electronics', pricePi: 8, displayPricePi: 8.16, status: 'active', sellerUid: OWNER59, priceSellerUid: OWNER59 };
     const real = { id: 999003, uuid: 'real-uuid-2', demo: false, title: 'Real', category: 'electronics', pricePi: 100, displayPricePi: 102, status: 'active', sellerUid: SELLER59, priceSellerUid: SELLER59, hasVideo: true, photoCount: 1 };
     w.listings.push(demo, real);
+    // PR #65: the demo lock is Mainnet-only — this jsdom boots on the
+    // Testnet host (PI_SANDBOX true), so flip the flag for the refusal.
+    w.PI_SANDBOX = false;
+    eq(w.demoBuyAllowed(), false, 'Mainnet: demoBuyAllowed() is false');
     w.addToCart(999002);
-    eq(w.cartItems[999002], undefined, 'the demo listing is NOT in the cart');
-    eq(dom.window.document.getElementById('toast').textContent, w.t('zDemoNotForSale'), 'the toast says the demo is not for sale');
+    eq(w.cartItems[999002], undefined, 'Mainnet: the demo listing is NOT in the cart');
+    eq(dom.window.document.getElementById('toast').textContent, w.t('zDemoNotForSale'), 'Mainnet: the toast says the demo is not for sale');
+    w.PI_SANDBOX = true;
+    eq(w.demoBuyAllowed(), true, 'Testnet: demoBuyAllowed() is true');
+    w.addToCart(999002);
+    eq(w.cartItems[999002], 1, 'Testnet: the demo listing IS in the cart');
     w.addToCart(999003);
     eq(w.cartItems[999003], 1, 'the real listing IS in the cart');
   });

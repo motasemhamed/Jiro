@@ -610,7 +610,9 @@ async function verifyUserPayment(apiKey, me, paymentId, opts) {
         if (await listingIsSold(entry.id)) return { ok: false, code: 'listing_sold' };
         // PR #59: a demo listing is never for sale — refuse with a named
         // code before the Pi approve call, so no escrow ever starts.
-        if (await listingIsDemo(entry.id)) return { ok: false, code: 'demo_not_for_sale' };
+        // PR #65: Testnet only — on Testnet demo products ARE buyable
+        // (Test-Pi); on Mainnet the refusal stands exactly as before.
+        if (!demoPurchasesAllowed() && await listingIsDemo(entry.id)) return { ok: false, code: 'demo_not_for_sale' };
       }
       if (o.order.priceSigKind !== 'agreed' && !o.order.bidSig) {
         for (const entry of soldIds) {
@@ -931,6 +933,14 @@ async function listingIsSold(listingId) {
 // (legacy rows predate the demo flag). Errors fail CLOSED (throw) — a
 // DB failure must not let a demo row be bought; verifyUserPayment and
 // dbCreateOrderRecord both rely on this.
+// PR #65: demo purchases are buyable on Testnet only. demoPurchasesAllowed
+// reads the server network (APP_NETWORK via _db.network()) — never the
+// client. On Mainnet it is false and the PR #59 refusal stands exactly
+// as before. Any error (bad APP_NETWORK, no DB) fails CLOSED to false:
+// a broken network value must never open a Mainnet demo sale.
+function demoPurchasesAllowed() {
+  try { return dbm().network() === 'testnet'; } catch (e) { return false; }
+}
 async function listingIsDemo(listingId) {
   if (!dbEnabled()) return false;
   if (!dbIsUuidListingId(listingId)) return false;
@@ -1355,7 +1365,8 @@ async function dbCreateOrderRecord(paymentId, buyerUid, order, amount, serverOrd
     // write, so a crafted order for a demo row creates no order, no
     // items, no user rows. verifyUserPayment catches it earlier in the
     // normal flow; this is the last line of defence (recover / replay).
-    if (lines.length) {
+    // PR #65: Testnet only — same rule as verifyUserPayment.
+    if (lines.length && !demoPurchasesAllowed()) {
       const demoRow = await tx.queryOne(
         'SELECT id FROM listings WHERE id = ANY($1::uuid[]) AND is_demo LIMIT 1',
         [lines.map((ln) => ln.listingId)]
@@ -2214,7 +2225,7 @@ module.exports = {
   dbEnabled, hasStaffPermission, dbUpsertUser, dbCreateOrderRecord,
   dbOrderRecord, dbGetPaymentRow, dbCreateRefundOrderRecord,
   dbSetVerification, dbLoadOrderForPayout, dbSellerShareForOrder,
-  dbOrderSellerUid, listingIsSold, listingIsDemo, dbWithTx,
+  dbOrderSellerUid, listingIsSold, listingIsDemo, demoPurchasesAllowed, dbWithTx,
   isTestPaymentId, isTestOrder, TEST_SEED_PREFIX,
   recordAdminAudit, recordAdminAuditTx,
   A2U_DAILY_CAP_PI, a2uDailyTotal, checkA2UDailyCap,
