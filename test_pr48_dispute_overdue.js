@@ -520,7 +520,7 @@ async function runFrontendSection() {
     assert(h.indexOf('Overdue — escalated to a senior arbitrator') >= 0, 'the overdue card shows the red overdue badge');
   });
 
-  await test('(c4) window.STRINGS is 922 keys/language with xOverdueDisputes translated', async () => {
+  await test('(c4) window.STRINGS is 923 keys/language with xOverdueDisputes translated', async () => {
     const STRINGS = w.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const counts = {};
@@ -532,7 +532,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 922, 'merged count is 922 (906 + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys)');
+    eq(uniq[0], 923, 'merged count is 923 (906 + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key)');
     eq(STRINGS.en.xOverdueDisputes, 'Overdue disputes', 'en value is authored');
     eq(STRINGS.ar.xOverdueDisputes, 'نزاعات متأخرة', 'ar value is authored');
   });

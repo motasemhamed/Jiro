@@ -125,9 +125,9 @@ async function runFrontendSection() {
     }
   });
 
-  await test('(a2) i18n key count is now 922 per language (900 + 4 PR #43 review keys + 2 PR #47 Blob keys + 1 PR #48 overdue key + 1 PR #49 deliver-no-tracking key + 3 PR #50 saved-on-device keys + 4 PR #56 consent keys + 7 PR #57 health keys)', async () => {
+  await test('(a2) i18n key count is now 923 per language (900 + 4 PR #43 review keys + 2 PR #47 Blob keys + 1 PR #48 overdue key + 1 PR #49 deliver-no-tracking key + 3 PR #50 saved-on-device keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key)', async () => {
     for (const lang of LANGS) {
-      eq(Object.keys(w.STRINGS[lang] || {}).length, 922, 'key count in ' + lang);
+      eq(Object.keys(w.STRINGS[lang] || {}).length, 923, 'key count in ' + lang);
     }
   });
 

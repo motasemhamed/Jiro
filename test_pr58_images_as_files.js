@@ -17,7 +17,7 @@
 //   - test_audit_sweep.js: one assertion message updated ('bundled
 //     imageAsset data URL' -> 'bundled imageAsset URL'); the assertion
 //     itself is value-based and unchanged.
-//   - No api change, no migration, no new i18n keys (922/language, as PR #57).
+//   - No api change, no migration, no new i18n keys (923/language — PR #59 adds 1 demo key).
 //
 // Residual, documented: the `controller` entry was labelled
 // data:image/png in the page but its bytes decode as JPEG, so the file is
@@ -376,7 +376,7 @@ async function runSourceSection() {
       assert(c.indexOf('assets/demo') === -1, 'no demo-file reference in ' + path.relative(SITE, f));
     }
     const migs = fs.readdirSync(path.join(__dirname, 'plan-b', 'migrations'));
-    assert(!migs.some((f) => f.indexOf('012-') === 0), 'no new migration file (011 is the latest)');
+    assert(!migs.some((f) => f.indexOf('014-') === 0), 'no new migration file (013 is the latest — PR #59 adds 012 + 013)');
   });
 }
 
@@ -464,11 +464,11 @@ async function runFrontendSection() {
     eq(bad.length, 0, 'no img anywhere still points at a data: URL');
   });
 
-  await test('(b5) merged i18n is still 922 keys/language (no new keys)', async () => {
+  await test('(b5) merged i18n is 923 keys/language (PR #59 adds 1 demo key)', async () => {
     const STRINGS = w.STRINGS;
     eq(Object.keys(STRINGS).length, 10, '10 languages');
     for (const lang of LANGS) {
-      eq(Object.keys(STRINGS[lang] || {}).length, 922, 'i18n keys in ' + lang);
+      eq(Object.keys(STRINGS[lang] || {}).length, 923, 'i18n keys in ' + lang);
     }
   });
 

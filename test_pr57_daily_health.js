@@ -20,7 +20,7 @@
 //   - index.html: admin overview section (counts + oldest age per
 //     class) via fetchHealthReport() + healthRowsHTML(). 7 new i18n
 //     keys × 10 (en+ar authored, other 8 machine-translated, flagged
-//     for his review); total keys are 922/language (915 + 7).
+//     for his review); total keys are 923/language (915 + 7 + 1 PR #59 demo key).
 //   - No Sentry, no external service, no new env vars in this PR.
 //
 // Run from this scratch root:
@@ -583,7 +583,7 @@ async function runFrontendSection() {
   w.piAccessToken = 'token-admin';
   w.lang = 'en';
 
-  await test('(c1) merged i18n is 922 keys/language with the 7 xHealth keys everywhere', async () => {
+  await test('(c1) merged i18n is 923 keys/language with the 7 xHealth keys everywhere', async () => {
     const STRINGS = w.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const KEYS = ['xHealthTitle', 'xHealthStuckPayouts', 'xHealthPaidWithoutOrder', 'xHealthAiFailures', 'xHealthStaleEscrow', 'xHealthOldest', 'xHealthNoReport'];
@@ -599,7 +599,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 922, 'merged count is 922 (915 + 7 PR #57 health keys)');
+    eq(uniq[0], 923, 'merged count is 923 (915 + 7 PR #57 health keys + 1 PR #59 demo key)');
     eq(STRINGS.en.xHealthTitle, 'Daily health', 'en xHealthTitle is authored');
     eq(STRINGS.ar.xHealthTitle, 'الصحة اليومية', 'ar xHealthTitle is authored');
     ok(allOk, 'all 7 xHealth keys present, non-empty, translated in all 10 languages');
