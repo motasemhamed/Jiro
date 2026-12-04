@@ -684,9 +684,14 @@ DECLARE
   v_photo  INT;
   v_video  BOOLEAN;
   v_status TEXT;
+  v_demo   BOOLEAN;
 BEGIN
-  SELECT photo_count, has_video, status INTO v_photo, v_video, v_status
+  SELECT photo_count, has_video, status, is_demo INTO v_photo, v_video, v_status, v_demo
     FROM listings WHERE id = NEW.id;
+  -- PR #59: demo rows are showcase products, never sold — exempt.
+  IF v_demo THEN
+    RETURN NEW;
+  END IF;
   IF v_status = 'active' AND (v_photo < 1 OR NOT v_video) THEN
     RAISE EXCEPTION 'missing_listing_media: an active listing needs >= 1 photo and a video'
       USING ERRCODE = 'P0001';
@@ -894,6 +899,18 @@ BEGIN
       RAISE EXCEPTION 'invalid_actor: % cannot mark delivered', p_actor_role
         USING ERRCODE = 'P0001';
     END IF;
+    -- PR #49 (H7): the deliver mark starts the 5-day inspection window
+    -- (release_at = now + 5 days), so it must never land on an order
+    -- with no carrier + tracking recorded. The ship step enforces this
+    -- already, but it is the only path — any order that reached
+    -- 'shipped' another way (legacy row, direct write) could otherwise
+    -- start the timer with zero shipping proof. The carrier is still
+    -- not a party to proving delivery (owner decision 2026-11-28): this
+    -- checks only that carrier + number were recorded at ship time.
+    IF v_tracking_c IS NULL OR v_tracking_n IS NULL THEN
+      RAISE EXCEPTION 'missing_tracking: carrier + number required to mark delivered'
+        USING ERRCODE = 'P0001';
+    END IF;
     UPDATE orders SET status = 'delivered',
       delivered_at = COALESCE(v_delivered_at, now()),
       release_at = COALESCE(v_release_at, now() + interval '5 days')
@@ -979,6 +996,167 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+
+-- ============================================================================
+-- -- PR #61 folded migrations (DB3-11): migrations folded into the canonical schema so a
+-- fresh database built from schema.sql alone matches a database
+-- built as schema.sql + AI migration + 001-013. Folded 2026-12-04.
+--   Folded here: AI migration, 004, 005, 006, 007, 008, 009, 011, 014.
+--   NOT folded: 010 and 012 (their functions — transition_order and
+--     check_listing_media_gate — are replaced IN PLACE above, so the
+--     folded schema carries the current versions); 001, 002, 003
+--     were already in schema.sql; 013 is pure seed DATA (541 INSERTs
+--     of demo products), not schema, and stays a separate file.
+--   Every statement below is idempotent (IF NOT EXISTS / OR REPLACE /
+--     ADD COLUMN IF NOT EXISTS), so re-applying the folded schema
+--     over a migrated database is safe.
+-- ============================================================================
+
+-- --- folded from migration-ai-arbitration.sql (AI arbitration runs) ---
+ALTER TABLE disputes
+  ADD COLUMN IF NOT EXISTS ai_status TEXT NOT NULL DEFAULT 'not_run'
+    CHECK (ai_status IN ('not_run', 'running', 'ready', 'failed', 'unsure'));
+ALTER TABLE disputes
+  ADD COLUMN IF NOT EXISTS ai_error TEXT;
+ALTER TABLE disputes
+  ADD COLUMN IF NOT EXISTS ai_evidence_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE disputes
+  ADD COLUMN IF NOT EXISTS ai_attempts INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS ai_runs (
+  id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  dispute_id          UUID NOT NULL REFERENCES disputes (id) ON DELETE RESTRICT,
+  run_id              TEXT NOT NULL UNIQUE,
+  model               TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'running'
+    CHECK (status IN ('running', 'ready', 'failed', 'unsure')),
+  summary             JSONB NOT NULL DEFAULT '{}'::jsonb,
+  cost_usd_estimate   NUMERIC(10,6) NOT NULL DEFAULT 0,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_ai_runs_dispute_created
+  ON ai_runs (dispute_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_runs_running
+  ON ai_runs (status, updated_at) WHERE status = 'running';
+
+-- --- folded from 004-sync-center.sql (user_state — Sync Center outbox) ---
+
+CREATE TABLE IF NOT EXISTS user_state (
+  user_uid   TEXT NOT NULL REFERENCES users (pi_uid) ON DELETE CASCADE,
+  collection TEXT NOT NULL,
+  item_key   TEXT NOT NULL,
+  payload    JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_uid, collection, item_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_state_user_updated
+  ON user_state (user_uid, updated_at DESC);
+
+-- --- folded from 005-paid-without-order.sql ---
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_refund_shell BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS paid_without_order (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  pi_payment_id    TEXT NOT NULL UNIQUE,
+  payer_uid        TEXT NOT NULL,
+  amount_pi        NUMERIC(12,2) NOT NULL,
+  reason           TEXT NOT NULL,  -- db_order_create_failed | listing_sold |
+                                   -- completed_record_failed | no_order_payload
+  status           TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (status IN ('pending','order_created','refunded',
+                                     'refund_failed','no_action')),
+  server_order_id  UUID,
+  attempts         INT NOT NULL DEFAULT 0,
+  last_error       TEXT,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS paid_without_order_status_created_idx
+  ON paid_without_order (status, created_at);
+
+-- updated_at maintenance (same pattern as the other Plan B tables).
+CREATE OR REPLACE FUNCTION paid_without_order_touch_updated_at()
+RETURNS trigger AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS paid_without_order_updated_at ON paid_without_order;
+CREATE TRIGGER paid_without_order_updated_at
+  BEFORE UPDATE ON paid_without_order
+  FOR EACH ROW EXECUTE FUNCTION paid_without_order_touch_updated_at();
+
+-- --- folded from 006-listing-review.sql ---
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'pending'
+  CHECK (review_status IN ('pending', 'approved', 'rejected'));
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS reviewed_by_uid TEXT;
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS review_reason TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_listings_review_status ON listings (review_status, created_at);
+
+-- Grandfather live listings as approved (see header).
+UPDATE listings SET review_status = 'approved' WHERE status = 'active' AND review_status = 'pending';
+
+-- --- folded from 007-admin-audit.sql (admin_audit — PR #45) ---
+CREATE TABLE IF NOT EXISTS admin_audit (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  actor_uid TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT,
+  target_id TEXT,
+  decision TEXT,
+  detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_audit_actor_created
+  ON admin_audit (actor_uid, created_at);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_target_created
+  ON admin_audit (target_type, target_id, created_at);
+
+-- --- folded from 008-legacy-listing-sales.sql ---
+CREATE TABLE IF NOT EXISTS legacy_listing_sales (
+  listing_id TEXT PRIMARY KEY,
+  order_id   UUID REFERENCES orders (id) ON DELETE RESTRICT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- --- folded from 009-dispute-escalated-at.sql ---
+ALTER TABLE disputes ADD COLUMN IF NOT EXISTS escalated_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS idx_disputes_overdue
+  ON disputes (deadline_at) WHERE status = 'open' AND escalated_at IS NULL;
+
+-- --- folded from 011-daily-health-reports.sql ---
+CREATE TABLE IF NOT EXISTS daily_health_reports (
+  report_date DATE PRIMARY KEY,
+  payload     JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- --- folded from 014-admin-audit-append-only.sql (PR #61, F2 — append-only trigger) ---
+CREATE OR REPLACE FUNCTION admin_audit_block_mutation()
+RETURNS trigger AS $$
+BEGIN
+  -- PR #61 (F2): admin_audit is append-only. A row is written once, by
+  -- the transaction that made the decision, and never changed or removed.
+  RAISE EXCEPTION 'admin_audit is append-only: % is not allowed', TG_OP
+    USING ERRCODE = 'P0001';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_admin_audit_append_only ON admin_audit;
+CREATE TRIGGER trg_admin_audit_append_only
+  BEFORE UPDATE OR DELETE ON admin_audit
+  FOR EACH ROW EXECUTE FUNCTION admin_audit_block_mutation();
+
 COMMIT;
 
 -- ============================================================================
@@ -996,3 +1174,9 @@ COMMIT;
 --   sync_order_receipt_evidence [F11], payout_ledger_total,
 --   seller_total_sales, transition_order (state machine + C2 gate).
 -- ============================================================================
+
+-- PR #61 addendum (2026-12-04, folded migrations): the tables list
+-- above grows by: ai_runs, user_state, paid_without_order,
+-- admin_audit, legacy_listing_sales, daily_health_reports; the
+-- functions list grows by: paid_without_order_touch_updated_at,
+-- admin_audit_block_mutation (+ trigger trg_admin_audit_append_only).

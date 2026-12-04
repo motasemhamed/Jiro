@@ -782,7 +782,7 @@ async function runFrontendSection() {
   w.piAccessToken = 'token-buyer59';
   w.lang = 'en';
 
-  await test('(c1) merged i18n is 924 keys/language with xDemoProduct everywhere', async () => {
+  await test('(c1) merged i18n is 925 keys/language with xDemoProduct everywhere', async () => {
     const STRINGS = w.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const counts = {};
@@ -795,7 +795,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'all languages have the same key count (got ' + JSON.stringify(counts) + ')');
-    eq(uniq[0], 924, 'merged count is 924 (923 + 1 PR #60 key)');
+    eq(uniq[0], 925, 'merged count is 925 (924 + 1 PR #61 key)');
     eq(STRINGS.en.xDemoProduct, 'Demo product', 'en xDemoProduct is authored');
     eq(STRINGS.ar.xDemoProduct, 'عرض تجريبي', 'ar xDemoProduct is authored');
   });

@@ -119,6 +119,15 @@ module.exports = async (req, res) => {
         await tx.query(
           "INSERT INTO escrow_events (order_id, event_type, amount_pi, actor_uid, actor_role, network) VALUES ($1, 'paid', 102.60, $2, 'buyer', 'testnet')",
           [orderRow.id, ownerUid]);
+        // PR #61 (F2): the seed is an admin action — log it in the
+        // SAME transaction as the seeded rows, so a failed audit
+        // write rolls the seed back instead of completing with no
+        // record.
+        await lib.recordAdminAuditTx(tx, {
+          actorUid: me.uid, action: 'seed_test_order', targetType: 'order',
+          targetId: serverOrderId, decision: 'created',
+          detail: { listingId: listingId, paymentId: paymentId },
+        });
         return { orderId: orderRow.id };
       });
       return res.status(200).json({
@@ -166,6 +175,11 @@ module.exports = async (req, res) => {
     return res.status(200).json({ ok: true, action: action, uid: uid, verified: action === 'verify-seller', requestId: reqId });
   } catch (err) {
     try { console.error('admin error [' + reqId + ']:', String((err && err.message) || err)); } catch (e) {}
+    // PR #61 (F2): a failed audit write fails the admin action —
+    // surface it as its own code instead of a generic server error.
+    if (String((err && err.message) || '').indexOf('audit_write_failed') === 0) {
+      return lib.genericError(res, 500, 'audit_write_failed', reqId);
+    }
     return lib.genericError(res, 500, 'server_error', reqId);
   }
 };

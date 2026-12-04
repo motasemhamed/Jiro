@@ -1263,7 +1263,9 @@ async function handleDisputeDecide(req, res, reqId) {
   const sameDecision = (row) => row.decision === decision &&
     lib.round2(Number(row.decision_release_pi) || 0) === lib.round2(rel || 0) &&
     lib.round2(Number(row.decision_refund_pi) || 0) === lib.round2(ref || 0);
-  const decided = await db.withTx(async (tx) => {
+  let decided;
+  try {
+    decided = await db.withTx(async (tx) => {
     const row = await tx.queryOne(
       'SELECT id, status, decision, decision_release_pi, decision_refund_pi, decided_at FROM disputes WHERE id = $1',
       [disputeId]);
@@ -1289,19 +1291,25 @@ async function handleDisputeDecide(req, res, reqId) {
       }
       return { error: [409, 'dispute_not_open'] };
     }
+    // PR #61 (F2): the decision and its audit row commit together —
+    // a failed audit write rolls the decision back instead of
+    // completing with no record. Idempotent replays (alreadyRecorded)
+    // never reach this line, so one decision is still one row.
+    await lib.recordAdminAuditTx(tx, {
+      actorUid: me.uid, action: 'dispute_decide', targetType: 'dispute',
+      targetId: disputeId, decision: decision,
+      detail: { releasePi: rel, refundPi: ref },
+    });
     return { alreadyRecorded: false, decision: decision, releasePi: rel, refundPi: ref, decidedAt: updated.decided_at };
   });
+  } catch (err) {
+    if (String((err && err.message) || '').indexOf('audit_write_failed') === 0) {
+      return lib.genericError(res, 500, 'audit_write_failed', reqId);
+    }
+    throw err;
+  }
   if (decided.error) {
     return lib.genericError(res, decided.error[0], decided.error[1], reqId);
-  }
-  // PR #45 (L3): log fresh decisions only — an idempotent replay
-  // (alreadyRecorded) must not write a second row for the same decision.
-  if (!decided.alreadyRecorded) {
-    await lib.recordAdminAudit({
-      actorUid: me.uid, action: 'dispute_decide', targetType: 'dispute',
-      targetId: disputeId, decision: decided.decision,
-      detail: { releasePi: decided.releasePi, refundPi: decided.refundPi },
-    });
   }
   return res.status(200).json({
     ok: true, requestId: reqId, disputeId: disputeId, decision: decided.decision,

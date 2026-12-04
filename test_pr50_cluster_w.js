@@ -234,9 +234,9 @@ async function runFrontendSection() {
   const toastText = () => { const el = document.getElementById('toast'); return el ? el.textContent : ''; };
   w.lang = 'en';
 
-  await test('(c1) window.STRINGS is 924 keys/language with all 7 new wordings exact', async () => {
+  await test('(c1) window.STRINGS is 925 keys/language with all 7 new wordings exact', async () => {
     for (const lang of LANGS) {
-      eq(Object.keys(w.STRINGS[lang] || {}).length, 924, 'key count in ' + lang);
+      eq(Object.keys(w.STRINGS[lang] || {}).length, 925, 'key count in ' + lang);
       for (const key of Object.keys(NEW_VALUES)) {
         eq(w.STRINGS[lang][key], NEW_VALUES[key][lang], key + ' in ' + lang);
       }

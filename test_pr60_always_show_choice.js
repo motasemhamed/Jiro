@@ -101,7 +101,9 @@ async function runSourceSection() {
         else if (f.name.endsWith('.js')) apiFiles.push(path.join(d, f.name));
       }
     })(path.join(SITE, 'api'));
-    eq(apiFiles.length, 17, 'api/ still has 17 js files (12 Vercel functions)');
+    // PR #61 (F5): 17 -> 16 — the dead api/_lib.js is deleted. Still 12
+    // Vercel functions: the deleted file was a lib, not an endpoint.
+    eq(apiFiles.length, 16, 'api/ still has 16 js files (12 Vercel functions)');
   });
 }
 
@@ -179,7 +181,7 @@ async function runFrontendSection() {
   const clickRole = (dom, role) => q(dom, '#obRoles .rolecard[data-role="' + role + '"]').click();
   const submitOb = (dom) => q(dom, '#obContinue').click();
 
-  await test('(b1) i18n is 924 keys/language with xWelcomeBackChoice everywhere', async () => {
+  await test('(b1) i18n is 925 keys/language with xWelcomeBackChoice everywhere', async () => {
     const dom = bootDom();
     await flush();
     const STRINGS = dom.window.STRINGS;
@@ -193,7 +195,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'all languages have the same key count (got ' + JSON.stringify(counts) + ')');
-    eq(uniq[0], 924, 'merged count is 924 (923 + 1 PR #60 key)');
+    eq(uniq[0], 925, 'merged count is 925 (924 + 1 PR #61 key)');
     eq(STRINGS.en.xWelcomeBackChoice, "Welcome back — you're already signed in. Pick a role and tap Continue.", 'en xWelcomeBackChoice is authored');
     eq(STRINGS.ar.xWelcomeBackChoice, 'أهلاً بعودتك — أنت مسجّل الدخول بالفعل. اختر الدور واضغط متابعة.', 'ar xWelcomeBackChoice is authored');
   });

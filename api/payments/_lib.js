@@ -767,6 +767,12 @@ async function storeSet(map, mapKey, kvKey, value) {
 // so this file stays loadable without the driver installed.
 function dbEnabled() { return !!process.env.DATABASE_URL; }
 function dbm() { return require('./_db.js'); }
+
+// PR #61 (F2): expose the DB transaction helper so handlers can write
+// a ledger row and its audit row in ONE transaction (a2u.js stepped
+// complete). Throws when the DB is off — callers must guard with
+// dbEnabled() first.
+async function dbWithTx(fn) { return dbm().withTx(fn); }
 function dbMs(v) {
   if (!v) return null;
   if (v instanceof Date) return v.getTime();
@@ -1133,6 +1139,16 @@ async function dbSetVerification(uid, approved, decidedByUid) {
       'UPDATE users SET is_verified_seller = $2 WHERE pi_uid = $1',
       [String(uid), approved !== false]
     );
+    // PR #61 (F2): the verification decision is an admin action — log it
+    // in the SAME transaction, so a failed audit write rolls the whole
+    // verification back instead of completing with no record.
+    await recordAdminAuditTx(tx, {
+      actorUid: decidedByUid ? String(decidedByUid) : '',
+      action: approved ? 'verification_approve' : 'verification_reject',
+      targetType: 'user', targetId: String(uid),
+      decision: approved ? 'approved' : 'rejected',
+      detail: {},
+    });
   });
   return true;
 }
@@ -2026,30 +2042,76 @@ function genericError(res, status, code, reqId) {
   return res.status(status).json({ error: code, requestId: id });
 }
 
-// PR #45 (L3): admin audit log — one row per admin decision (dispute
-// decide, listing review approve/reject, insurance approve&pay).
-// Best-effort by design: writes to admin_audit (migration 007) when the
-// DB is enabled and returns true; returns false — NEVER throws — when
-// the DB is off or the table is missing (migration not yet applied), so
-// a decision is never blocked by the audit write. Callers log only real
-// state changes (a fresh decision / a review flip), never idempotent
-// replays, so one decision is one row.
+// PR #45 (L3) + PR #61 (F2): admin audit log — one row per admin action
+// (dispute decide, listing review approve/reject, insurance approve&pay,
+// verification approve/reject, A2U payouts, seed-test-order, overdue
+// escalation). Callers log only real state changes (a fresh decision /
+// a review flip), never idempotent replays, so one decision is one row.
+//
+// Two writers:
+//   recordAdminAuditTx(tx, fields) — the transactional writer. Runs the
+//     INSERT on the caller's withTx client and THROWS on any failure, so
+//     the caller's transaction rolls back and the action fails instead
+//     of completing with no record (fail-closed). This is the writer
+//     every admin action must use when its state change runs in a tx.
+//   recordAdminAudit(fields) — best-effort, kept ONLY for contexts where
+//     the money already moved (a completed Pi payout cannot be rolled
+//     back): returns true/false and LOGS the failure loudly instead of
+//     swallowing it silently, so a missing record is visible, never
+//     silent. Callers that get false must flag it on the response.
+const ADMIN_AUDIT_INSERT =
+  'INSERT INTO admin_audit (actor_uid, action, target_type, target_id, decision, detail) VALUES ($1, $2, $3, $4, $5, $6::jsonb)';
+function adminAuditParams(fields) {
+  return [
+    String((fields && fields.actorUid) || ''),
+    String((fields && fields.action) || ''),
+    (fields && fields.targetType) ? String(fields.targetType) : null,
+    (fields && fields.targetId) ? String(fields.targetId) : null,
+    (fields && fields.decision) ? String(fields.decision) : null,
+    JSON.stringify((fields && fields.detail) || {}),
+  ];
+}
+async function recordAdminAuditTx(tx, fields) {
+  try {
+    await tx.query(ADMIN_AUDIT_INSERT, adminAuditParams(fields));
+  } catch (err) {
+    throw new Error('audit_write_failed: ' + String((err && err.message) || err));
+  }
+  return true;
+}
 async function recordAdminAudit(fields) {
   if (!dbEnabled()) return false;
   try {
-    await dbm().query(
-      'INSERT INTO admin_audit (actor_uid, action, target_type, target_id, decision, detail) VALUES ($1, $2, $3, $4, $5, $6::jsonb)',
-      [
-        String((fields && fields.actorUid) || ''),
-        String((fields && fields.action) || ''),
-        (fields && fields.targetType) ? String(fields.targetType) : null,
-        (fields && fields.targetId) ? String(fields.targetId) : null,
-        (fields && fields.decision) ? String(fields.decision) : null,
-        JSON.stringify((fields && fields.detail) || {}),
-      ]
-    );
+    await dbm().query(ADMIN_AUDIT_INSERT, adminAuditParams(fields));
     return true;
-  } catch (_) { return false; }
+  } catch (err) {
+    try { console.error('[audit] admin_audit write failed:', String((err && err.message) || err)); } catch (_) { /* ignore */ }
+    return false;
+  }
+}
+
+// PR #61 (F2 + A2U daily cap, owner decision Q3 = (أ)): rolling-24h cap
+// of 10 Test-Pi on COMPLETED A2U payouts. The ledger is the payouts
+// table (kind = 'a2u', status = 'completed') — both A2U paths record
+// there (release.js via executeDbPayout; a2u.js stepped complete via
+// its own insert), so the sum covers every A2U payout on the DB path.
+// Without a DB there is no ledger and the cap cannot be enforced
+// (a2uDailyTotal returns null); the KV-only path is a degraded local
+// mode and the unenforced state is reported, never hidden.
+const A2U_DAILY_CAP_PI = 10;
+async function a2uDailyTotal() {
+  if (!dbEnabled()) return null;
+  const row = await dbm().queryOne(
+    "SELECT COALESCE(SUM(amount_pi), 0) AS total FROM payouts WHERE kind = 'a2u' AND status = 'completed' AND created_at >= (now() - interval '24 hours')"
+  );
+  return Number((row && row.total) || 0);
+}
+async function checkA2UDailyCap(amount) {
+  const total = await a2uDailyTotal();
+  if (total === null) return { ok: true, total: null, cap: A2U_DAILY_CAP_PI, unenforced: true };
+  const projected = total + Number(amount || 0);
+  if (projected > A2U_DAILY_CAP_PI + 0.001) return { ok: false, total, cap: A2U_DAILY_CAP_PI };
+  return { ok: true, total, cap: A2U_DAILY_CAP_PI };
 }
 
 module.exports = {
@@ -2136,7 +2198,8 @@ module.exports = {
   dbEnabled, hasStaffPermission, dbUpsertUser, dbCreateOrderRecord,
   dbOrderRecord, dbGetPaymentRow, dbCreateRefundOrderRecord,
   dbSetVerification, dbLoadOrderForPayout, dbSellerShareForOrder,
-  dbOrderSellerUid, listingIsSold, listingIsDemo,
+  dbOrderSellerUid, listingIsSold, listingIsDemo, dbWithTx,
   isTestPaymentId, isTestOrder, TEST_SEED_PREFIX,
-  recordAdminAudit,
+  recordAdminAudit, recordAdminAuditTx,
+  A2U_DAILY_CAP_PI, a2uDailyTotal, checkA2UDailyCap,
 };

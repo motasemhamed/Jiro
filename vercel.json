@@ -5,16 +5,15 @@
       "headers": [
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self' 'unsafe-inline' https://sdk.minepi.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' https://*.minepi.com https://socialchain.app https://*.socialchain.app https://api.bigdatacloud.net https://jiro-site-eta.vercel.app https://validation-key-sandy.vercel.app; frame-src https://*.minepi.com; object-src 'none'; base-uri 'self'; form-action 'self'"
+          "value": "default-src 'self'; script-src 'self' 'unsafe-inline' https://sdk.minepi.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https://*.public.blob.vercel-storage.com; media-src 'self' data: blob: https://*.public.blob.vercel-storage.com; connect-src 'self' https://*.minepi.com https://socialchain.app https://*.socialchain.app https://api.bigdatacloud.net https://jiro-site-eta.vercel.app https://validation-key-sandy.vercel.app https://vercel.com; frame-src https://*.minepi.com; object-src 'none'; base-uri 'self'; form-action 'self'"
         }
       ]
     }
   ],
-  "schedules": {
-    "jiro-auto-release": {
+  "crons": [
+    {
       "path": "/api/cron/auto-release",
-      "schedule": "*/15 * * * *",
-      "timezone": "Africa/Cairo"
+      "schedule": "*/15 * * * *"
     }
-  }
+  ]
 }
