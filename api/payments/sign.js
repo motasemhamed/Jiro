@@ -5,7 +5,8 @@
 // F1 (reviewer report 2026-11-27, missed gap): the backend used to verify a
 // payment against the client's own claimed price. Now the price is signed
 // here, at publish / offer-accept / bid time, with HMAC-SHA256 keyed by
-// PI_API_KEY, bound to the kind, the listing id, the display price and the
+// PRICE_SIGN_SECRET (required — PR #55, no fallback), bound to the kind,
+// the listing id, the display price and the
 // caller's Pi uid (from /v2/me — the caller can only sign as themselves).
 // approve.js/complete.js verify that signature before approving a payment,
 // and reject any order whose sellerUid equals the payer's uid, so a buyer
@@ -91,6 +92,14 @@ module.exports = async (req, res) => {
     await lib.persistListingRecord(kind, listingId); // F4 (C2): ownership record (DB stub for UUID ids, KV otherwise)
     return res.status(200).json({ ok: true, sig, uid: me.uid, kind, listingId, price });
   } catch (err) {
+    // PR #55 (M-5): a missing PRICE_SIGN_SECRET is a configuration
+    // failure, not a generic error — answer with the named code so
+    // the operator sees it immediately (the secret is set on
+    // Production + Preview; Development intentionally has none).
+    if (err && err.code === 'price_sign_secret_missing') {
+      try { console.error('sign error [' + reqId + ']: price_sign_secret_missing'); } catch (e) {}
+      return lib.genericError(res, 500, 'price_sign_secret_missing', reqId);
+    }
     try { console.error('sign error [' + reqId + ']:', String((err && err.message) || err)); } catch (e) {}
     return lib.genericError(res, 500, 'server_error', reqId);
   }

@@ -223,6 +223,7 @@ async function runApiSection() {
   const pool = new Pool({ connectionString: TEST_URL });
   process.env.DATABASE_URL = TEST_URL;
   process.env.PI_API_KEY = 'test-pi-key-pr43';
+  process.env.PRICE_SIGN_SECRET = 'test-secret-32-chars-long-abcdef'; // PR #55: signing needs the secret (no PI_API_KEY fallback)
   process.env.APP_WALLET_SEED = process.env.APP_WALLET_SEED || ('S' + 'A'.repeat(55));
 
   // Migration 006 — the suite applies it so the review assertions can run;
