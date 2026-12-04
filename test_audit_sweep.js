@@ -1523,7 +1523,7 @@ async function runFrontendSection() {
     assert(okSync, 'the sync posts (it used to 409 forever: no photo sent)');
     const posted = server.listings.get(UUID_A);
     assert(posted, 'the server stored the listing');
-    eq((posted.photos || [])[0], w.IMG.phone, 'the posted photo is the bundled imageAsset data URL');
+    eq((posted.photos || [])[0], w.IMG.phone, 'the posted photo is the bundled imageAsset URL');
     dom.window.close();
   });
 
