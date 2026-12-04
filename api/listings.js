@@ -177,20 +177,37 @@ async function handleReviewAction(req, res, reqId, me, approve) {
   }
   const target = approve ? 'approved' : 'rejected';
   const reason = approve ? null : cleanOpt(body.reason, 300);
-  const updated = await db.queryOne(
-    'UPDATE listings SET review_status = $1, reviewed_by_uid = $2, reviewed_at = now(), review_reason = $3, updated_at = now() ' +
-    'WHERE id = $4 RETURNING id, status, review_status',
-    [target, String(me.uid), reason, uuid]);
-  // PR #45 (L3): log real review changes only — an idempotent
-  // re-approve/re-reject (row.review_status already equals the target)
-  // must not write a second row for the same decision.
+  // PR #61 (F2): the review flip and its audit row commit in ONE
+  // transaction — a failed audit write rolls the review back instead
+  // of completing with no record. Idempotent re-approvals/re-rejects
+  // write no audit row (same as PR #45) and need no transaction.
+  let updated;
   if (row.review_status !== target) {
-    await lib.recordAdminAudit({
-      actorUid: me.uid,
-      action: approve ? 'listing_review_approve' : 'listing_review_reject',
-      targetType: 'listing', targetId: uuid, decision: target,
-      detail: { reason: reason },
-    });
+    try {
+      updated = await db.withTx(async (tx) => {
+        const u = await tx.queryOne(
+          'UPDATE listings SET review_status = $1, reviewed_by_uid = $2, reviewed_at = now(), review_reason = $3, updated_at = now() ' +
+          'WHERE id = $4 RETURNING id, status, review_status',
+          [target, String(me.uid), reason, uuid]);
+        await lib.recordAdminAuditTx(tx, {
+          actorUid: me.uid,
+          action: approve ? 'listing_review_approve' : 'listing_review_reject',
+          targetType: 'listing', targetId: uuid, decision: target,
+          detail: { reason: reason },
+        });
+        return u;
+      });
+    } catch (err) {
+      if (String((err && err.message) || '').indexOf('audit_write_failed') === 0) {
+        return lib.genericError(res, 500, 'audit_write_failed', reqId);
+      }
+      throw err;
+    }
+  } else {
+    updated = await db.queryOne(
+      'UPDATE listings SET review_status = $1, reviewed_by_uid = $2, reviewed_at = now(), review_reason = $3, updated_at = now() ' +
+      'WHERE id = $4 RETURNING id, status, review_status',
+      [target, String(me.uid), reason, uuid]);
   }
   return res.status(200).json({
     ok: true,

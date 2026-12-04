@@ -416,7 +416,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'B1: merged counts identical across languages');
-    eq(uniq[0], 924, 'B1: merged count is 924 (911 + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key)');
+    eq(uniq[0], 925, 'B1: merged count is 925 (911 + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key)');
     ok(allOk, 'B1: all 4 xAiConsent keys present, non-empty, translated in all 10 languages');
   }
 

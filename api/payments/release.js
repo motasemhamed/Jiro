@@ -373,6 +373,33 @@ module.exports = async (req, res) => {
       // the ledger + seller-share cap govern them, no state flag applies.
     }
 
+    // PR #61 (F2 + A2U daily cap, owner decision Q3 = (أ)): rolling-24h
+    // cap of 10 Test-Pi on completed A2U payouts. Checked here — after
+    // the replay return above (a replay returns stored money, no new
+    // movement) and after the admin gate — so it blocks NEW A2U money
+    // only. A stuck payment resumed while the cap is full waits until
+    // the window rolls; a cap-query failure fails closed (500) on the
+    // DB path, because an unenforced cap would silently break the rule.
+    if (kind === 'a2u') {
+      let capCheck;
+      try {
+        capCheck = await lib.checkA2UDailyCap(amount);
+      } catch (err) {
+        return lib.genericError(res, 500, 'a2u_cap_check_failed', reqId);
+      }
+      if (!capCheck.ok) {
+        try { console.error('[a2u] daily cap exceeded [' + reqId + ']: total ' + capCheck.total + ' Pi / cap ' + capCheck.cap + ' Pi'); } catch (_) {}
+        // Fire-and-forget: recordAdminAudit never throws; a failed
+        // rejection-log must not mask the 429 itself.
+        lib.recordAdminAudit({
+          actorUid: me.uid, action: 'a2u_cap_rejected', targetType: 'user',
+          targetId: uid, decision: 'rejected',
+          detail: { amount: amount, dailyTotal: capCheck.total, cap: capCheck.cap },
+        });
+        return res.status(429).json({ error: 'a2u_daily_cap_exceeded', dailyTotal: capCheck.total, cap: capCheck.cap, requestId: reqId });
+      }
+    }
+
     // 4) Execute, serialised (one A2U at a time).
     const payout = await lib.runA2UExclusive(async () => {
       // Plan B (DB path): one shared routine for every kind — the claim
@@ -544,16 +571,28 @@ module.exports = async (req, res) => {
       return result;
     });
 
-    // PR #45 (L3): an insurance approve&pay is an admin decision — log
-    // it (best-effort; a missing admin_audit table never fails a payout
-    // that already moved). On the non-DB path recordAdminAudit returns
-    // false silently — there is no audit table without the DB.
+    // PR #61 (F2): an insurance approve&pay and an A2U payout are admin
+    // actions — log them. The money already moved, so the write cannot
+    // roll it back; a failed write is now LOUD (logged) and flagged on
+    // the response (auditFailed) instead of silent. On the non-DB path
+    // recordAdminAudit returns false — there is no audit table without
+    // the DB.
+    let auditFailed = false;
     if (kind === 'insurance') {
-      await lib.recordAdminAudit({
+      const auditOk = await lib.recordAdminAudit({
         actorUid: me.uid, action: 'insurance_pay', targetType: 'order',
         targetId: serverOrderId || origPaymentId, decision: 'approved',
         detail: { amount: amount, paymentId: payout && payout.paymentId },
       });
+      if (!auditOk) auditFailed = true;
+    }
+    if (kind === 'a2u') {
+      const auditOk = await lib.recordAdminAudit({
+        actorUid: me.uid, action: 'a2u_pay', targetType: 'user',
+        targetId: uid, decision: 'completed',
+        detail: { amount: amount, paymentId: payout && payout.paymentId },
+      });
+      if (!auditOk) auditFailed = true;
     }
 
     // F10 (C2): record the outcome on the server order record so the
@@ -598,6 +637,7 @@ module.exports = async (req, res) => {
 
     const respBody = { ok: true, payout: payout };
     if (statePatchFailed) respBody.statePatchFailed = true;
+    if (auditFailed) respBody.auditFailed = true;
     return res.status(200).json(respBody);
   } catch (err) {
     // Plan B: the DB routine's business outcomes carry dbOutcome.

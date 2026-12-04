@@ -2,7 +2,7 @@
 // The owner chose (ج): uid-only, NO second admin (2026-12-03).
 //
 // What PR #54 builds (no migration, no new i18n key, no new function):
-//   * api/_lib.js + api/payments/_lib.js: ADMIN_PI_USERNAMES /
+//   * api/payments/_lib.js: ADMIN_PI_USERNAMES /
 //     isAdminUsername(username) are GONE. Replaced by ADMIN_PI_UIDS /
 //     isAdminUid(uid): env ADMIN_PI_UIDS (comma-separated 36-char UUIDs),
 //     falling back to the owner uid ffa50fa0-0cff-4e81-8914-d1a2bb8dc6d8
@@ -32,7 +32,6 @@ const { execSync } = require('child_process');
 
 const SITE = path.join(__dirname, 'jiro-site');
 const html = fs.readFileSync(path.join(SITE, 'index.html'), 'utf-8');
-const apiLibJs = fs.readFileSync(path.join(SITE, 'api', '_lib.js'), 'utf-8');
 const payLibJs = fs.readFileSync(path.join(SITE, 'api', 'payments', '_lib.js'), 'utf-8');
 
 const OWNER = 'ffa50fa0-0cff-4e81-8914-d1a2bb8dc6d8';
@@ -94,14 +93,15 @@ async function runSourceSection() {
     }
   });
 
-  await test('(a3) both _lib.js copies export ADMIN_PI_UIDS + isAdminUid with the owner fallback', () => {
-    for (const [name, src] of [['api/_lib.js', apiLibJs], ['api/payments/_lib.js', payLibJs]]) {
-      assert(src.indexOf('const OWNER_PI_UID = \'' + OWNER + '\';') >= 0, name + ' has the owner uid fallback');
-      assert(src.indexOf('const ADMIN_PI_UIDS = (process.env.ADMIN_PI_UIDS || OWNER_PI_UID)') >= 0, name + ' reads ADMIN_PI_UIDS');
-      assert(src.indexOf('function isAdminUid(uid) {') >= 0, name + ' defines isAdminUid');
-      assert(src.indexOf('  ADMIN_PI_UIDS,\n') >= 0, name + ' exports ADMIN_PI_UIDS');
-      assert(src.indexOf('  isAdminUid,\n') >= 0, name + ' exports isAdminUid');
-    }
+  await test('(a3) api/payments/_lib.js exports ADMIN_PI_UIDS + isAdminUid with the owner fallback (PR #61 F5: the dead api/_lib.js copy is gone)', () => {
+    const name = 'api/payments/_lib.js';
+    const src = payLibJs;
+    assert(src.indexOf('const OWNER_PI_UID = \'' + OWNER + '\';') >= 0, name + ' has the owner uid fallback');
+    assert(src.indexOf('const ADMIN_PI_UIDS = (process.env.ADMIN_PI_UIDS || OWNER_PI_UID)') >= 0, name + ' reads ADMIN_PI_UIDS');
+    assert(src.indexOf('function isAdminUid(uid) {') >= 0, name + ' defines isAdminUid');
+    assert(src.indexOf('  ADMIN_PI_UIDS,\n') >= 0, name + ' exports ADMIN_PI_UIDS');
+    assert(src.indexOf('  isAdminUid,\n') >= 0, name + ' exports isAdminUid');
+    assert(!fs.existsSync(path.join(SITE, 'api', '_lib.js')), 'the dead duplicate api/_lib.js is gone');
   });
 
   await test('(a4) the client admin gate uses the uid, not the username', () => {
@@ -115,8 +115,8 @@ async function runSourceSection() {
 // ---------------------------------------------------------------------------
 // Section B — lib behaviour (no DB; child processes for env isolation)
 // ---------------------------------------------------------------------------
-function freshLib(which) {
-  const p = path.join(SITE, 'api', which === 'root' ? '_lib.js' : path.join('payments', '_lib.js'));
+function freshLib() {
+  const p = path.join(SITE, 'api', 'payments', '_lib.js');
   delete require.cache[require.resolve(p)];
   return require(p);
 }
@@ -158,11 +158,9 @@ async function runLibSection() {
     eq(out, 'false,false', 'malformed-only env: owner NOT granted (fallback is off when the var is set), junk denied');
   });
 
-  await test('(b5) the root api/_lib.js copy behaves the same', () => {
-    const lib = freshLib('root');
-    eq(lib.isAdminUid(OWNER), true, 'owner uid granted by the root copy');
-    eq(lib.isAdminUid('motasemhamed'), false, 'username denied by the root copy');
-    eq(lib.isAdminUid(OTHER), false, 'other uid denied by the root copy');
+  await test('(b5) the dead duplicate api/_lib.js is gone (PR #61 F5)', () => {
+    assert(!fs.existsSync(path.join(SITE, 'api', '_lib.js')), 'api/_lib.js does not exist');
+    assert(!fs.existsSync(path.join(SITE, 'api', '_lib.js.orig')), 'no .orig backup left behind');
   });
 
   await test('(b6) a second uid in the env is granted too (the mechanism works; production stays owner-only)', () => {
@@ -335,8 +333,8 @@ async function runFrontendSection() {
   w.lang = 'en';
   await flush();
 
-  await test('(d1) window.STRINGS is 924 keys/language (PR #56 added 4 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key)', async () => {
-    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 924, 'STRINGS key count in ' + lang);
+  await test('(d1) window.STRINGS is 925 keys/language (PR #56 added 4 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key)', async () => {
+    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 925, 'STRINGS key count in ' + lang);
   });
 
   await test('(d2) the live client admin list holds the owner uid only', async () => {

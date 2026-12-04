@@ -1016,6 +1016,16 @@ async function sweepOverdueDisputes(opts) {
     if (Date.now() > deadline - 500) { out.skipped = (out.skipped || 0) + 1; break; }
     out.checked += 1;
     try {
+      // PR #61 (F2) — DELIBERATE EXCEPTION to the transactional rule:
+      // the escalation stamp is the PRIMARY outcome (it makes the
+      // overdue dispute visible to the admin); the audit row is
+      // secondary. PR #48 requires the stamp to land even when the
+      // audit table is missing — a broken audit table must not hide
+      // overdue disputes. So the stamp commits on its own, and the
+      // audit write is best-effort BUT LOUD: a failed write is logged
+      // and counted in out.failed, so the gap is visible, never silent.
+      // (Admin decisions — review, decide, verify, seed — are different:
+      // there the record IS the accountability, so those stay fail-closed.)
       const done = await db.query(
         "UPDATE disputes SET escalated_at = now(), updated_at = now() WHERE id = $1 AND status = 'open' AND escalated_at IS NULL RETURNING id",
         [r.id]
@@ -1024,11 +1034,15 @@ async function sweepOverdueDisputes(opts) {
         out.escalated += 1;
         out.ids.push(String(r.id));
         if (r.order_id) out.orderIds.push(String(r.order_id));
-        await lib.recordAdminAudit({
+        const auditOk = await lib.recordAdminAudit({
           actorUid: 'system', action: 'dispute_escalated_overdue', targetType: 'dispute',
           targetId: String(r.id), decision: null,
           detail: { orderId: String(r.order_id || ''), deadlineAt: r.deadline_at ? new Date(r.deadline_at).toISOString() : null },
         });
+        if (!auditOk) {
+          out.failed = (out.failed || 0) + 1;
+          try { console.error('[audit] dispute_escalated_overdue audit write failed for dispute ' + String(r.id)); } catch (_) {}
+        }
       }
     } catch (_) {
       out.failed = (out.failed || 0) + 1;
@@ -1111,6 +1125,13 @@ async function computeDailyHealthReport(opts) {
     "SELECT count(*)::int AS n, min(ship_deadline_at) AS oldest FROM orders " +
     "WHERE status = 'escrow_paid' AND ship_deadline_at IS NOT NULL AND ship_deadline_at < now()"
   );
+  // PR #61 (F2 + A2U daily cap): completed A2U payouts in the last
+  // 24h — the same ledger the cap reads. totalPi is the sum the cap
+  // compares against 10 Pi.
+  const a2u = await db.queryOne(
+    "SELECT count(*)::int AS n, COALESCE(SUM(amount_pi), 0) AS total, min(created_at) AS oldest FROM payouts " +
+    "WHERE kind = 'a2u' AND status = 'completed' AND created_at >= (now() - interval '24 hours')"
+  );
   const aiTotal = aiRows.reduce((s, r) => s + (Number(r.n) || 0), 0);
   const aiByError = {};
   let aiOldest = null;
@@ -1131,6 +1152,7 @@ async function computeDailyHealthReport(opts) {
       oldestDeadlineAt: iso(overdue.oldest_deadline),
     },
     aiFailures24h: { count: aiTotal, byError: aiByError, oldestAt: iso(aiOldest) },
+    a2uPayouts24h: { count: Number(a2u.n) || 0, totalPi: Number(a2u.total) || 0, oldestAt: iso(a2u.oldest) },
     staleEscrow: {
       count: staleCount,
       deliveredPastRelease: { count: Number(staleDelivered.n) || 0, oldestAt: iso(staleDelivered.oldest) },

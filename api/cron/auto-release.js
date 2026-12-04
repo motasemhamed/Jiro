@@ -1,7 +1,7 @@
 // Jiro — 5-day auto-release cron (Plan B, integration).
-// POST /api/cron/auto-release
+// GET or POST /api/cron/auto-release
 //
-// Design §3: Vercel Schedules calls this every 15 min (daily legacy cron
+// Design §3: Vercel Crons calls this every 15 min (daily legacy cron
 // as fallback). Each run releases at most BATCH_LIMIT delivered orders
 // whose 5-day inspection window ended and which have no open dispute.
 // The run stops early when the 10s Hobby budget gets tight; the next run
@@ -32,7 +32,10 @@ const payViaPi = releaseDb.payViaPi;
 // --- handler -----------------------------------------------------------------
 async function handler(req, res) {
   const started = Date.now();
-  if (req.method !== 'POST') {
+  // PR #61 (F3): Vercel Crons calls the path with GET (Authorization:
+  // Bearer CRON_SECRET); POST is kept so the old schedules-based call
+  // and manual POSTs keep working. Any other method is still 405.
+  if (req.method !== 'GET' && req.method !== 'POST') {
     return res.status(405).json({ ok: false, error: 'method_not_allowed' });
   }
   const secret = process.env.CRON_SECRET;

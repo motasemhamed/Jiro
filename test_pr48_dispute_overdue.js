@@ -122,9 +122,9 @@ async function runSourceSection() {
         else if (f.endsWith('.js')) apiFiles.push(path.relative(path.join(SITE, 'api'), p));
       }
     })(path.join(SITE, 'api'));
-    // 17 files: 12 endpoints + 4 helpers + the dead duplicate api/_lib.js
-    // (X5-07, still open — PR #48 does not touch it).
-    eq(apiFiles.sort().join(','), '_lib.js,cron/auto-release.js,listings.js,orders.js,payments/_ai.js,payments/_db.js,payments/_lib.js,payments/_release.js,payments/a2u.js,payments/admin.js,payments/approve.js,payments/complete.js,payments/incomplete.js,payments/mine.js,payments/release.js,payments/sign.js,ratings.js', 'the api file set is unchanged (no new file)');
+    // 16 files: 12 endpoints + 4 helpers. The dead duplicate api/_lib.js
+    // (X5-07) was deleted in PR #61 (F5) — no new file, one fewer.
+    eq(apiFiles.sort().join(','), 'cron/auto-release.js,listings.js,orders.js,payments/_ai.js,payments/_db.js,payments/_lib.js,payments/_release.js,payments/a2u.js,payments/admin.js,payments/approve.js,payments/complete.js,payments/incomplete.js,payments/mine.js,payments/release.js,payments/sign.js,ratings.js', 'the api file set is unchanged except the PR #61 F5 deletion (no new file)');
     assert(cronJs.indexOf('sweepOverdueDisputes') >= 0 && releaseJs.indexOf('sweepOverdueDisputes') >= 0, 'the sweep lives in _release.js + the existing cron file');
   });
 
@@ -299,7 +299,13 @@ async function runApiSection() {
   }
   async function cleanAll() {
     const ord = "(SELECT id FROM orders WHERE pi_payment_id LIKE 'pay-pr48-%')";
+    // PR #61 (014): admin_audit is append-only — the DELETE below is
+    // refused while the guard trigger stands. Drop it, delete, re-apply
+    // (idempotent). Without this the first DELETE throws and the whole
+    // cleanup is skipped, leaving rows that break the next suite.
+    await pool.query('DROP TRIGGER IF EXISTS trg_admin_audit_append_only ON admin_audit');
     await pool.query('DELETE FROM admin_audit WHERE action = $1 AND target_id IN (SELECT id::text FROM disputes WHERE order_id IN ' + ord + ')', ['dispute_escalated_overdue']);
+    await pool.query(fs.readFileSync(path.join(__dirname, 'plan-b', 'migrations', '014-admin-audit-append-only.sql'), 'utf-8'));
     await pool.query('DELETE FROM dispute_evidence WHERE dispute_id IN (SELECT id FROM disputes WHERE order_id IN ' + ord + ')');
     await pool.query('DELETE FROM disputes WHERE order_id IN ' + ord);
     await pool.query('DELETE FROM escrow_events WHERE order_id IN ' + ord);
@@ -520,7 +526,7 @@ async function runFrontendSection() {
     assert(h.indexOf('Overdue — escalated to a senior arbitrator') >= 0, 'the overdue card shows the red overdue badge');
   });
 
-  await test('(c4) window.STRINGS is 924 keys/language with xOverdueDisputes translated', async () => {
+  await test('(c4) window.STRINGS is 925 keys/language with xOverdueDisputes translated', async () => {
     const STRINGS = w.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const counts = {};
@@ -532,7 +538,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 924, 'merged count is 924 (906 + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key)');
+    eq(uniq[0], 925, 'merged count is 925 (906 + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key)');
     eq(STRINGS.en.xOverdueDisputes, 'Overdue disputes', 'en value is authored');
     eq(STRINGS.ar.xOverdueDisputes, 'نزاعات متأخرة', 'ar value is authored');
   });

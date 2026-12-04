@@ -253,8 +253,8 @@ async function runFrontendSection() {
   const q = (sel, root) => (root || document).querySelector(sel);
   w.lang = 'en';
 
-  await test('(c1) window.STRINGS is 924 keys/language (PR #56 added 4 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key)', async () => {
-    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 924, 'STRINGS key count in ' + lang);
+  await test('(c1) window.STRINGS is 925 keys/language (PR #56 added 4 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key)', async () => {
+    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 925, 'STRINGS key count in ' + lang);
     await tick(10);
   });
 

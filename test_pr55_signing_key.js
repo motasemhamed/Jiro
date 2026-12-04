@@ -10,7 +10,6 @@ const path = require('path');
 const crypto = require('crypto');
 const SITE = path.join(__dirname, 'jiro-site');
 const LIB_PATH = SITE + '/api/payments/_lib.js';
-const ROOT_LIB_PATH = SITE + '/api/_lib.js';
 const SIGN_PATH = SITE + '/api/payments/sign.js';
 let pass = 0, fail = 0;
 function ok(cond, label, extra) {
@@ -29,7 +28,6 @@ delete process.env.DATABASE_URL; // section E must run KV-free (no DB)
 delete process.env.VERCEL; // kvRequired only fails hard on Vercel
 
 const lib = require(LIB_PATH);
-const rootLib = require(ROOT_LIB_PATH);
 const UID = '11111111-2222-3333-4444-555555555555';
 const UUID_A = 'aaaaaaaa-1111-2222-3333-444444444444';
 let sigB = null;
@@ -44,16 +42,16 @@ function throwsNamed(fn) {
 section('A — source markers: no fallback anywhere in api/');
 {
   const paySrc = fs.readFileSync(LIB_PATH, 'utf-8');
-  const rootSrc = fs.readFileSync(ROOT_LIB_PATH, 'utf-8');
   const signSrc = fs.readFileSync(SIGN_PATH, 'utf-8');
   const lstSrc = fs.readFileSync(SITE + '/api/listings.js', 'utf-8');
   const readme = fs.readFileSync(SITE + '/api/README.md', 'utf-8');
-  for (const [name, src] of [['payments/_lib.js', paySrc], ['api/_lib.js', rootSrc]]) {
-    ok(src.indexOf('PRICE_SIGN_SECRET ||') === -1, 'A: ' + name + ' has no PRICE_SIGN_SECRET || fallback');
-    ok(src.indexOf('return process.env.PRICE_SIGN_SECRET || apiKey') === -1, 'A: ' + name + ' priceSignKey never falls back to apiKey');
-    ok(src.indexOf('price_sign_secret_missing') >= 0, 'A: ' + name + ' throws price_sign_secret_missing');
-    ok(src.indexOf('const keys = ') === -1, 'A: ' + name + ' verifyPriceSig has no multi-key loop');
-  }
+  // PR #61 (F5): the dead duplicate api/_lib.js is gone — the payments
+  // copy is the only lib now.
+  ok(!fs.existsSync(SITE + '/api/_lib.js'), 'A: the dead duplicate api/_lib.js is gone');
+  ok(paySrc.indexOf('PRICE_SIGN_SECRET ||') === -1, 'A: payments/_lib.js has no PRICE_SIGN_SECRET || fallback');
+  ok(paySrc.indexOf('return process.env.PRICE_SIGN_SECRET || apiKey') === -1, 'A: payments/_lib.js priceSignKey never falls back to apiKey');
+  ok(paySrc.indexOf('price_sign_secret_missing') >= 0, 'A: payments/_lib.js throws price_sign_secret_missing');
+  ok(paySrc.indexOf('const keys = ') === -1, 'A: payments/_lib.js verifyPriceSig has no multi-key loop');
   ok(signSrc.indexOf("err.code === 'price_sign_secret_missing'") >= 0, 'A: sign.js maps the named error to HTTP 500');
   ok(lstSrc.indexOf("if (err && err.code === 'price_sign_secret_missing') throw err;") >= 0, 'A: listings.js computePriceSig rethrows the named error');
   ok(readme.indexOf('PI_API_KEY` is the fallback') === -1, 'A: README no longer says PI_API_KEY is the fallback');
@@ -105,16 +103,10 @@ section('C — with the secret UNSET: signing fails loudly, never falls back');
   ok(lib.verifyPriceSig(API_KEY, 'listing', UUID_A, 102, UID, sigB) === true, 'C: after restoring the secret, the same signature verifies again');
 }
 
-section('D — the api/_lib.js copy behaves the same');
+section('D — the dead duplicate api/_lib.js is gone (PR #61 F5)');
 {
-  process.env.PRICE_SIGN_SECRET = SECRET;
-  const sigR = rootLib.signListingPrice(API_KEY, 'listing', UUID_A, 102, UID);
-  ok(sigR === sigB, 'D: root copy signs to the same value as the payments copy');
-  ok(rootLib.verifyPriceSig(API_KEY, 'listing', UUID_A, 102, UID, sigR) === true, 'D: root copy verifies its signature');
-  delete process.env.PRICE_SIGN_SECRET;
-  const e = throwsNamed(() => rootLib.signListingPrice(API_KEY, 'listing', UUID_A, 102, UID));
-  ok(e && e.code === 'price_sign_secret_missing', 'D: root copy throws with no secret', e && e.code);
-  process.env.PRICE_SIGN_SECRET = SECRET;
+  ok(!fs.existsSync(SITE + '/api/_lib.js'), 'D: api/_lib.js does not exist');
+  ok(!fs.existsSync(SITE + '/api/_lib.js.orig'), 'D: no .orig backup left behind');
 }
 
 section('E — live POST /api/payments/sign with stubbed Pi (no DB)');

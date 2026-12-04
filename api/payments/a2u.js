@@ -132,6 +132,30 @@ module.exports = async (req, res) => {
       if (existing && existing.paymentId) {
         return res.status(200).json({ ok: true, state: existing.state || 'created', paymentId: existing.paymentId, requestId: reqId });
       }
+      // PR #61 (F2 + A2U daily cap, owner decision Q3 = (أ)): rolling-24h
+      // cap of 10 Test-Pi on completed A2U payouts. Checked here — after
+      // the replay/return above (stored money, no new movement) — so it
+      // blocks NEW creates only. A stuck payment resumed while the cap
+      // is full waits until the window rolls; a cap-query failure fails
+      // closed (500) on the DB path, because an unenforced cap would
+      // silently break the rule.
+      let capCheck;
+      try {
+        capCheck = await lib.checkA2UDailyCap(amount);
+      } catch (err) {
+        return lib.genericError(res, 500, 'a2u_cap_check_failed', reqId);
+      }
+      if (!capCheck.ok) {
+        try { console.error('[a2u] daily cap exceeded [' + reqId + ']: total ' + capCheck.total + ' Pi / cap ' + capCheck.cap + ' Pi'); } catch (_) {}
+        // Fire-and-forget: recordAdminAudit never throws; a failed
+        // rejection-log must not mask the 429 itself.
+        lib.recordAdminAudit({
+          actorUid: me.uid, action: 'a2u_cap_rejected', targetType: 'user',
+          targetId: uid, decision: 'rejected',
+          detail: { amount: amount, dailyTotal: capCheck.total, cap: capCheck.cap },
+        });
+        return res.status(429).json({ error: 'a2u_daily_cap_exceeded', dailyTotal: capCheck.total, cap: capCheck.cap, requestId: reqId });
+      }
       const created = await lib.runA2UExclusive(async () => {
         const entry = await lib.getReleaseEntry(key);
         if (entry && entry.state === 'done') return { done: true, payout: entry.result };
@@ -218,6 +242,35 @@ module.exports = async (req, res) => {
       }
       const result = { kind: 'a2u', orderId: null, serverOrderId: null, paymentId, txid, amount, uid, memo };
       await lib.setReleaseEntry(key, { state: 'done', paymentId, txid, result });
+      // PR #61 (F2 + A2U daily cap): the Pi money already moved, so
+      // the ledger + audit writes cannot roll it back — but they must
+      // not fail silently. The payouts row feeds the daily cap; the
+      // audit row is the admin record. Both write in ONE transaction
+      // (idempotent on the a2u key, so a retried complete writes one
+      // row); a failure is LOUD (logged) and flagged on the payout
+      // object (auditFailed). Without a DB there is no ledger or audit
+      // table — the flag says so.
+      if (lib.dbEnabled()) {
+        try {
+          await lib.dbWithTx(async (tx) => {
+            await tx.query(
+              'INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid, idempotency_key, status, attempt_id, network, migrated_from) ' +
+              "VALUES (NULL, $1, 'a2u', $2, $3, $4, 'completed', $5, 'testnet', NULL) ON CONFLICT (idempotency_key) DO NOTHING",
+              [paymentId, Number(amount), uid, key, attemptId]
+            );
+            await lib.recordAdminAuditTx(tx, {
+              actorUid: me.uid, action: 'a2u_pay', targetType: 'user',
+              targetId: uid, decision: 'completed',
+              detail: { amount: amount, paymentId: paymentId },
+            });
+          });
+        } catch (err) {
+          result.auditFailed = true;
+          try { console.error('[a2u] ledger/audit write failed for ' + paymentId + ': ' + String((err && err.message) || err)); } catch (_) {}
+        }
+      } else {
+        result.auditFailed = true;
+      }
       return result;
     });
     return res.status(200).json({ ok: true, state: 'done', payout: done, requestId: reqId });
