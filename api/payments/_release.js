@@ -1009,12 +1009,169 @@ async function sweepOverdueDisputes(opts) {
   return out;
 }
 
+// PR #57 (M-6): light daily health report — the audit found zero
+// observability: a silent payout failure was only ever found by chance.
+// The existing 15-min cron now ALSO computes one small report per day
+// (first run after 06:00 UTC, guarded by the latest row's date) and
+// stores it in daily_health_reports (migration 011). No Sentry, no
+// external service, no new env vars in this PR (Sentry is deferred to
+// before Mainnet, owner decision (ب)).
+//
+// The five classes, each a count + the oldest item (counts only — no
+// PII, no amounts, no evidence):
+//   stuckPayouts     — payouts in a non-terminal state (pending /
+//     processing) older than 1h. A live attempt lasts seconds and the
+//     stale sweep (above) clears no-Pi-id processing rows after 10 min,
+//     so anything still pending/processing after an hour is stuck: an
+//     orphaned attempt the sweep could not clear (it HAS Pi ids, so it
+//     waits for claim/resume) or a pending row whose invocation died
+//     before the Pi call.
+//   paidWithoutOrder — paid_without_order rows still unresolved
+//     (pending / refund_failed): money taken, no server order yet.
+//   overdueDisputes  — open disputes past their 72h deadline_at.
+//     The escalated sub-count reuses the PR #48 escalation state
+//     (escalated_at IS NOT NULL); this report never escalates anything
+//     itself, it only counts.
+//   aiFailures24h    — ai_runs failed in the last 24h, broken down by
+//     the fail code in summary.error (provider_error / provider_timeout
+//     / provider_rate_limited / step_failed_max_attempts).
+//   staleEscrow      — orders whose money should have moved but has
+//     not: delivered with release_at past (the 5-day inspection window
+//     expired, the cron should have released it) and escrow_paid with
+//     ship_deadline_at past (the 14-day ship timeout expired, the seller
+//     never shipped). dispute_open orders are frozen by design and are
+//     NOT counted here.
+// Query plan (all cheap, indexed counts — the cron's 10s budget is
+// untouched in practice): payouts filters on idx_payouts_status;
+// disputes on idx_disputes_status (status, deadline_at); orders on
+// idx_orders_release / idx_orders_ship_dl; ai_runs and
+// paid_without_order are small tables (one row per run / incident).
+// computeDailyHealthReport takes an optional { now } Date used ONLY for
+// the report date and generatedAt — every age/window comparison uses
+// SQL now(), so the counts are stable under a simulated date in tests.
+const HEALTH_REPORT_HOUR_UTC = 6;
+const HEALTH_STUCK_PAYOUT_AGE = "interval '1 hour'";
+const HEALTH_AI_FAILURE_WINDOW = "interval '24 hours'";
+
+async function computeDailyHealthReport(opts) {
+  const now = (opts && opts.now) || new Date();
+  const reportDate = now.toISOString().slice(0, 10); // UTC date
+  const stuck = await db.queryOne(
+    "SELECT count(*)::int AS n, min(created_at) AS oldest FROM payouts " +
+    "WHERE status IN ('pending','processing') AND created_at < (now() - " + HEALTH_STUCK_PAYOUT_AGE + ")"
+  );
+  const pwo = await db.queryOne(
+    "SELECT count(*)::int AS n, min(created_at) AS oldest FROM paid_without_order " +
+    "WHERE status IN ('pending','refund_failed')"
+  );
+  const overdue = await db.queryOne(
+    "SELECT count(*)::int AS n, " +
+    "count(*) FILTER (WHERE escalated_at IS NOT NULL)::int AS escalated, " +
+    "min(deadline_at) AS oldest_deadline FROM disputes " +
+    "WHERE status = 'open' AND deadline_at < now()"
+  );
+  const aiRows = await db.query(
+    "SELECT count(*)::int AS n, summary->>'error' AS err, min(created_at) AS oldest " +
+    "FROM ai_runs WHERE status = 'failed' AND created_at >= (now() - " + HEALTH_AI_FAILURE_WINDOW + ") " +
+    "GROUP BY summary->>'error'"
+  );
+  const staleDelivered = await db.queryOne(
+    "SELECT count(*)::int AS n, min(release_at) AS oldest FROM orders " +
+    "WHERE status = 'delivered' AND release_at IS NOT NULL AND release_at < now()"
+  );
+  const staleEscrowPaid = await db.queryOne(
+    "SELECT count(*)::int AS n, min(ship_deadline_at) AS oldest FROM orders " +
+    "WHERE status = 'escrow_paid' AND ship_deadline_at IS NOT NULL AND ship_deadline_at < now()"
+  );
+  const aiTotal = aiRows.reduce((s, r) => s + (Number(r.n) || 0), 0);
+  const aiByError = {};
+  let aiOldest = null;
+  for (const r of aiRows) {
+    aiByError[String(r.err || 'unknown')] = Number(r.n) || 0;
+    if (r.oldest && (!aiOldest || new Date(r.oldest) < new Date(aiOldest))) aiOldest = r.oldest;
+  }
+  const iso = (v) => (v ? new Date(v).toISOString() : null);
+  const staleCount = (Number(staleDelivered.n) || 0) + (Number(staleEscrowPaid.n) || 0);
+  return {
+    reportDate,
+    generatedAt: now.toISOString(),
+    stuckPayouts: { count: Number(stuck.n) || 0, oldestAt: iso(stuck.oldest) },
+    paidWithoutOrder: { count: Number(pwo.n) || 0, oldestAt: iso(pwo.oldest) },
+    overdueDisputes: {
+      count: Number(overdue.n) || 0,
+      escalated: Number(overdue.escalated) || 0,
+      oldestDeadlineAt: iso(overdue.oldest_deadline),
+    },
+    aiFailures24h: { count: aiTotal, byError: aiByError, oldestAt: iso(aiOldest) },
+    staleEscrow: {
+      count: staleCount,
+      deliveredPastRelease: { count: Number(staleDelivered.n) || 0, oldestAt: iso(staleDelivered.oldest) },
+      escrowPastShipDeadline: { count: Number(staleEscrowPaid.n) || 0, oldestAt: iso(staleEscrowPaid.oldest) },
+    },
+  };
+}
+
+// Cron-facing wrapper: compute at most once per day. Runs only on the
+// first cron run after 06:00 UTC (the overnight window settles first;
+// 06:00 UTC is 08:00 EET, the owner's morning) and only when no report
+// exists for today's UTC date. A second run the same day is a no-op
+// (reason 'already'); a failed compute or a missing table degrades to
+// { skipped: 1, reason: 'db_error' } — the cron never fails because of
+// this step. The INSERT re-checks the date (ON CONFLICT DO NOTHING),
+// so two cron invocations in the same minute cannot double-insert.
+// Returns { computed, skipped, reportDate, reason?, payload? }.
+async function maybeComputeDailyHealthReport(opts) {
+  const budgetMs = (opts && opts.budgetMs) || TIME_BUDGET_MS;
+  const deadline = Date.now() + budgetMs;
+  const out = { computed: false, skipped: 0, reportDate: null };
+  if (!lib.dbEnabled()) return Object.assign(out, { skipped: 1, reason: 'db_disabled' });
+  const now = (opts && opts.now) || new Date();
+  if (now.getUTCHours() < HEALTH_REPORT_HOUR_UTC) {
+    return Object.assign(out, { skipped: 1, reason: 'before_06_utc' });
+  }
+  const reportDate = now.toISOString().slice(0, 10);
+  out.reportDate = reportDate;
+  let latest = null;
+  try {
+    latest = await db.queryOne(
+      "SELECT to_char(report_date, 'YYYY-MM-DD') AS report_date FROM daily_health_reports ORDER BY report_date DESC LIMIT 1"
+    );
+  } catch (_) {
+    return Object.assign(out, { skipped: 1, reason: 'db_error' });
+  }
+  if (latest && latest.report_date === reportDate) {
+    return Object.assign(out, { skipped: 1, reason: 'already' });
+  }
+  if (Date.now() > deadline - 500) {
+    return Object.assign(out, { skipped: 1, reason: 'budget' });
+  }
+  let payload;
+  try {
+    payload = await computeDailyHealthReport({ now });
+  } catch (_) {
+    return Object.assign(out, { skipped: 1, reason: 'db_error' });
+  }
+  try {
+    const done = await db.query(
+      'INSERT INTO daily_health_reports (report_date, payload) VALUES ($1, $2::jsonb) ' +
+      'ON CONFLICT (report_date) DO NOTHING RETURNING report_date',
+      [reportDate, JSON.stringify(payload)]
+    );
+    if (!done || !done.length) return Object.assign(out, { skipped: 1, reason: 'already' });
+  } catch (_) {
+    return Object.assign(out, { skipped: 1, reason: 'db_error' });
+  }
+  return { computed: true, skipped: 0, reportDate, payload };
+}
+
 module.exports = {
   executeDbPayout,
   recoverPaidWithoutOrder,
   sweepPaidWithoutOrder,
   sweepStalePayouts,
   sweepOverdueDisputes,
+  computeDailyHealthReport,
+  maybeComputeDailyHealthReport,
   ledgerUpsert,
   ledgerGet,
   releaseOrderFromDb,

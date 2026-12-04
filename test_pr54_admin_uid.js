@@ -85,10 +85,10 @@ async function runSourceSection() {
     }
   });
 
-  await test('(a2) all 18 call sites use lib.isAdminUid(me.uid)', () => {
+  await test('(a2) all 19 call sites use lib.isAdminUid(me.uid)', () => {
     let n = 0;
     for (const f of apiJsFiles()) n += (f.src.match(/\.isAdminUid\(me\.uid\)/g) || []).length;
-    eq(n, 18, 'isAdminUid(me.uid) call sites');
+    eq(n, 19, 'isAdminUid(me.uid) call sites (18 + 1 PR #57 health read in handleHealthRead)');
     for (const f of apiJsFiles()) {
       assert((f.src.match(/\.isAdminUsername\(me\.username\)/g) || []).length === 0, 'no stale call in ' + path.relative(SITE, f.file));
     }
@@ -335,8 +335,8 @@ async function runFrontendSection() {
   w.lang = 'en';
   await flush();
 
-  await test('(d1) window.STRINGS is 915 keys/language (PR #56 added 4 consent keys)', async () => {
-    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 915, 'STRINGS key count in ' + lang);
+  await test('(d1) window.STRINGS is 922 keys/language (PR #56 added 4 consent keys + 7 PR #57 health keys)', async () => {
+    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 922, 'STRINGS key count in ' + lang);
   });
 
   await test('(d2) the live client admin list holds the owner uid only', async () => {

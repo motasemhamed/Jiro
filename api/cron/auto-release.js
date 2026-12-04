@@ -134,6 +134,23 @@ async function handler(req, res) {
       overdueSwept = { checked: 0, escalated: 0, ids: [], orderIds: [], skipped: 1, reason: 'sweeper_error' };
     }
   }
+  // PR #57 (M-6): light daily health report — first cron run after
+  // 06:00 UTC each day computes one small report (stuck payouts,
+  // paid-without-order, overdue disputes, AI failures, stale escrow)
+  // into daily_health_reports (migration 011), so a silent failure is
+  // visible in the admin room the next morning instead of by chance.
+  // Best-effort: a failure never fails the run, and the step runs only
+  // when budget remains (it is last, after the overdue sweep, so the
+  // report reflects the post-sweep state).
+  let healthReport = null;
+  const _remaining4 = TIME_BUDGET_MS - (Date.now() - started);
+  if (_remaining4 > 2500) {
+    try {
+      healthReport = await releaseDb.maybeComputeDailyHealthReport({ budgetMs: _remaining4 - 1500 });
+    } catch (e) {
+      healthReport = { computed: false, skipped: 1, reason: 'health_error' };
+    }
+  }
   return res.status(200).json({
     ok: true,
     network,
@@ -145,6 +162,7 @@ async function handler(req, res) {
     paidSwept,
     staleSwept,
     overdueSwept,
+    healthReport,
     ms: Date.now() - started,
     results,
   });

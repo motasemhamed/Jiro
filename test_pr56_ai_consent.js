@@ -12,7 +12,7 @@
 //       without consent is still 409; direct startAiRun without
 //       consentByUid throws ai_consent_required, with it records consent.
 //   B — Frontend (real index.html booted in jsdom, fetch mocked): merged
-//       i18n is 915 keys/language with the 4 xAiConsent keys in all 10
+//       i18n is 922 keys/language with the 4 xAiConsent keys in all 10 (+ 7 PR #57 health keys)
 //       languages (non-empty; the 8 machine-translated values differ from
 //       en); clicking compare shows the consent dialog and posts NOTHING
 //       until confirmed; Cancel hides it and still posts nothing; confirming
@@ -396,7 +396,7 @@ async function runFrontendSection() {
   const click = (el) => { el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true })); };
   const aiPosts = (action) => fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === action);
 
-  // B1: merged i18n — 915 keys/language, the 4 consent keys everywhere.
+  // B1: merged i18n — 922 keys/language, the 4 consent keys everywhere (+ 7 PR #57 health keys).
   {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
@@ -416,7 +416,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'B1: merged counts identical across languages');
-    eq(uniq[0], 915, 'B1: merged count is 915 (911 + 4 PR #56 consent keys)');
+    eq(uniq[0], 922, 'B1: merged count is 922 (911 + 4 PR #56 consent keys + 7 PR #57 health keys)');
     ok(allOk, 'B1: all 4 xAiConsent keys present, non-empty, translated in all 10 languages');
   }
 

@@ -141,8 +141,8 @@ async function runFrontendSection() {
   const click = (el) => { el.dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true })); };
   w.lang = 'en';
 
-  await test('(c1) window.STRINGS is 915 keys/language (PR #56 added 4 consent keys)', async () => {
-    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 915, 'key count in ' + lang);
+  await test('(c1) window.STRINGS is 922 keys/language (PR #56 added 4 consent keys + 7 PR #57 health keys)', async () => {
+    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 922, 'key count in ' + lang);
     await tick(10);
   });
 

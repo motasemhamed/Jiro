@@ -509,7 +509,7 @@ function frontendTests() {
   fs.writeFileSync('/tmp/i18n_f7_eval.js', i18nCodeFull);
   const STRINGS = require('/tmp/i18n_f7_eval.js').STRINGS;
   const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
-  for (const l of LANGS) ok(Object.keys(STRINGS[l]).length === 915, 'i18n: STRINGS.' + l + ' has 915 keys (final runtime)', Object.keys(STRINGS[l]).length);
+  for (const l of LANGS) ok(Object.keys(STRINGS[l]).length === 922, 'i18n: STRINGS.' + l + ' has 922 keys (final runtime)', Object.keys(STRINGS[l]).length);
   const enKeys = Object.keys(STRINGS.en).sort();
   for (const l of LANGS) ok(JSON.stringify(Object.keys(STRINGS[l]).sort()) === JSON.stringify(enKeys), 'i18n: STRINGS.' + l + ' key set is identical to EN');
   for (const k of ['xVerifyServerFail', 'zSaveFailed']) {
