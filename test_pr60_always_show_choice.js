@@ -181,7 +181,7 @@ async function runFrontendSection() {
   const clickRole = (dom, role) => q(dom, '#obRoles .rolecard[data-role="' + role + '"]').click();
   const submitOb = (dom) => q(dom, '#obContinue').click();
 
-  await test('(b1) i18n is 925 keys/language with xWelcomeBackChoice everywhere', async () => {
+  await test('(b1) i18n is 930 keys/language with xWelcomeBackChoice everywhere', async () => {
     const dom = bootDom();
     await flush();
     const STRINGS = dom.window.STRINGS;
@@ -195,7 +195,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'all languages have the same key count (got ' + JSON.stringify(counts) + ')');
-    eq(uniq[0], 925, 'merged count is 925 (924 + 1 PR #61 key)');
+    eq(uniq[0], 930, 'merged count is 930 (924 + 1 PR #61 key + 5 PR #64 verification keys)');
     eq(STRINGS.en.xWelcomeBackChoice, "Welcome back — you're already signed in. Pick a role and tap Continue.", 'en xWelcomeBackChoice is authored');
     eq(STRINGS.ar.xWelcomeBackChoice, 'أهلاً بعودتك — أنت مسجّل الدخول بالفعل. اختر الدور واضغط متابعة.', 'ar xWelcomeBackChoice is authored');
   });

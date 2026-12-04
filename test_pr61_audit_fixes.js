@@ -26,7 +26,7 @@
 //   A2U rolling-24h cap 10 Test-Pi on completed payouts (429
 //       a2u_daily_cap_exceeded) + every A2U call in admin_audit +
 //       a2uPayouts24h class in the daily health report (+ UI row,
-//       new i18n key xHealthA2uPayouts x10; total keys 925/language).
+//       new i18n key xHealthA2uPayouts x10; total keys 930/language).
 //   CSP vercel.json header now carries the Blob domain (img-src /
 //       media-src) and vercel.com (connect-src), matching the meta CSP.
 //
@@ -111,12 +111,17 @@ async function runSourceSection() {
     assert(libJs.indexOf('listing_sold') >= 0, 'the surviving payments/_lib.js has listing_sold');
   });
 
-  await test('(a2) F3+CSP: vercel.json uses documented crons + Blob CSP, matching the meta', async () => {
-    assert(vercelJson.crons && Array.isArray(vercelJson.crons), 'vercel.json has a crons array');
-    assert(!vercelJson.schedules, 'the nonstandard schedules key is gone');
-    const cron = vercelJson.crons.find((c) => c.path === '/api/cron/auto-release');
-    assert(cron, 'crons entry for /api/cron/auto-release exists');
-    eq(cron.schedule, '*/15 * * * *', 'cron schedule is every 15 minutes');
+  await test('(a2) F3+CSP: vercel.json uses the schedules block (PR #63) + Blob CSP, matching the meta', async () => {
+    // PR #64 base update: main (PR #63) restored the `schedules` block
+    // verbatim from PR #60 — the `crons` key from PR #61 broke the
+    // Hobby deploy and is gone. The handler still accepts GET + Bearer.
+    assert(vercelJson.schedules && typeof vercelJson.schedules === 'object', 'vercel.json has a schedules block');
+    assert(!vercelJson.crons, 'the crons key is gone (PR #62 removed it)');
+    const sched = vercelJson.schedules['jiro-auto-release'];
+    assert(sched, 'schedules entry jiro-auto-release exists');
+    eq(sched.path, '/api/cron/auto-release', 'schedule path is /api/cron/auto-release');
+    eq(sched.schedule, '*/15 * * * *', 'schedule is every 15 minutes');
+    const cron = sched;
     const header = (vercelJson.headers || []).find((h) => h.source === '/(.*)');
     assert(header, 'catch-all header rule exists');
     const csp = (header.headers || []).find((h) => h.key === 'Content-Security-Policy');
@@ -184,7 +189,7 @@ function did61(n) { return 'f61f0000-0000-4000-8000-' + String(n).padStart(12, '
 const TOKENS61 = {
   'token-buyer': { uid: BUYER61, username: 'buyer-pr61' },
   'token-seller': { uid: SELLER61, username: 'seller-pr61' },
-  'token-admin': { uid: ADMIN61, username: 'motasemhamed' },
+  'token-admin': { uid: ADMIN61, username: 'admin-pr61' }, /* PR #64: de-collided from the 013-seeded real owner row */
 };
 const NOW61 = Date.now();
 const H61 = 3600 * 1000;
@@ -326,7 +331,7 @@ async function runApiSection() {
       await pool.query(fs.readFileSync(path.join(PLANB, 'migrations', m), 'utf-8'));
     }
     await pool.query('INSERT INTO users (pi_uid, pi_username, display_name, is_verified_seller, created_at) VALUES ($1,$2,$3,$4,now()), ($5,$6,$7,$8,now()), ($9,$10,$11,$12,now())',
-      [BUYER61, 'buyer-pr61', 'Buyer PR61', false, SELLER61, 'seller-pr61', 'Seller PR61', true, ADMIN61, 'motasemhamed', 'Admin PR61', false]);
+      [BUYER61, 'buyer-pr61', 'Buyer PR61', false, SELLER61, 'seller-pr61', 'Seller PR61', true, ADMIN61, 'admin-pr61', 'Admin PR61', false]);
     await pool.query('ALTER TABLE listings DISABLE TRIGGER trg_listings_media_gate');
     try {
       await pool.query(

@@ -276,7 +276,7 @@ async function runApiSection() {
   const TOKENS = {
     'token-buyer': { uid: BUYER47, username: 'buyer47' },
     'token-seller': { uid: SELLER47, username: 'seller47' },
-    'token-admin': { uid: ADMIN47, username: 'motasemhamed' },
+    'token-admin': { uid: ADMIN47, username: 'admin-pr47' }, /* PR #64: de-collided from the 013-seeded real owner row */
     'token-stranger': { uid: STRANGER47, username: 'stranger47' },
   };
   lib.piGetMe = async (token) => TOKENS[token] || null;
@@ -341,7 +341,7 @@ async function runApiSection() {
     await clearPr47Rows();
     await pool.query(
       'INSERT INTO users (pi_uid, pi_username, display_name, is_verified_seller, created_at) VALUES ($1,$2,$3,$4,now()), ($5,$6,$7,$8,now()), ($9,$10,$11,$12,now()), ($13,$14,$15,$16,now()) ON CONFLICT (pi_uid) DO NOTHING',
-      [BUYER47, 'buyer47', 'Buyer 47', false, SELLER47, 'seller47', 'Seller 47', true, ADMIN47, 'motasemhamed', 'Admin 47', true, STRANGER47, 'stranger47', 'Stranger 47', false]);
+      [BUYER47, 'buyer47', 'Buyer 47', false, SELLER47, 'seller47', 'Seller 47', true, ADMIN47, 'admin-pr47', 'Admin 47', true, STRANGER47, 'stranger47', 'Stranger 47', false]);
     await pool.query('ALTER TABLE listings DISABLE TRIGGER trg_listings_media_gate');
     try {
       await pool.query(
@@ -697,7 +697,7 @@ async function runClientSection() {
     }
   });
 
-  await test('(d4) window.STRINGS is 925 keys/language with both new keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key', async () => {
+  await test('(d4) window.STRINGS is 930 keys/language with both new keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key', async () => {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const counts = {};
@@ -710,7 +710,7 @@ async function runClientSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 925, 'merged count is 925 (904 + 2 PR #47 keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key)');
+    eq(uniq[0], 930, 'merged count is 930 (904 + 2 PR #47 keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys)');
   });
 }
 

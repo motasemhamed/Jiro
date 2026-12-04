@@ -63,7 +63,7 @@ const TOKENS = {
   'token-buyer': { uid: BUYER, username: 'buyer-56' },
   'token-seller': { uid: SELLER, username: 'seller-56' },
   'token-stranger': { uid: STRANGER, username: 'stranger-56' },
-  'token-admin': { uid: ADMIN_UID, username: 'motasemhamed' },
+  'token-admin': { uid: ADMIN_UID, username: 'admin-pr56' }, /* PR #64: de-collided from the 013-seeded real owner row */
 };
 function oid(n) { return 'd6a00000-0000-4000-8000-' + String(n).padStart(12, '0'); } // server_order_id
 function orow(n) { return 'e6a00000-0000-4000-8000-' + String(n).padStart(12, '0'); } // orders.id
@@ -191,7 +191,7 @@ async function runApiSection() {
   async function seed() {
     await cleanAll();
     await pool.query('INSERT INTO users (pi_uid, pi_username, display_name, is_verified_seller, created_at) VALUES ($1,$2,$3,$4,now()), ($5,$6,$7,$8,now()), ($9,$10,$11,$12,now()), ($13,$14,$15,$16,now()) ON CONFLICT (pi_uid) DO NOTHING',
-      [BUYER, 'buyer-56', 'Buyer 56', false, SELLER, 'seller-56', 'Seller 56', true, STRANGER, 'stranger-56', 'Stranger 56', false, ADMIN_UID, 'motasemhamed', 'Admin 56', false]);
+      [BUYER, 'buyer-56', 'Buyer 56', false, SELLER, 'seller-56', 'Seller 56', true, STRANGER, 'stranger-56', 'Stranger 56', false, ADMIN_UID, 'admin-pr56', 'Admin 56', false]);
     await pool.query('ALTER TABLE listings DISABLE TRIGGER trg_listings_media_gate');
     try {
       await pool.query('INSERT INTO listings (id, seller_uid, title, description, defects, category, condition, price_pi, display_price_pi, network, photo_count, has_video) VALUES ($1,$2,$3,$4,$5,$6,$7,100,102,$8,2,true) ON CONFLICT (id) DO NOTHING',
@@ -416,7 +416,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'B1: merged counts identical across languages');
-    eq(uniq[0], 925, 'B1: merged count is 925 (911 + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key)');
+    eq(uniq[0], 930, 'B1: merged count is 930 (911 + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys)');
     ok(allOk, 'B1: all 4 xAiConsent keys present, non-empty, translated in all 10 languages');
   }
 
@@ -558,7 +558,7 @@ function runPolicySection() {
   for (const w of ['Vercel', 'Neon', 'Upstash', 'Google Gemini', '151/2020', 'data controller', 'explicit consent']) {
     ok(policy.indexOf(w) >= 0, 'C: privacy-policy.html names ' + w);
   }
-  ok(policy.indexOf('Last updated: 3 December 2026') >= 0, 'C: privacy-policy.html date updated');
+  ok(policy.indexOf('Last updated: 5 December 2026') >= 0, 'C: privacy-policy.html date updated'); /* PR #64 (F4): policy text changed, date bumped 3 Dec -> 5 Dec 2026 */
   ok(policy.indexOf('escrow contract') >= 0, 'C: privacy-policy.html names the lawful basis (escrow contract)');
 }
 

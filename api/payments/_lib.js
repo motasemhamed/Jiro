@@ -1123,6 +1123,11 @@ async function dbSetVerifiedSeller(uid, on) {
 // (status approved/rejected, decided_by_uid, decided_at) AND the users
 // flag, in ONE transaction. The flag is the live state; the rows are the
 // history. Returns true on success.
+// PR #64 (F4): when a PENDING verification request exists for this uid,
+// the decision closes THAT row (status + decided_by/at, refs kept) so the
+// admin queue stops showing it as pending; without a pending row (e.g.
+// the admin verifies a uid directly) a new decided row is inserted, as
+// before. Either way exactly one decided row per decision lands.
 async function dbSetVerification(uid, approved, decidedByUid) {
   if (!uid) return false;
   const db = dbm();
@@ -1131,10 +1136,21 @@ async function dbSetVerification(uid, approved, decidedByUid) {
       'INSERT INTO users (pi_uid, last_seen_at) VALUES ($1, now()) ON CONFLICT (pi_uid) DO UPDATE SET last_seen_at = now()',
       [String(uid)]
     );
-    await tx.query(
-      'INSERT INTO verifications (user_uid, status, decided_by_uid, decided_at) VALUES ($1, $2, $3, now())',
-      [String(uid), approved ? 'approved' : 'rejected', decidedByUid ? String(decidedByUid) : null]
+    const pending = await tx.queryOne(
+      "SELECT id FROM verifications WHERE user_uid = $1 AND status = 'pending' ORDER BY submitted_at DESC LIMIT 1",
+      [String(uid)]
     );
+    if (pending) {
+      await tx.query(
+        'UPDATE verifications SET status = $2, decided_by_uid = $3, decided_at = now(), updated_at = now() WHERE id = $1',
+        [pending.id, approved ? 'approved' : 'rejected', decidedByUid ? String(decidedByUid) : null]
+      );
+    } else {
+      await tx.query(
+        'INSERT INTO verifications (user_uid, status, decided_by_uid, decided_at) VALUES ($1, $2, $3, now())',
+        [String(uid), approved ? 'approved' : 'rejected', decidedByUid ? String(decidedByUid) : null]
+      );
+    }
     await tx.query(
       'UPDATE users SET is_verified_seller = $2 WHERE pi_uid = $1',
       [String(uid), approved !== false]
