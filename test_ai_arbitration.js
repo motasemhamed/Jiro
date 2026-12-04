@@ -40,10 +40,11 @@
 //     - the per-dispute daily run cap refuses a third start on the same
 //       dispute (429 ai_rate_limited) while a different dispute still starts
 //  B. Frontend (real index.html booted in jsdom, fetch mocked):
-//     - merged i18n: 892 keys/language, all 26 xAi keys present in all 10
+//     - merged i18n: 915 keys/language, all 30 xAi keys present in all 10
 //     - admin disputes view: compare button on a server dispute, human-only
-//       hint on a local-only dispute; clicking compare posts ai-start (with
-//       the starter's UI language) and the box walks running -> ready;
+//       hint on a local-only dispute; clicking compare opens the consent
+//       dialog (PR #56), and confirming posts ai-start (with the starter's
+//       UI language and consent:true) and the box walks running -> ready;
 //       every ai-status poll carries the runId; the recommendation,
 //       confidence, reason, discrepancies, limitations, per-item notes
 //       and owner note render; the decision buttons stay present and the
@@ -260,8 +261,8 @@ async function runApiSection() {
     await handler(req, res);
     return res;
   }
-  const aiStart = (token, disputeId, force) => call(orders, { method: 'POST', token, body: { action: 'ai-start', disputeId, force: !!force } });
-  const aiStartLang = (token, disputeId, lang) => call(orders, { method: 'POST', token, body: { action: 'ai-start', disputeId, lang } });
+  const aiStart = (token, disputeId, force) => call(orders, { method: 'POST', token, body: { action: 'ai-start', disputeId, force: !!force, consent: true } });
+  const aiStartLang = (token, disputeId, lang) => call(orders, { method: 'POST', token, body: { action: 'ai-start', disputeId, lang, consent: true } });
   const aiStatusRun = (token, runId) => call(orders, { method: 'POST', token, body: { action: 'ai-status', runId } });
   const aiStatus = (token, disputeId, advance) => {
     const body = { action: 'ai-status', disputeId };
@@ -735,7 +736,7 @@ async function runApiSection() {
       delete require.cache[aiPath];
       const aiGap = require(SITE + '/api/payments/_ai.js');
       const before = geminiStub.calls.length;
-      const st0 = await aiGap.startAiRun({ disputeId: did(10) });
+      const st0 = await aiGap.startAiRun({ disputeId: did(10), consentByUid: ADMIN_UID });
       eq(st0.status, 'running', 'gap run started');
       const s1 = await aiGap.advanceAiRun({ runId: st0.runId }); // prepare
       eq(s1.step, 'analyze_seller', 'prepare done');
@@ -768,17 +769,17 @@ async function runApiSection() {
       const aiCap = require(SITE + '/api/payments/_ai.js');
       // PR #42: the 2-run budget is per dispute — dispute 12 may use
       // both of its runs, and a third start on 12 is refused...
-      const s1 = await aiCap.startAiRun({ disputeId: did(12) });
+      const s1 = await aiCap.startAiRun({ disputeId: did(12), consentByUid: ADMIN_UID });
       eq(s1.status, 'running', 'run 1 on dispute 12 under the cap');
-      const s2 = await aiCap.startAiRun({ disputeId: did(12) });
+      const s2 = await aiCap.startAiRun({ disputeId: did(12), consentByUid: ADMIN_UID });
       eq(s2.status, 'running', 'run 2 on dispute 12 under the cap');
       let code = null;
-      try { await aiCap.startAiRun({ disputeId: did(12) }); } catch (e) { code = e.code; }
+      try { await aiCap.startAiRun({ disputeId: did(12), consentByUid: ADMIN_UID }); } catch (e) { code = e.code; }
       eq(code, 'ai_rate_limited', 'run 3 on dispute 12 refused by the per-dispute cap');
       // ...while other disputes keep their own fresh budget.
-      const s3 = await aiCap.startAiRun({ disputeId: did(13) });
+      const s3 = await aiCap.startAiRun({ disputeId: did(13), consentByUid: ADMIN_UID });
       eq(s3.status, 'running', 'dispute 13 starts despite dispute 12 at its cap');
-      const s4 = await aiCap.startAiRun({ disputeId: did(14) });
+      const s4 = await aiCap.startAiRun({ disputeId: did(14), consentByUid: ADMIN_UID });
       eq(s4.status, 'running', 'dispute 14 starts despite dispute 12 at its cap');
       process.env.AI_MAX_RUNS_PER_DAY = '100';
       delete require.cache[aiPath];
@@ -923,7 +924,7 @@ async function runFrontendSection() {
   const aiPosts = (action) => fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === action);
 
   // ---- merged i18n --------------------------------------------------------
-  await test('UI: merged i18n is 911 keys/language with all 26 xAi keys', async () => {
+  await test('UI: merged i18n is 915 keys/language with all 30 xAi keys', async () => {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const KEYS = ['xAiCompare', 'xAiCompareHint', 'xAiComparing', 'xAiReadyTitle',
@@ -931,7 +932,8 @@ async function runFrontendSection() {
       'xAiConfHigh', 'xAiConfMedium', 'xAiConfLow', 'xAiDiffs', 'xAiLimits',
       'xAiFailed', 'xAiRetry', 'xAiNotConfigured', 'xAiRateLimited',
       'xAiNoEvidence', 'xAiStale', 'xAiOwnerNote', 'xAiSellerCol',
-      'xAiBuyerCol', 'xAiNoLocalEvidence', 'xAiPhoto', 'xAiVideo', 'xAiDiag'];
+      'xAiBuyerCol', 'xAiNoLocalEvidence', 'xAiPhoto', 'xAiVideo', 'xAiDiag',
+      'xAiConsentTitle', 'xAiConsentBody', 'xAiConsentYes', 'xAiConsentNo'];
     const counts = {};
     for (const lang of LANGS) {
       const keys = Object.keys(STRINGS[lang] || {});
@@ -945,7 +947,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 911, 'merged count is 911 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key + 1 PR #39 photo-attach-failed key + 7 PR #41 paid-without-order/confirm keys + 4 PR #43 review keys + 2 PR #47 Blob keys + 1 PR #48 overdue key + 1 PR #49 deliver-no-tracking key + 3 PR #50 saved-on-device keys)');
+    eq(uniq[0], 915, 'merged count is 915 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key + 1 PR #39 photo-attach-failed key + 7 PR #41 paid-without-order/confirm keys + 4 PR #43 review keys + 2 PR #47 Blob keys + 1 PR #48 overdue key + 1 PR #49 deliver-no-tracking key + 3 PR #50 saved-on-device keys + 4 PR #56 consent keys)');
   });
 
   // ---- admin disputes view --------------------------------------------------
@@ -982,7 +984,13 @@ async function runFrontendSection() {
     const before = aiPosts('ai-start').length;
     click(q('[data-ai-start="1"][data-did="601"]'));
     await flush();
+    // PR #56: the click opens the consent dialog first — no POST yet.
+    eq(aiPosts('ai-start').length, before, 'no ai-start POST before consent');
+    assert(q('#aiConsentOverlay') && q('#aiConsentOverlay').style.display === 'flex', 'consent dialog shown');
+    click(q('#aiConsentYes'));
+    await flush();
     eq(aiPosts('ai-start').length, before + 1, 'exactly one ai-start POST');
+    eq(aiPosts('ai-start')[aiPosts('ai-start').length - 1].body.consent, true, 'ai-start carries consent:true');
     eq(aiPosts('ai-start')[aiPosts('ai-start').length - 1].body.disputeId, did(1), 'ai-start carries the server dispute id');
     eq(aiPosts('ai-start')[aiPosts('ai-start').length - 1].body.lang, 'en', 'ai-start carries the starter UI language (en here)');
     const d = window.disputes.filter((x) => x.id === 601)[0];
@@ -1026,7 +1034,13 @@ async function runFrontendSection() {
     const before = aiPosts('ai-start').length;
     click(q('[data-ai-start="1"][data-did="601"]'));
     await flush();
+    // PR #56: the click opens the consent dialog first — no POST yet.
+    eq(aiPosts('ai-start').length, before, 'no ai-start POST before consent');
+    assert(q('#aiConsentOverlay') && q('#aiConsentOverlay').style.display === 'flex', 'consent dialog shown (ar)');
+    click(q('#aiConsentYes'));
+    await flush();
     eq(aiPosts('ai-start').length, before + 1, 'exactly one ai-start POST');
+    eq(aiPosts('ai-start')[aiPosts('ai-start').length - 1].body.consent, true, 'ai-start carries consent:true');
     eq(aiPosts('ai-start')[aiPosts('ai-start').length - 1].body.lang, 'ar', 'ai-start carries lang=ar for an Arabic UI');
     window.lang = 'en';
     try { window.clearTimeout(window.aiPollTimer); } catch (_) {}
@@ -1049,9 +1063,15 @@ async function runFrontendSection() {
     const before = aiPosts('ai-start').length;
     click(q('[data-ai-start="1"][data-force="1"][data-did="603"]'));
     await flush();
+    // PR #56: the retry also needs the consent dialog first.
+    eq(aiPosts('ai-start').length, before, 'no ai-start POST before consent (retry)');
+    assert(q('#aiConsentOverlay') && q('#aiConsentOverlay').style.display === 'flex', 'consent dialog shown (retry)');
+    click(q('#aiConsentYes'));
+    await flush();
     const posts = aiPosts('ai-start');
     eq(posts.length, before + 1, 'one ai-start POST on retry');
     eq(posts[posts.length - 1].body.force, true, 'retry sends force=true');
+    eq(posts[posts.length - 1].body.consent, true, 'retry carries consent:true');
     try { window.clearTimeout(window.aiPollTimer); } catch (_) {}
   });
   await test('UI: the AI box never renders on the buyer/seller disputes view', async () => {

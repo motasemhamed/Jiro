@@ -335,8 +335,8 @@ async function runFrontendSection() {
   w.lang = 'en';
   await flush();
 
-  await test('(d1) window.STRINGS still 911 keys/language (no new key)', async () => {
-    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 911, 'STRINGS key count in ' + lang);
+  await test('(d1) window.STRINGS is 915 keys/language (PR #56 added 4 consent keys)', async () => {
+    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 915, 'STRINGS key count in ' + lang);
   });
 
   await test('(d2) the live client admin list holds the owner uid only', async () => {

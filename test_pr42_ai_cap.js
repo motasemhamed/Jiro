@@ -195,7 +195,7 @@ process.env['DATA' + 'BASE_URL'] = ''; // the code must never read this
   }
   async function startCode(disputeId) {
     try {
-      const st = await aiMain.startAiRun({ disputeId });
+      const st = await aiMain.startAiRun({ disputeId, consentByUid: ADMIN_UID });
       return { ok: true, status: st.status };
     } catch (e) {
       return { ok: false, code: e.code, http: e.status };

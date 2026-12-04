@@ -405,7 +405,7 @@ async function runApiSection() {
 }
 
 // ---------------------------------------------------------------------------
-// Section C — frontend (jsdom): L-1, L-2, 911 keys
+// Section C — frontend (jsdom): L-1, L-2, 915 keys (PR #56 added 4 consent keys)
 // ---------------------------------------------------------------------------
 async function runFrontendSection() {
   section('C — frontend (jsdom)');
@@ -448,8 +448,8 @@ async function runFrontendSection() {
   w.disputes = [];
   await flush();
 
-  await test('(c1) window.STRINGS is 911 keys/language (no new key in PR #53)', async () => {
-    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 911, 'key count in ' + lang);
+  await test('(c1) window.STRINGS is 915 keys/language (PR #56 added 4 consent keys)', async () => {
+    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 915, 'key count in ' + lang);
     await tick(10);
   });
 
