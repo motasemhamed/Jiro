@@ -12,7 +12,7 @@
 //     behavior change: catName() still falls back en -> ar -> key.
 //   - GUIDE (en+ar, 7 sections each) and LEGAL (en+ar) are byte-identical
 //     (sha256-checked). No api change, no migration, no new key in
-//     window.STRINGS (915/language after the 4 PR #56 consent keys), no new serverless function.
+//     window.STRINGS (922/language after the 4 PR #56 consent keys + 7 PR #57 health keys), no new serverless function.
 //
 // As-found evidence (all in jiro-site/index.html, base PR #51 tree):
 //   - CATEGORY_STRINGS had ONLY en + ar (2 of 10 languages), 27 keys each.
@@ -253,8 +253,8 @@ async function runFrontendSection() {
   const q = (sel, root) => (root || document).querySelector(sel);
   w.lang = 'en';
 
-  await test('(c1) window.STRINGS is 915 keys/language (PR #56 added 4 consent keys)', async () => {
-    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 915, 'STRINGS key count in ' + lang);
+  await test('(c1) window.STRINGS is 922 keys/language (PR #56 added 4 consent keys + 7 PR #57 health keys)', async () => {
+    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 922, 'STRINGS key count in ' + lang);
     await tick(10);
   });
 
