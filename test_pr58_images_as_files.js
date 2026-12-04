@@ -464,11 +464,11 @@ async function runFrontendSection() {
     eq(bad.length, 0, 'no img anywhere still points at a data: URL');
   });
 
-  await test('(b5) merged i18n is 923 keys/language (PR #59 adds 1 demo key)', async () => {
+  await test('(b5) merged i18n is 924 keys/language (PR #59 adds 1 demo key + PR #60 adds 1 welcome-back key)', async () => {
     const STRINGS = w.STRINGS;
     eq(Object.keys(STRINGS).length, 10, '10 languages');
     for (const lang of LANGS) {
-      eq(Object.keys(STRINGS[lang] || {}).length, 923, 'i18n keys in ' + lang);
+      eq(Object.keys(STRINGS[lang] || {}).length, 924, 'i18n keys in ' + lang);
     }
   });
 
