@@ -294,6 +294,20 @@ async function handleGet(req, res, reqId) {
     }
     return await handleAuditList(req, res, reqId, me);
   }
+  // PR #57 (M-6): GET /api/orders?health=1 — the latest daily health
+  // report + the last 7 days' summaries (see handleHealthRead).
+  // Admin-only.
+  if (q.health === '1' || q.health === 1) {
+    const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!accessToken) {
+      return lib.genericError(res, 401, 'missing_access_token', reqId);
+    }
+    const me = await lib.piGetMe(accessToken);
+    if (!me) {
+      return lib.genericError(res, 401, 'invalid_access_token', reqId);
+    }
+    return await handleHealthRead(req, res, reqId, me);
+  }
   // GET /api/orders — the caller's orders (buyer OR seller), latest
   // first, cap 50. READ ONLY: moves no money and changes no state.
   // The frontend merges these into its local orders by serverOrderId so
@@ -1108,6 +1122,40 @@ async function handleAuditList(req, res, reqId, me) {
     createdAt: r.created_at ? new Date(r.created_at).toISOString() : null,
   }));
   return res.status(200).json({ ok: true, audit: out, requestId: reqId });
+}
+
+// PR #57 (M-6): daily health read — GET /api/orders?health=1.
+// Admin-only. Returns the latest daily_health_reports payload (or null
+// when no report has been computed yet) plus the last 7 days' count
+// summaries. Answers 500 health_not_configured when the
+// daily_health_reports table is missing (migration 011 not applied
+// yet) — the same shape as PR #45's audit_not_configured.
+async function handleHealthRead(req, res, reqId, me) {
+  if (!lib.isAdminUid(me.uid)) {
+    return lib.genericError(res, 403, 'not_admin', reqId);
+  }
+  let rows;
+  try {
+    rows = await db.query(
+      "SELECT to_char(report_date, 'YYYY-MM-DD') AS report_date, payload " +
+      'FROM daily_health_reports ORDER BY report_date DESC LIMIT 7'
+    );
+  } catch (_) {
+    return lib.genericError(res, 500, 'health_not_configured', reqId);
+  }
+  const countsOf = (p) => ({
+    stuckPayouts: (p && p.stuckPayouts && p.stuckPayouts.count) || 0,
+    paidWithoutOrder: (p && p.paidWithoutOrder && p.paidWithoutOrder.count) || 0,
+    overdueDisputes: (p && p.overdueDisputes && p.overdueDisputes.count) || 0,
+    aiFailures24h: (p && p.aiFailures24h && p.aiFailures24h.count) || 0,
+    staleEscrow: (p && p.staleEscrow && p.staleEscrow.count) || 0,
+  });
+  const history = rows.map((r) => ({
+    reportDate: r.report_date || null,
+    counts: countsOf(r.payload),
+  }));
+  const latest = rows.length ? rows[0].payload : null;
+  return res.status(200).json({ ok: true, health: { latest, history }, requestId: reqId });
 }
 
 // PR #44 (K5): per-dispute detail read — GET /api/orders?dispute=<uuid>.
