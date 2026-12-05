@@ -3365,7 +3365,7 @@ function serverListingFromRow(r){
     demo: !!r.isDemo, sold: r.status==="sold"
   };
 }
-function mergeServerListings(rows){
+function mergeServerListings(rows, isMine){
   if(!rows) return;
   /* PR #66: the feed proves death ONLY when it is complete. Both feed
      queries in api/listings.js cap at LIMIT 300, so a feed returning
@@ -3373,8 +3373,14 @@ function mergeServerListings(rows){
      local row absent from it is gone (deleted, sold, rejected, sunset).
      A feed returning exactly 300 rows may be truncated, so nothing is
      marked stale. Absence alone is never proof (WAVE 5). */
+  /* PR #67: the mine feed (?mine=1) is a NARROW feed — the caller's own
+     rows only. It must never replace the public catalog, never mark
+     anything stale (absence from it proves nothing about the catalog),
+     and never record a complete feed. The public feed replaces
+     serverListings; the mine feed merges its fresh rows into it by
+     uuid, add-or-replace, and never shrinks it. */
   var FEED_LIMIT=300;
-  var feedComplete=rows.length<FEED_LIMIT;
+  var feedComplete=!isMine && rows.length<FEED_LIMIT;
   var seen={};
   var fresh=[];
   rows.forEach(function(r){
@@ -3431,7 +3437,20 @@ function mergeServerListings(rows){
        restart on a weak network does not resurrect them. */
     if(typeof syncState!=="undefined" && syncState){ syncState.lastCompleteFeedAt=Date.now(); syncSavePersisted(); }
   }
-  serverListings=fresh;
+  if(isMine){
+    /* PR #67: merge in, never replace. A 0-row mine feed (Dr. Ali: his
+       Adidas listing is local-only, never synced) must not wipe the 271
+       public rows the public feed just loaded — that wipe, plus the
+       complete-feed flag the 0-row mine feed used to set, emptied the
+       store on every signed-in phone (PR #66 exposed it). */
+    fresh.forEach(function(fr){
+      var _u=fr.uuid||fr.id;
+      for(var i=0;i<serverListings.length;i++){ if((serverListings[i].uuid||serverListings[i].id)===_u){ serverListings[i]=fr; return; } }
+      serverListings.push(fr);
+    });
+  } else {
+    serverListings=fresh;
+  }
 }
 function syncPullFailed(err){
   /* WAVE 2 (D3-06/D7-14/D8-30): shared pull-failure mapping — 401 means
@@ -3461,7 +3480,9 @@ function fetchServerListings(){
        mine-fetch never fails the whole pull (the feed already came). */
     if(!piAccessToken) return r;
     return piBackendGet("/api/listings?mine=1").then(function(m){
-      if(m && m.listings) mergeServerListings(m.listings);
+      /* PR #67: the mine feed merges into the public catalog — it must
+         never replace it (a 0-row mine feed wiped the 271 public rows). */
+      if(m && m.listings) mergeServerListings(m.listings, true);
       return r;
     }).catch(function(){ return r; });
   }).catch(function(err){ syncPullFailed(err); return null; });
