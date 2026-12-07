@@ -254,7 +254,7 @@ async function runApiSection() {
   const TOKENS = {
     'token-buyer': { uid: BUYER57, username: 'buyer57' },
     'token-seller': { uid: SELLER57, username: 'seller57' },
-    'token-admin': { uid: ADMIN57, username: 'motasemhamed' },
+    'token-admin': { uid: ADMIN57, username: 'admin57' },
     'token-stranger': { uid: STRANGER57, username: 'stranger57' },
   };
   lib.piGetMe = async (token) => TOKENS[token] || null;
@@ -287,7 +287,7 @@ async function runApiSection() {
   async function seedUsers() {
     await pool.query(
       'INSERT INTO users (pi_uid, pi_username, display_name, is_verified_seller, created_at) VALUES ($1,$2,$3,$4,now()), ($5,$6,$7,$8,now()), ($9,$10,$11,$12,now()), ($13,$14,$15,$16,now()) ON CONFLICT (pi_uid) DO NOTHING',
-      [BUYER57, 'buyer57', 'Buyer 57', false, SELLER57, 'seller57', 'Seller 57', true, ADMIN57, 'motasemhamed', 'Admin 57', true, STRANGER57, 'stranger57', 'Stranger 57', false]);
+      [BUYER57, 'buyer57', 'Buyer 57', false, SELLER57, 'seller57', 'Seller 57', true, ADMIN57, 'admin57', 'Admin 57', true, STRANGER57, 'stranger57', 'Stranger 57', false]);
   }
   async function seedListing(n) {
     await pool.query('ALTER TABLE listings DISABLE TRIGGER trg_listings_media_gate');
@@ -333,7 +333,9 @@ async function runApiSection() {
     await pool.query("DELETE FROM payments WHERE pi_payment_id LIKE 'pay-pr57-%'");
     await pool.query('DELETE FROM listings WHERE id = $1', [lid(1)]);
     await pool.query('DELETE FROM users WHERE pi_uid IN ($1,$2,$3,$4)', [BUYER57, SELLER57, ADMIN57, STRANGER57]);
-    await pool.query("DELETE FROM users WHERE pi_username = 'motasemhamed' AND pi_uid NOT IN ($1,$2,$3,$4)", [BUYER57, SELLER57, ADMIN57, STRANGER57]);
+    // PR #69: no delete of a 'motasemhamed' row here — the migration 013
+    // owner user owns the 270 demo listings, so deleting it always fails
+    // the FK (23503); and the suite no longer seeds that username.
     await pool.query('DELETE FROM daily_health_reports');
   }
 
@@ -369,6 +371,15 @@ async function runApiSection() {
       assert(ms < 10000, 'the cron call itself took under 10s, took: ' + ms + 'ms');
       assert(res.body.overdueSwept, 'the existing overdue sweep still runs and is reported');
     });
+
+    // PR #69: (b1) ran the real cron with the real wall clock, so after
+    // 06:00 UTC it computed a REAL report row for today — that row would
+    // collide with the simulated Dec 5/6 days below (b4 asserts no row
+    // for the early-run date, b7 asserts the latest is Dec 6). Delete
+    // it: the simulated days are the only rows the rest of the suite
+    // may see. (Before 06:00 UTC (b1) computes nothing and this is a
+    // no-op.) The simulated dates are fixed, so the delete lists them.
+    await pool.query("DELETE FROM daily_health_reports WHERE report_date NOT IN ('2026-12-05','2026-12-06')");
 
     // Seed one row per class (+ the near-misses that must NOT count).
     // Payouts carry a Pi id on purpose: the stale-payout sweep clears
@@ -578,12 +589,12 @@ async function runFrontendSection() {
   const w = dom.window;
   const tick = (ms) => new Promise((r) => setTimeout(r, ms || 0));
   const flush = async () => { for (let i = 0; i < 10; i++) await tick(20); };
-  w.profile = { name: 'Admin', piUsername: 'motasemhamed', piUid: ADMIN57, role: 'admin', authMethod: 'pi', interests: [] };
-  w.piAuth = { uid: ADMIN57, username: 'motasemhamed', sdk: true, savedAt: Date.now() };
+  w.profile = { name: 'Admin', piUsername: 'admin57', piUid: ADMIN57, role: 'admin', authMethod: 'pi', interests: [] };
+  w.piAuth = { uid: ADMIN57, username: 'admin57', sdk: true, savedAt: Date.now() };
   w.piAccessToken = 'token-admin';
   w.lang = 'en';
 
-  await test('(c1) merged i18n is 930 keys/language with the 7 xHealth keys everywhere', async () => {
+  await test('(c1) merged i18n is 932 keys/language with the 7 xHealth keys everywhere', async () => {
     const STRINGS = w.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const KEYS = ['xHealthTitle', 'xHealthStuckPayouts', 'xHealthPaidWithoutOrder', 'xHealthAiFailures', 'xHealthStaleEscrow', 'xHealthOldest', 'xHealthNoReport'];
@@ -599,7 +610,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 930, 'merged count is 930 (915 + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys)');
+    eq(uniq[0], 932, 'merged count is 932 (915 + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys + 2 PR #66 keys (xListingGone + xCatalogNotLoaded))');
     eq(STRINGS.en.xHealthTitle, 'Daily health', 'en xHealthTitle is authored');
     eq(STRINGS.ar.xHealthTitle, 'الصحة اليومية', 'ar xHealthTitle is authored');
     ok(allOk, 'all 7 xHealth keys present, non-empty, translated in all 10 languages');

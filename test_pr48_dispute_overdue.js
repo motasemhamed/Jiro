@@ -229,7 +229,7 @@ async function runApiSection() {
   const TOKENS = {
     'token-buyer': { uid: BUYER48, username: 'buyer48' },
     'token-seller': { uid: SELLER48, username: 'seller48' },
-    'token-admin': { uid: ADMIN48, username: 'motasemhamed' },
+    'token-admin': { uid: ADMIN48, username: 'admin48' },
     'token-stranger': { uid: STRANGER48, username: 'stranger48' },
   };
   lib.piGetMe = async (token) => TOKENS[token] || null;
@@ -262,7 +262,7 @@ async function runApiSection() {
   async function seedUsers() {
     await pool.query(
       'INSERT INTO users (pi_uid, pi_username, display_name, is_verified_seller, created_at) VALUES ($1,$2,$3,$4,now()), ($5,$6,$7,$8,now()), ($9,$10,$11,$12,now()), ($13,$14,$15,$16,now()) ON CONFLICT (pi_uid) DO NOTHING',
-      [BUYER48, 'buyer48', 'Buyer 48', false, SELLER48, 'seller48', 'Seller 48', true, ADMIN48, 'motasemhamed', 'Admin 48', true, STRANGER48, 'stranger48', 'Stranger 48', false]);
+      [BUYER48, 'buyer48', 'Buyer 48', false, SELLER48, 'seller48', 'Seller 48', true, ADMIN48, 'admin48', 'Admin 48', true, STRANGER48, 'stranger48', 'Stranger 48', false]);
   }
   async function seedListing(n) {
     await pool.query('ALTER TABLE listings DISABLE TRIGGER trg_listings_media_gate');
@@ -316,14 +316,13 @@ async function runApiSection() {
     await pool.query("DELETE FROM payments WHERE pi_payment_id LIKE 'pay-pr48-%'");
     await pool.query('DELETE FROM listings WHERE id = $1', [lid(1)]);
     await pool.query('DELETE FROM users WHERE pi_uid IN ($1,$2,$3,$4)', [BUYER48, SELLER48, ADMIN48, STRANGER48]);
-    // A stale 'motasemhamed' row from another suite's crashed run blocks
-    // seedUsers on the UNIQUE username — it can only be a leftover here.
-    await pool.query("DELETE FROM users WHERE pi_username = 'motasemhamed' AND pi_uid NOT IN ($1,$2,$3,$4)", [BUYER48, SELLER48, ADMIN48, STRANGER48]);
+    // PR #69: the suite no longer seeds 'motasemhamed' (migration 013
+    // owns that username, and its owner row owns the 270 demo listings,
+    // so deleting it always fails the FK) — no stale-row delete needed.
   }
 
   try {
-    // cleanAll FIRST: it deletes the suite's own users (and any stale
-    // 'motasemhamed' row another suite left behind), then seedUsers
+    // cleanAll FIRST: it deletes the suite's own users, then seedUsers
     // re-creates them — the reverse order deletes the just-seeded rows
     // and seedListing fails its seller FK.
     await cleanAll();
@@ -461,8 +460,8 @@ async function runFrontendSection() {
     },
   });
   const w = dom.window;
-  w.profile = { name: 'Admin', piUsername: 'motasemhamed', piUid: ADMIN48, role: 'admin', authMethod: 'pi', interests: [] };
-  w.piAuth = { uid: ADMIN48, username: 'motasemhamed', sdk: true, savedAt: Date.now() };
+  w.profile = { name: 'Admin', piUsername: 'admin48', piUid: ADMIN48, role: 'admin', authMethod: 'pi', interests: [] };
+  w.piAuth = { uid: ADMIN48, username: 'admin48', sdk: true, savedAt: Date.now() };
   w.piAccessToken = 'token-admin';
   w.lang = 'en';
   const tick = (ms) => new Promise((r) => setTimeout(r, ms || 0));
@@ -526,7 +525,7 @@ async function runFrontendSection() {
     assert(h.indexOf('Overdue — escalated to a senior arbitrator') >= 0, 'the overdue card shows the red overdue badge');
   });
 
-  await test('(c4) window.STRINGS is 930 keys/language with xOverdueDisputes translated', async () => {
+  await test('(c4) window.STRINGS is 932 keys/language with xOverdueDisputes translated', async () => {
     const STRINGS = w.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const counts = {};
@@ -538,7 +537,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 930, 'merged count is 930 (906 + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys)');
+    eq(uniq[0], 932, 'merged count is 932 (906 + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys + 2 PR #66 keys (xListingGone + xCatalogNotLoaded))');
     eq(STRINGS.en.xOverdueDisputes, 'Overdue disputes', 'en value is authored');
     eq(STRINGS.ar.xOverdueDisputes, 'نزاعات متأخرة', 'ar value is authored');
   });

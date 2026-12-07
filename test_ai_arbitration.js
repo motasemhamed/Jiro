@@ -21,10 +21,10 @@
 //       the last per-attempt error survives as lastStepError (API job +
 //       run summary), while disputes.ai_error keeps only the fail code
 //     - every Gemini request asks for thinkingLevel 'low' (a default
-//       reasoning reply usually exceeds the 8s per-call timeout)
+//       reasoning reply usually exceeds the per-call timeout)
 //     - a 429 from the provider is retried, not fatal (no step attempt, no call budget); the run completes; three consecutive 429s fail the run (provider_rate_limited)
 //     - the 72h dispute deadline is never touched by a run
-//     - a provider timeout (8s) fails the attempt with provider_timeout and the failure detail {status, elapsedMs, errorName} in the run summary
+//     - a provider timeout (8.5s) fails the attempt with provider_timeout and the failure detail {status, elapsedMs, errorName} in the run summary
 //     - Plan A (A1): the run language follows the starter's UI language — an 'en' run writes English only (reasonEn filled, reasonAr ''), an 'ar' run Arabic only; the provider schema asks for one language only
 //     - Plan A (A6): ai-status by runId advances THAT run, not the latest run for the dispute
 //     - closing the dispute mid-run cancels it (dispute_closed) with no
@@ -105,7 +105,7 @@ const TOKENS = {
   'token-buyer': { uid: BUYER, username: 'buyer-ai' },
   'token-seller': { uid: SELLER, username: 'seller-ai' },
   'token-stranger': { uid: STRANGER, username: 'stranger-ai' },
-  'token-admin': { uid: ADMIN_UID, username: 'motasemhamed' },
+  'token-admin': { uid: ADMIN_UID, username: 'admin-ai' },
 };
 function oid(n) { return 'd3a00000-0000-4000-8000-' + String(n).padStart(12, '0'); } // server_order_id
 function orow(n) { return 'e3a00000-0000-4000-8000-' + String(n).padStart(12, '0'); } // orders.id
@@ -163,11 +163,11 @@ global.fetch = async (url, opts) => {
   if (u.indexOf('gemini-3.8-flash') === -1) throw new Error('harness fetch: model is not gemini-3.8-flash: ' + u);
   const body = opts && opts.body ? JSON.parse(opts.body) : null;
   // Every provider call must ask for low thinking: the default (medium)
-  // reasoning reply usually exceeds the 8s per-call timeout.
+  // reasoning reply usually exceeds the per-call timeout.
   if (!body || !body.generationConfig || !body.generationConfig.thinkingConfig || body.generationConfig.thinkingConfig.thinkingLevel !== 'low') throw new Error('harness fetch: thinkingLevel is not low: ' + JSON.stringify(body && body.generationConfig));
   geminiStub.calls.push({ url: u, body });
   if (geminiStub.fail429 > 0) { geminiStub.fail429 -= 1; return { ok: false, status: 429, json: async () => ({ error: { code: 429 } }), text: async () => '{"error":{"code":429}}' }; }
-  if (geminiStub.hang) return new Promise(function () {}); // never resolves: the 8s call timeout must fire
+  if (geminiStub.hang) return new Promise(function () {}); // never resolves: the per-call timeout must fire
   const first = body && body.contents && body.contents[0] && body.contents[0].parts && body.contents[0].parts[0] && body.contents[0].parts[0].text;
   if (typeof first !== 'string') throw new Error('harness fetch: no prompt text');
   if (first.indexOf('LISTING') === 0) return geminiOk(SELLER_ANALYSIS);
@@ -322,7 +322,7 @@ async function runApiSection() {
   async function seed() {
     await cleanAll();
     await pool.query('INSERT INTO users (pi_uid, pi_username, display_name, is_verified_seller, created_at) VALUES ($1,$2,$3,$4,now()), ($5,$6,$7,$8,now()), ($9,$10,$11,$12,now()), ($13,$14,$15,$16,now()) ON CONFLICT (pi_uid) DO NOTHING',
-      [BUYER, 'buyer-ai', 'Buyer AI', false, SELLER, 'seller-ai', 'Seller AI', true, STRANGER, 'stranger-ai', 'Stranger AI', false, ADMIN_UID, 'motasemhamed', 'Admin AI', false]);
+      [BUYER, 'buyer-ai', 'Buyer AI', false, SELLER, 'seller-ai', 'Seller AI', true, STRANGER, 'stranger-ai', 'Stranger AI', false, ADMIN_UID, 'admin-ai', 'Admin AI', false]);
     await pool.query('ALTER TABLE listings DISABLE TRIGGER trg_listings_media_gate');
     try {
       await pool.query('INSERT INTO listings (id, seller_uid, title, description, defects, category, condition, price_pi, display_price_pi, network, photo_count, has_video) VALUES ($1,$2,$3,$4,$5,$6,$7,100,102,$8,2,true) ON CONFLICT (id) DO NOTHING',
@@ -582,9 +582,9 @@ async function runApiSection() {
         eq(r.statusCode, 202, 'start ok');
         await aiStatus('token-admin', did(16)); // prepare
         const t0 = Date.now();
-        const job = (await aiStatus('token-admin', did(16))).body.job; // analyze_seller hangs -> 8s timeout
+        const job = (await aiStatus('token-admin', did(16))).body.job; // analyze_seller hangs -> 8.5s timeout
         const tookMs = Date.now() - t0;
-        assert(tookMs >= 7900, 'the call waited out the 8s timeout (took ' + tookMs + 'ms)');
+        assert(tookMs >= 8400, 'the call waited out the 8.5s timeout (took ' + tookMs + 'ms)');
         eq(job.status, 'running', 'still running after a timeout — the next poll retries');
         eq(job.error, 'provider_timeout', 'timeout recorded');
         const run = await runRow(did(16));
@@ -592,7 +592,7 @@ async function runApiSection() {
         eq(Number((run.summary || {}).calls || 0), 1, 'a timeout consumes one call of budget');
         const lf = (run.summary || {}).lastFailure || {};
         eq(lf.status, null, 'lastFailure status is null (no HTTP response)');
-        assert(typeof lf.elapsedMs === 'number' && lf.elapsedMs >= 7900, 'lastFailure elapsedMs covers the timeout (got ' + lf.elapsedMs + ')');
+        assert(typeof lf.elapsedMs === 'number' && lf.elapsedMs >= 8400, 'lastFailure elapsedMs covers the timeout (got ' + lf.elapsedMs + ')');
         eq(lf.errorName, 'pi_timeout', 'lastFailure names the timeout');
       } finally {
         geminiStub.hang = false;
@@ -924,7 +924,7 @@ async function runFrontendSection() {
   const aiPosts = (action) => fake.calls.filter((c) => c.method === 'POST' && c.path === '/api/orders' && c.body && c.body.action === action);
 
   // ---- merged i18n --------------------------------------------------------
-  await test('UI: merged i18n is 930 keys/language with all 30 xAi keys', async () => {
+  await test('UI: merged i18n is 932 keys/language with all 30 xAi keys', async () => {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const KEYS = ['xAiCompare', 'xAiCompareHint', 'xAiComparing', 'xAiReadyTitle',
@@ -947,7 +947,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 930, 'merged count is 930 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key + 1 PR #39 photo-attach-failed key + 7 PR #41 paid-without-order/confirm keys + 4 PR #43 review keys + 2 PR #47 Blob keys + 1 PR #48 overdue key + 1 PR #49 deliver-no-tracking key + 3 PR #50 saved-on-device keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys)');
+    eq(uniq[0], 932, 'merged count is 932 (830 + 26 AI + 5 seed + 5 location + 1 photo + 4 photos/video + 4 tracking link + 1 wait-attach + 4 product page + 4 sync + 2 Wave 2 dead-letter/resume + 1 Wave 3 price-changed + 4 Wave 5 keys + 1 PR #38 attach-failed key + 1 PR #39 photo-attach-failed key + 7 PR #41 paid-without-order/confirm keys + 4 PR #43 review keys + 2 PR #47 Blob keys + 1 PR #48 overdue key + 1 PR #49 deliver-no-tracking key + 3 PR #50 saved-on-device keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys + 2 PR #66 keys (xListingGone + xCatalogNotLoaded))');
   });
 
   // ---- admin disputes view --------------------------------------------------
@@ -960,8 +960,8 @@ async function runFrontendSection() {
     }, extra || {});
   }
   function renderAdminDisputes() {
-    window.profile = { name: 'Admin', piUsername: 'motasemhamed', piUid: ADMIN_UID, role: 'admin', authMethod: 'pi', interests: [] };
-    window.piAuth = { uid: ADMIN_UID, username: 'motasemhamed', sdk: true };
+    window.profile = { name: 'Admin', piUsername: 'admin-ai', piUid: ADMIN_UID, role: 'admin', authMethod: 'pi', interests: [] };
+    window.piAuth = { uid: ADMIN_UID, username: 'admin-ai', sdk: true };
     window.piAccessToken = 'token-admin';
     window.adminTab = 'disputes';
     window.view = { name: 'admin' };
