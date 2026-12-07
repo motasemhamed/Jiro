@@ -374,7 +374,10 @@ CREATE TABLE IF NOT EXISTS dispute_evidence (
   storage_ref     TEXT NOT NULL,
   uploaded_by_uid TEXT NOT NULL,
   ai_analysis     JSONB,
-  created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- PR #68 (migration 016, folded): set when the 30-day purge deleted
+  -- this item's Blob object and cleared storage_ref.
+  purged_at       TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_dispute_evidence_dispute ON dispute_evidence (dispute_id, kind);
 
@@ -473,7 +476,10 @@ CREATE TABLE IF NOT EXISTS verifications (
   -- pre-015 schema + migration 015 (PR #61 fold pattern).
   id_name          TEXT,
   video_ref        TEXT,
-  consent_at       TIMESTAMPTZ
+  consent_at       TIMESTAMPTZ,
+  -- PR #68 (migration 016, folded): set when the 30-day purge deleted
+  -- this verification's Blob documents and NULLed the three refs.
+  purged_at        TIMESTAMPTZ
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_verif_one_pending
   ON verifications (user_uid) WHERE status = 'pending';
@@ -1172,6 +1178,27 @@ CREATE TRIGGER trg_admin_audit_append_only
   BEFORE UPDATE OR DELETE ON admin_audit
   FOR EACH ROW EXECUTE FUNCTION admin_audit_block_mutation();
 
+-- --- folded from 016-purge-expired-evidence.sql (PR #68: 30-day purge) ---
+CREATE TABLE IF NOT EXISTS purge_runs (
+  id                    SERIAL PRIMARY KEY,
+  run_date              DATE NOT NULL,
+  started_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at           TIMESTAMPTZ,
+  verifications_checked INT NOT NULL DEFAULT 0,
+  verifications_purged  INT NOT NULL DEFAULT 0,
+  verifications_skipped INT NOT NULL DEFAULT 0,
+  evidence_checked      INT NOT NULL DEFAULT 0,
+  evidence_purged       INT NOT NULL DEFAULT 0,
+  evidence_skipped      INT NOT NULL DEFAULT 0,
+  blob_failures         INT NOT NULL DEFAULT 0,
+  error                 TEXT,
+  CONSTRAINT purge_runs_one_per_day UNIQUE (run_date)
+);
+CREATE INDEX IF NOT EXISTS idx_verif_purge
+  ON verifications (status, decided_at) WHERE purged_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_dispute_evidence_purge
+  ON dispute_evidence (purged_at) WHERE purged_at IS NULL;
+
 COMMIT;
 
 -- ============================================================================
@@ -1195,3 +1222,6 @@ COMMIT;
 -- admin_audit, legacy_listing_sales, daily_health_reports; the
 -- functions list grows by: paid_without_order_touch_updated_at,
 -- admin_audit_block_mutation (+ trigger trg_admin_audit_append_only).
+-- PR #68 addendum (2026-12-07, folded migration 016): the tables
+-- list grows by purge_runs; verifications + dispute_evidence gain
+-- purged_at.

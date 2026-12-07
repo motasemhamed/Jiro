@@ -1051,6 +1051,263 @@ async function sweepOverdueDisputes(opts) {
   return out;
 }
 
+// PR #68: 30-day purge of verification documents + dispute evidence.
+// The verification consent (xVerifyConsent, all 10 languages) promises
+// the identity documents "are deleted 30 days after the decision", and
+// dispute evidence carries the same promise — but no automated purge
+// existed yet. This sweep deletes the Vercel Blob objects and marks the
+// rows; the decision records themselves are NEVER touched.
+//
+// What is purged (fail-closed — a row is purged only when ALL of these
+// hold):
+//   verifications — status approved/rejected, decided_at NOT NULL and
+//     30+ days ago, purged_at IS NULL. The three Blob refs are deleted
+//     first; only when every delete succeeds are the refs NULLed and
+//     purged_at stamped. A row with a non-Blob ref is SKIPPED (left for
+//     a human): the purge only ever deletes Blob objects.
+//   dispute_evidence — its dispute is status 'decided', decided_at NOT
+//     NULL and 30+ days ago, purged_at IS NULL, and storage_ref is a
+//     Blob URL. kind 'text' rows (the text IS the evidence) and legacy
+//     data: URLs are SKIPPED: there is no Blob object to delete and the
+//     row itself is the record.
+//   Rows with a final decision but a MISSING decided_at are counted as
+//     skipped and never purged: no clock start, no purge.
+// Runs at most once per UTC day, guarded by purge_runs (migration 016):
+// a finished row for today means "already ran"; a crashed run (row
+// with finished_at NULL) is resumed, and purged_at IS NULL on the
+// SELECTs makes the whole sweep idempotent. Every purged item gets one
+// admin_audit row (actor 'system'), so the owner sees it in the admin
+// activity log; the purge_runs row carries the counts. A missing
+// migration degrades to { skipped: 1, reason: 'migration_pending' } —
+// the cron never fails because of this step. The Blob delete is
+// injectable (opts.delBlob) so tests run with a stub; the real deleter
+// is @vercel/blob del() with BLOB_READ_WRITE_TOKEN (same store/token
+// as the verification + dispute uploads). Returns { ran, runDate,
+// verifications: {checked, purged, skipped}, evidence: {checked,
+// purged, skipped}, blobFailures, auditFailures }.
+const PURGE_RETENTION_DAYS = 30;
+const PURGE_MAX_ROWS = 20;
+
+function isBlobHostUrl(ref) {
+  if (typeof ref !== 'string' || !ref || ref.length > 2000) return false;
+  let u;
+  try { u = new URL(ref); } catch (_) { return false; }
+  if (u.protocol !== 'https:') return false;
+  return u.hostname.endsWith('.blob.vercel-storage.com');
+}
+
+async function defaultDelBlob(url) {
+  const token = process.env.BLOB_READ_WRITE_TOKEN || '';
+  if (!token) throw new Error('blob_not_configured');
+  // eslint-disable-next-line global-require
+  const { del } = require('@vercel/blob');
+  await del(url, { token });
+}
+
+async function sweepPurgeExpiredEvidence(opts) {
+  const maxRows = (opts && opts.maxRows) || PURGE_MAX_ROWS;
+  const budgetMs = (opts && opts.budgetMs) || TIME_BUDGET_MS;
+  const deadline = Date.now() + budgetMs;
+  const delBlob = (opts && opts.delBlob) || defaultDelBlob;
+  const now = (opts && opts.now) || new Date();
+  const runDate = now.toISOString().slice(0, 10); // UTC date
+  const out = {
+    ran: false, skipped: 0, runDate,
+    verifications: { checked: 0, purged: 0, skipped: 0 },
+    evidence: { checked: 0, purged: 0, skipped: 0 },
+    blobFailures: 0, auditFailures: 0,
+  };
+  if (!lib.dbEnabled()) return Object.assign(out, { skipped: 1, reason: 'db_disabled' });
+  // Migration 016 present? Probe the table + both columns; a missing
+  // migration is the expected pre-publish state, not an error.
+  try {
+    const probe = await db.query(
+      "SELECT (SELECT to_regclass('public.purge_runs') IS NOT NULL) AS has_runs, " +
+      "(SELECT count(*)::int FROM information_schema.columns WHERE table_name = 'verifications' AND column_name = 'purged_at') AS has_verif, " +
+      "(SELECT count(*)::int FROM information_schema.columns WHERE table_name = 'dispute_evidence' AND column_name = 'purged_at') AS has_evidence"
+    );
+    const p = (probe && probe[0]) || {};
+    if (!p.has_runs || Number(p.has_verif) !== 1 || Number(p.has_evidence) !== 1) {
+      return Object.assign(out, { skipped: 1, reason: 'migration_pending' });
+    }
+  } catch (_) {
+    return Object.assign(out, { skipped: 1, reason: 'db_error' });
+  }
+  // Daily guard: a finished row for today means this already ran.
+  let runId = null;
+  try {
+    const existing = await db.queryOne(
+      'SELECT id, finished_at FROM purge_runs WHERE run_date = $1::date',
+      [runDate]
+    );
+    if (existing && existing.finished_at) {
+      return Object.assign(out, { skipped: 1, reason: 'already' });
+    }
+    if (existing) {
+      runId = existing.id;
+    } else {
+      const ins = await db.query(
+        'INSERT INTO purge_runs (run_date) VALUES ($1::date) ON CONFLICT (run_date) DO NOTHING RETURNING id',
+        [runDate]
+      );
+      if (ins && ins.length) {
+        runId = ins[0].id;
+      } else {
+        const again = await db.queryOne(
+          'SELECT id, finished_at FROM purge_runs WHERE run_date = $1::date',
+          [runDate]
+        );
+        if (again && again.finished_at) return Object.assign(out, { skipped: 1, reason: 'already' });
+        if (!again) return Object.assign(out, { skipped: 1, reason: 'db_error' });
+        runId = again.id;
+      }
+    }
+  } catch (_) {
+    return Object.assign(out, { skipped: 1, reason: 'db_error' });
+  }
+  // No Blob token (and no injected deleter): nothing can be deleted —
+  // skip without marking the run finished, so a later run retries once
+  // the token is set. Tests pass a stub deleter and never hit this.
+  if (!opts.delBlob && !process.env.BLOB_READ_WRITE_TOKEN) {
+    return Object.assign(out, { skipped: 1, reason: 'blob_not_configured' });
+  }
+  const iso = (v) => (v ? new Date(v).toISOString() : null);
+  const audit = async (fields) => {
+    let ok = false;
+    try { ok = await lib.recordAdminAudit(fields); } catch (_) { ok = false; }
+    if (!ok) out.auditFailures += 1;
+    return ok;
+  };
+  // Fail-closed counts: a final decision with NO decided_at can never
+  // be purged (no clock start) — counted, never deleted.
+  try {
+    const vSkip = await db.queryOne(
+      "SELECT count(*)::int AS n FROM verifications WHERE status IN ('approved','rejected') AND decided_at IS NULL AND purged_at IS NULL"
+    );
+    out.verifications.skipped += Number((vSkip && vSkip.n) || 0);
+    const eSkip = await db.queryOne(
+      "SELECT count(*)::int AS n FROM dispute_evidence de JOIN disputes d ON d.id = de.dispute_id " +
+      "WHERE d.status = 'decided' AND d.decided_at IS NULL AND de.purged_at IS NULL"
+    );
+    out.evidence.skipped += Number((eSkip && eSkip.n) || 0);
+  } catch (_) {
+    return Object.assign(out, { skipped: 1, reason: 'db_error' });
+  }
+  let verifRows = [];
+  let evRows = [];
+  try {
+    verifRows = await db.query(
+      "SELECT id, user_uid, id_photo_ref, selfie_ref, video_ref, status, decided_at FROM verifications " +
+      "WHERE status IN ('approved','rejected') AND decided_at IS NOT NULL AND decided_at < (now() - interval '" + PURGE_RETENTION_DAYS + " days') " +
+      'AND purged_at IS NULL ORDER BY decided_at ASC LIMIT $1',
+      [maxRows]
+    );
+    evRows = await db.query(
+      'SELECT de.id, de.dispute_id, de.kind, de.storage_ref, d.decided_at FROM dispute_evidence de ' +
+      'JOIN disputes d ON d.id = de.dispute_id ' +
+      "WHERE d.status = 'decided' AND d.decided_at IS NOT NULL AND d.decided_at < (now() - interval '" + PURGE_RETENTION_DAYS + " days') " +
+      'AND de.purged_at IS NULL ORDER BY d.decided_at ASC LIMIT $1',
+      [maxRows]
+    );
+  } catch (_) {
+    return Object.assign(out, { skipped: 1, reason: 'db_error' });
+  }
+  // --- verifications -------------------------------------------------
+  for (const r of verifRows) {
+    if (Date.now() > deadline - 500) break;
+    out.verifications.checked += 1;
+    const refs = [r.id_photo_ref, r.selfie_ref, r.video_ref].filter((x) => x);
+    if (refs.some((x) => !isBlobHostUrl(x))) {
+      // A non-Blob ref is never deleted by this sweep — leave the row
+      // for a human. (Post-PR #64 rows are always Blob URLs.)
+      out.verifications.skipped += 1;
+      continue;
+    }
+    let failed = false;
+    for (const ref of refs) {
+      try {
+        await delBlob(ref);
+      } catch (e) {
+        failed = true;
+        out.blobFailures += 1;
+        try { console.error('[purge] blob delete failed for verification ' + String(r.id) + ': ' + String((e && e.message) || e)); } catch (_) {}
+        break;
+      }
+    }
+    if (failed) continue; // refs stay: the next daily run retries.
+    try {
+      const done = await db.query(
+        'UPDATE verifications SET id_photo_ref = NULL, selfie_ref = NULL, video_ref = NULL, purged_at = now() ' +
+        'WHERE id = $1 AND purged_at IS NULL RETURNING id',
+        [r.id]
+      );
+      if (done && done.length) {
+        out.verifications.purged += 1;
+        await audit({
+          actorUid: 'system', action: 'purge_verification_docs', targetType: 'verification',
+          targetId: String(r.id), decision: String(r.status || ''),
+          detail: { userUid: String(r.user_uid || ''), refs, decidedAt: iso(r.decided_at), purgedAt: new Date().toISOString() },
+        });
+      }
+    } catch (_) {
+      // Row-level failure (transient): the Blob objects are already
+      // gone but the row is unmarked — the next daily run retries
+      // (purged_at IS NULL) and the audit row is only written when
+      // the UPDATE lands, so no false "purged" record is ever made.
+    }
+  }
+  // --- dispute evidence ----------------------------------------------
+  for (const r of evRows) {
+    if (Date.now() > deadline - 500) break;
+    out.evidence.checked += 1;
+    if (r.kind === 'text' || !isBlobHostUrl(r.storage_ref)) {
+      // 'text' evidence lives in the row itself; legacy data: URLs
+      // live in the DB, not in Blob — nothing to delete, row stays.
+      out.evidence.skipped += 1;
+      continue;
+    }
+    try {
+      await delBlob(r.storage_ref);
+    } catch (e) {
+      out.blobFailures += 1;
+      try { console.error('[purge] blob delete failed for dispute_evidence ' + String(r.id) + ': ' + String((e && e.message) || e)); } catch (_) {}
+      continue;
+    }
+    try {
+      const done = await db.query(
+        "UPDATE dispute_evidence SET storage_ref = '', purged_at = now() WHERE id = $1 AND purged_at IS NULL RETURNING id",
+        [r.id]
+      );
+      if (done && done.length) {
+        out.evidence.purged += 1;
+        await audit({
+          actorUid: 'system', action: 'purge_dispute_evidence', targetType: 'dispute_evidence',
+          targetId: String(r.id), decision: null,
+          detail: { disputeId: String(r.dispute_id || ''), kind: String(r.kind || ''), ref: String(r.storage_ref || ''), decidedAt: iso(r.decided_at), purgedAt: new Date().toISOString() },
+        });
+      }
+    } catch (_) {
+      // Row already purged by a concurrent run, or a transient error:
+      // the purged_at guard makes a retry safe; leave it for tomorrow.
+    }
+  }
+  // Finish the run row (best-effort: a failed finish leaves
+  // finished_at NULL and the next run resumes idempotently).
+  try {
+    await db.query(
+      'UPDATE purge_runs SET finished_at = now(), verifications_checked = $2, verifications_purged = $3, ' +
+      'verifications_skipped = $4, evidence_checked = $5, evidence_purged = $6, evidence_skipped = $7, ' +
+      'blob_failures = $8 WHERE id = $1',
+      [runId, out.verifications.checked, out.verifications.purged, out.verifications.skipped,
+       out.evidence.checked, out.evidence.purged, out.evidence.skipped, out.blobFailures]
+    );
+  } catch (e) {
+    out.error = 'finish_failed: ' + String((e && e.message) || e);
+  }
+  out.ran = true;
+  return out;
+}
+
 // PR #57 (M-6): light daily health report — the audit found zero
 // observability: a silent payout failure was only ever found by chance.
 // The existing 15-min cron now ALSO computes one small report per day
@@ -1141,6 +1398,29 @@ async function computeDailyHealthReport(opts) {
   }
   const iso = (v) => (v ? new Date(v).toISOString() : null);
   const staleCount = (Number(staleDelivered.n) || 0) + (Number(staleEscrowPaid.n) || 0);
+  // PR #68: today's 30-day purge run, if it happened (the purge step
+  // runs before this report in the same cron cycle, so the row is
+  // already there when both run the same day). Defensive: a missing
+  // purge_runs table (migration 016 unapplied) yields null, never a
+  // failed report.
+  let purgeToday = null;
+  try {
+    const pr = await db.queryOne(
+      'SELECT finished_at, verifications_purged, evidence_purged, blob_failures FROM purge_runs WHERE run_date = $1::date',
+      [reportDate]
+    );
+    if (pr) {
+      purgeToday = {
+        ran: !!pr.finished_at,
+        finishedAt: iso(pr.finished_at),
+        verificationsPurged: Number(pr.verifications_purged) || 0,
+        evidencePurged: Number(pr.evidence_purged) || 0,
+        blobFailures: Number(pr.blob_failures) || 0,
+      };
+    }
+  } catch (_) {
+    purgeToday = null;
+  }
   return {
     reportDate,
     generatedAt: now.toISOString(),
@@ -1158,6 +1438,7 @@ async function computeDailyHealthReport(opts) {
       deliveredPastRelease: { count: Number(staleDelivered.n) || 0, oldestAt: iso(staleDelivered.oldest) },
       escrowPastShipDeadline: { count: Number(staleEscrowPaid.n) || 0, oldestAt: iso(staleEscrowPaid.oldest) },
     },
+    purge: purgeToday,
   };
 }
 
@@ -1220,6 +1501,7 @@ module.exports = {
   sweepPaidWithoutOrder,
   sweepStalePayouts,
   sweepOverdueDisputes,
+  sweepPurgeExpiredEvidence,
   computeDailyHealthReport,
   maybeComputeDailyHealthReport,
   ledgerUpsert,
