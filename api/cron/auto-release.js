@@ -137,6 +137,20 @@ async function handler(req, res) {
       overdueSwept = { checked: 0, escalated: 0, ids: [], orderIds: [], skipped: 1, reason: 'sweeper_error' };
     }
   }
+  // PR #68: 30-day purge of verification docs + dispute evidence —
+  // runs at most once a day (guarded by purge_runs in migration 016),
+  // only when budget remains; a purge failure never fails the run.
+  // It runs BEFORE the health report below so the report's purge
+  // section reflects today's run.
+  let purgeSwept = null;
+  const _remaining5 = TIME_BUDGET_MS - (Date.now() - started);
+  if (_remaining5 > 2500) {
+    try {
+      purgeSwept = await releaseDb.sweepPurgeExpiredEvidence({ maxRows: 20, budgetMs: _remaining5 - 1500 });
+    } catch (e) {
+      purgeSwept = { ran: false, skipped: 1, reason: 'purge_error' };
+    }
+  }
   // PR #57 (M-6): light daily health report — first cron run after
   // 06:00 UTC each day computes one small report (stuck payouts,
   // paid-without-order, overdue disputes, AI failures, stale escrow)
@@ -165,6 +179,7 @@ async function handler(req, res) {
     paidSwept,
     staleSwept,
     overdueSwept,
+    purgeSwept,
     healthReport,
     ms: Date.now() - started,
     results,
