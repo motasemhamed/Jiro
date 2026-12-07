@@ -136,12 +136,12 @@ async function runSourceSection() {
     assert(html.indexOf('وبتتحذف بعد 30 يوم من القرار') >= 0, 'ar consent still promises deletion 30 days after the decision');
   });
 
-  await test('(a8) index.html is byte-identical to the PR #67 live build (no UI change)', async () => {
+  await test('(a8) index.html is the PR #69 build (§7 read-only poll hardening, +440 B)', async () => {
     const buf = fs.readFileSync(path.join(SITE, 'index.html'));
-    eq(buf.length, 1478709, 'index.html size is unchanged from PR #67 live');
+    eq(buf.length, 1479149, 'index.html size is the PR #69 build (1,478,709 + 440)');
     eq(crypto.createHash('sha256').update(buf).digest('hex'),
-      'b68c18ae0c890c5f2a32ed2bff8feecbb66b95a01fe596c5741100af262e2793',
-      'index.html sha256 is unchanged from PR #67 live');
+      '4fd8c89022c47e0336a3685795c3185c9cdf0b9ff8157408e498ca847564d6f7',
+      'index.html sha256 is the PR #69 build');
   });
 
   await test('(a9) node --check passes on the changed server files', async () => {

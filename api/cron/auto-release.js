@@ -47,6 +47,28 @@ async function handler(req, res) {
     return res.status(401).json({ ok: false, error: 'unauthorized' });
   }
 
+  // F11 AI arbitration sweeper — PR #69 (§9): advance at most ONE stuck
+  // AI run (running for > 10 min without a poll) by one step. It runs
+  // FIRST, before the batch select and the release loop. The old code
+  // ran it only when the release loop had finished in under 1 second
+  // (Date.now() - started < 1000) — a Neon round-trip alone usually
+  // costs more than that, so the fallback almost never fired: run
+  // ai-mx4j857x sat at analyze_seller for 76 minutes across ~5 cron
+  // cycles on 2026-12-01 while the sweeper silently skipped it every
+  // time (diagnosis (و)). Running it first costs at most one AI step
+  // (~8.5s worst case, only when a stuck run actually exists; with no
+  // stuck run it is one cheap SELECT); the release loop below already
+  // stops early on its own 8s budget, so a slow AI step only slips
+  // releases to the next 15-minute cycle — harmless for 5-day windows.
+  // The admin page's polling stays the primary driver; this is the
+  // fallback. A sweeper failure never fails the run.
+  let aiSwept = null;
+  try {
+    aiSwept = await ai.sweepStuckRuns({ maxRuns: 1 });
+  } catch (e) {
+    aiSwept = { swept: 0, advanced: 0, failed: 0, skipped: 'sweeper_error' };
+  }
+
   const network = db.network();
   let batch;
   try {
@@ -82,19 +104,6 @@ async function handler(req, res) {
     }
   }
 
-  // F11 AI arbitration sweeper: advance at most ONE stuck AI run (running
-  // for > 10 min without a poll) by one step — but only when the release
-  // loop finished fast, because one AI step can take up to ~8s of the
-  // 10s Hobby budget. The admin page's polling is the primary driver;
-  // this is only the fallback. A sweeper failure never fails the run.
-  let aiSwept = null;
-  if (Date.now() - started < 1000) {
-    try {
-      aiSwept = await ai.sweepStuckRuns({ maxRuns: 1 });
-    } catch (e) {
-      aiSwept = { swept: 0, advanced: 0, failed: 0, skipped: 'sweeper_error' };
-    }
-  }
   // PR #41 (D3-12/B2-03): paid-without-order sweep — backfill
   // completed Pi payments with no server order (or refund when the
   // listing is gone). Runs after the AI sweeper, only when enough of

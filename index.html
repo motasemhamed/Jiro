@@ -5867,9 +5867,16 @@ function aiPollTick(){
   /* A6 (Plan A, 2026-12-01, §7 race fix): poll BY RUN ID when the job
      has one, so a stale (previous, failed) run's state can never
      overwrite the live run's box and stop the polling. A response for
-     a different runId is ignored and polling continues. */
+     a different runId is ignored and polling continues.
+     PR #69: a job with NO runId (restored from localStorage after a
+     refresh between clicking Compare and the ai-start 202 landing)
+     polls READ-ONLY (advance:false): the server resolves the newest
+     run without advancing anything, so a stale failed run can never
+     be mistaken for the live job. If the newest run is running, its
+     runId is adopted below and the next tick polls by runId. */
   var _pollBody = {action:'ai-status', disputeId:d.serverDisputeId};
   if(d.aiJob && d.aiJob.runId) _pollBody.runId = d.aiJob.runId;
+  else _pollBody.advance = false;
   piBackendPost('/api/orders', _pollBody).then(function(r){
     aiPollFailCount = 0; /* a good poll resets the failure count */
     if(r && r.job && (!d.aiJob || !d.aiJob.runId || !r.job.runId || r.job.runId===d.aiJob.runId)){ d.aiJob = aiNormalizeJob(r.job); saveState(); }

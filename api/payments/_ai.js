@@ -73,7 +73,18 @@ const AI_MAX_RUNS_PER_DAY = Math.max(1, Number(process.env.AI_MAX_RUNS_PER_DAY |
 const AI_MIN_CALL_GAP_MS = Math.max(0, Number(process.env.AI_MIN_CALL_GAP_MS || 12000) || 0);
 
 const AI_STEPS = ['prepare', 'analyze_seller', 'analyze_buyer', 'compare'];
-const AI_CALL_TIMEOUT_MS = 8000;      // per provider call (design §5.3)
+// PR #69 (D): per provider call (design §5.3). Was a flat 8000 ms; the
+// 2026-12-01 reliability diagnosis found 8s too tight for a reasoning
+// model writing 800-1500 output tokens (the same inputs succeed once
+// and time out once). The default is now 8500 ms — NOT 9000: the
+// diagnosis explicitly warns that 9s risks the 10s Vercel Hobby
+// invocation cap (a provider call starting after evidence loading
+// would be killed silently past 10s). The parallel evidence fetch
+// below cuts the pre-call overhead, so 8.5s fits with ~1s to spare.
+// Env-overridable so the owner can tune without a deploy; clamped to
+// 9000 ms so a bad env value can never push a call past the cap.
+const AI_CALL_TIMEOUT_MS = Math.min(9000, Math.max(1000,
+  Number(process.env.AI_CALL_TIMEOUT_MS || 8500) || 8500));
 // AI_MIN_CALL_GAP_MS + AI_MAX_RUNS_PER_DAY are set above (env-overridable).
 const AI_MAX_CALLS_PER_RUN = 9;       // 3 steps x 3 attempts (Plan A)
 const AI_MAX_ATTEMPTS_PER_STEP = 3;   // initial + 2 retries (Plan A)
@@ -196,7 +207,7 @@ async function callGemini(opts) {
     systemInstruction: { parts: [{ text: opts.systemText }] },
     // thinkingLevel 'low': gemini-3.8-flash is a reasoning model and a
     // default (medium) reply with photos/video usually takes longer than
-    // the 8s per-call timeout below (AI_CALL_TIMEOUT_MS), so every call
+    // the per-call timeout below (AI_CALL_TIMEOUT_MS), so every call
     // would time out. 'low' keeps replies fast enough for the Vercel
     // Hobby 10s invocation cap; the model itself is unchanged.
     generationConfig: { temperature: 0.2, thinkingConfig: { thinkingLevel: 'low' } },
@@ -274,7 +285,7 @@ async function callGemini(opts) {
 // language of the user who pressed the compare button — Arabic UI ->
 // Arabic output, English UI -> English output, ONE language per call
 // (never bilingual: the bilingual schemas roughly doubled output tokens
-// and pushed replies past the 8s timeout). Any other UI language falls
+// and pushed replies past the per-call timeout). Any other UI language falls
 // back to English for AI text. The system prompt itself stays English
 // (design §4.1: more reliable); only the OUTPUT language is switched.
 function systemEvidence(lang) {
@@ -756,13 +767,26 @@ async function advanceAiRun(opts) {
     if (step === 'analyze_seller') {
       const parts = [{ text: buildSellerPrompt(ev, lang) }];
       const limitations = [];
-      for (const m of ev.listingMedia) {
+      // PR #69 (D): the evidence fetches run in PARALLEL (Promise.all)
+      // instead of one await per item. Sequential fetches cost up to 5s
+      // each before the provider call even starts, so a step could
+      // already be most of the way to the 10s Hobby cap when the 8.5s
+      // provider call began — the silent kill the 2026-12-01 diagnosis
+      // lists as (ح). Order and limitations are unchanged: every item
+      // still contributes its '--- ref ---' marker + part in place, and
+      // an unreadable item still becomes a limitation note.
+      const sellerItems = ev.listingMedia.map(function (m) {
         const n = ev.listingMedia.filter(function (x) { return x.kind === m.kind; }).indexOf(m) + 1;
         const ref = m.kind === 'photo' ? 'listing_photo_' + n : m.kind === 'video' ? 'listing_video' : 'listing_diag';
-        const part = await mediaPartAsync(m.storage_ref);
-        if (!part) { limitations.push(ref + ': unreadable or too large, skipped'); continue; }
-        parts.push({ text: '--- ' + ref + ' ---' });
-        parts.push(part);
+        return { ref: ref, storage: m.storage_ref };
+      });
+      const sellerParts = await Promise.all(sellerItems.map(async function (it) {
+        return { ref: it.ref, part: await mediaPartAsync(it.storage) };
+      }));
+      for (const it of sellerParts) {
+        if (!it.part) { limitations.push(it.ref + ': unreadable or too large, skipped'); continue; }
+        parts.push({ text: '--- ' + it.ref + ' ---' });
+        parts.push(it.part);
       }
       const out = await callGemini({
         model: run.model, systemText: systemEvidence(lang),
@@ -784,7 +808,10 @@ async function advanceAiRun(opts) {
     if (step === 'analyze_buyer') {
       const parts = [{ text: buildBuyerPrompt(ev, lang) }];
       const limitations = [];
-      for (const m of ev.disputeEvidence.concat(ev.receiptEvidence)) {
+      // PR #69 (D): parallel evidence fetch, same as analyze_seller —
+      // the buyer step is the multimodal one (up to 6 photos + a video),
+      // so it is the step sequential fetches hurt most.
+      const buyerItems = ev.disputeEvidence.concat(ev.receiptEvidence).map(function (m) {
         const inDispute = ev.disputeEvidence.indexOf(m) >= 0;
         const arr = inDispute ? ev.disputeEvidence : ev.receiptEvidence;
         const n = arr.filter(function (x) { return x.kind === m.kind; }).indexOf(m) + 1;
@@ -792,10 +819,15 @@ async function advanceAiRun(opts) {
         const ref = m.kind === 'photo' ? prefix + '_photo_' + n
           : m.kind === 'video' ? prefix + '_video'
           : prefix + '_diag';
-        const part = await mediaPartAsync(m.storage_ref);
-        if (!part) { limitations.push(ref + ': unreadable or too large, skipped'); continue; }
-        parts.push({ text: '--- ' + ref + ' ---' });
-        parts.push(part);
+        return { ref: ref, storage: m.storage_ref };
+      });
+      const buyerParts = await Promise.all(buyerItems.map(async function (it) {
+        return { ref: it.ref, part: await mediaPartAsync(it.storage) };
+      }));
+      for (const it of buyerParts) {
+        if (!it.part) { limitations.push(it.ref + ': unreadable or too large, skipped'); continue; }
+        parts.push({ text: '--- ' + it.ref + ' ---' });
+        parts.push(it.part);
       }
       const out = await callGemini({
         model: run.model, systemText: systemEvidence(lang),
@@ -830,11 +862,16 @@ async function advanceAiRun(opts) {
       const dg = ev.listingMedia.filter(function (m) { return m.kind === 'diagnostic'; })[0] ||
         ev.disputeEvidence.filter(function (m) { return m.kind === 'device_care'; })[0];
       if (dg) picks.push({ ref: 'diag', storage: dg.storage_ref });
-      for (const p of picks.slice(0, MAX_IMAGES_PER_CALL)) {
-        const part = await mediaPartAsync(p.storage);
-        if (!part) continue;
+      // PR #69 (D): parallel evidence fetch, same as the analyze steps.
+      // A failed pick is still skipped silently here (no limitation
+      // note), exactly as before — only the fetch order changed.
+      const pickParts = await Promise.all(picks.slice(0, MAX_IMAGES_PER_CALL).map(async function (p) {
+        return { ref: p.ref, part: await mediaPartAsync(p.storage) };
+      }));
+      for (const p of pickParts) {
+        if (!p.part) continue;
         parts.push({ text: '--- ' + p.ref + ' ---' });
-        parts.push(part);
+        parts.push(p.part);
       }
       const out = await callGemini({
         model: run.model, systemText: systemEvidence(lang),
@@ -1016,6 +1053,7 @@ async function sweepStuckRuns(opts) {
 module.exports = {
   AI_MODEL: AI_MODEL,
   AI_STEPS: AI_STEPS,
+  AI_CALL_TIMEOUT_MS: AI_CALL_TIMEOUT_MS,
   AI_MAX_RUNS_PER_DAY: AI_MAX_RUNS_PER_DAY,
   aiConfigured: aiConfigured,
   startAiRun: startAiRun,
