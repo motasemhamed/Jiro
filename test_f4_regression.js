@@ -253,8 +253,11 @@ async function releaseTests() {
   await relH(req('tok-buyer', { kind: 'release', orderId: '2', serverOrderId: 'srv-ord-1', listingId: 102, amount: 4.6, memo: 'Jiro release: Phone', origPaymentId: 'orig-1' }), res);
   ok(res.code === 200, 'C1: second payout up to the remaining 4.6 is allowed (ledger now exactly 102.6)', { code: res.code, body: res.body });
   ok((await lib.ledgerTotal('orig-1')) === 102.6, 'C1: ledger is exactly 102.6 (full pot)', await lib.ledgerTotal('orig-1'));
+  // PR #72 (V8-P1): the legacy partial_buyer kind is REMOVED — the drain
+  // check below now uses kind 'refund' (same 422 refund_after_confirmation
+  // assertion: the pot is empty and the order was confirmed).
   res = fakeRes();
-  await relH(req('tok-buyer', { kind: 'partial_buyer', orderId: '3', serverOrderId: 'srv-ord-1', listingId: 101, amount: 4.6, memo: 'Jiro partial_buyer: Phone', origPaymentId: 'orig-1' }), res);
+  await relH(req('tok-buyer', { kind: 'refund', orderId: '3', serverOrderId: 'srv-ord-1', listingId: 101, amount: 4.6, memo: 'Jiro refund: Phone', origPaymentId: 'orig-1' }), res);
   // F10: the C2 gate refuses first (the order was confirmed by the
   // release above) — the ledger remains the backstop and would refuse
   // with payout_exceeds_remaining.
@@ -294,25 +297,28 @@ async function releaseTests() {
   ok((await lib.ledgerTotal('orig-4')) === 0, 'C1: failed create releases the ledger reservation', await lib.ledgerTotal('orig-4'));
 
   // ---------- H4: legacy keys — same client orderId, different listings ----------
-  fakePiPayments['orig-5'] = payDto('orig-5', BUYER_UID, 102.6, { approved: true, verified: true, completed: true, txid: 'tx-orig-5' });
-  // F9 (B1): legacy cart items carry displayPrice so sellerAmounts is populated.
-  const rec5 = lib.orderRecordFrom('orig-5', BUYER_UID, { items: [{ id: 201, sellerUid: SELLER_UID, displayPrice: 102 }, { id: 202, sellerUid: OTHER_UID, displayPrice: 102 }] }, 102.6);
-  rec5.status = 'completed'; // legacy: no serverOrderId
-  await lib.storeOrderRecord('orig-5', rec5);
+  // PR #72 (V8-P1): the legacy partial_seller kind is REMOVED — both calls
+  // are refused with 400 bad_payout_request and no payment is created.
+  // (The old H4 key-collision coverage now lives in the atomic-partial
+  // tests: one 'partial' call pays both legs under one idempotency key.)
   const beforeH4 = FakePi.created.length;
   res = fakeRes();
   await relH(req('tok-buyer', { kind: 'partial_seller', orderId: '5', listingId: 201, amount: 10, memo: 'Jiro partial_seller: A', origPaymentId: 'orig-5' }), res);
-  ok(res.code === 200, 'H4: legacy partial_seller unit 201 succeeds', { code: res.code, body: res.body });
+  ok(res.code === 400 && res.body && res.body.error === 'bad_payout_request', 'H4: legacy partial_seller unit 201 is refused (PR #72)', { code: res.code, body: res.body });
   res = fakeRes();
   await relH(req('tok-buyer', { kind: 'partial_seller', orderId: '5', listingId: 202, amount: 10, memo: 'Jiro partial_seller: B', origPaymentId: 'orig-5' }), res);
-  ok(res.code === 200 && FakePi.created.length === beforeH4 + 2, 'H4: same client orderId #5, different listing -> TWO distinct payments (no collision)', { created: FakePi.created.slice(beforeH4) });
-  ok(FakePi.created[beforeH4].uid === SELLER_UID && FakePi.created[beforeH4 + 1].uid === OTHER_UID, 'H4: each unit pays its own recorded seller', FakePi.created.slice(beforeH4));
+  ok(res.code === 400 && res.body && res.body.error === 'bad_payout_request', 'H4: legacy partial_seller unit 202 is refused (PR #72)', { code: res.code, body: res.body });
+  ok(FakePi.created.length === beforeH4, 'H4: no Pi payment created for a refused legacy kind', FakePi.created.slice(beforeH4));
 
-  // ---------- a2u unchanged ----------
+  // ---------- a2u: fail-closed without a DB (PR #72, V8-P2) ----------
+  // The daily cap cannot be enforced without the payouts ledger, so the
+  // admin payout is refused with 500 instead of paying uncapped. The
+  // non-admin 403 is unchanged (auth precedes the cap check).
   const beforeA2u = FakePi.created.length;
   res = fakeRes();
   await relH(req('tok-admin', { kind: 'a2u', amount: 1, uid: ATTACKER_UID, memo: 'Jiro A2U test' }), res);
-  ok(res.code === 200 && FakePi.created[beforeA2u] && FakePi.created[beforeA2u].uid === ATTACKER_UID, 'a2u: admin direct payout still works', { code: res.code, body: res.body });
+  ok(res.code === 500 && res.body && res.body.error === 'a2u_cap_check_failed', 'a2u: admin direct payout fails closed without a DB (PR #72)', { code: res.code, body: res.body });
+  ok(FakePi.created.length === beforeA2u, 'a2u: no Pi payment created when the cap cannot be enforced', FakePi.created.slice(beforeA2u));
   res = fakeRes();
   await relH(req('tok-buyer', { kind: 'a2u', amount: 1, uid: ATTACKER_UID, memo: 'Jiro A2U test' }), res);
   ok(res.code === 403 && res.body && res.body.error === 'admin_only', 'a2u: non-admin -> 403 admin_only', { code: res.code, body: res.body });

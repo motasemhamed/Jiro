@@ -1,7 +1,7 @@
 // Jiro — App-to-User payout: escrow release / refund (Vercel Serverless Function)
 // POST /api/payments/release
 //   { "orderId": "...", "serverOrderId": "...", "listingId": "...",
-//     "kind": "release"|"refund"|"partial_seller"|"partial_buyer"|"a2u"|"insurance",
+//     "kind": "release"|"refund"|"partial"|"a2u"|"insurance",
 //     "amount": <Pi>, "memo": "...",
 //     "origPaymentId": "<original buyer U2A payment id>",
 //     "uid": "<a2u recipient Pi uid — admin only>" }
@@ -15,15 +15,16 @@
 // (the user adds it himself in Vercel; it is NEVER in code, chat or files).
 //
 // Authorisation (F4):
-//   - kind "a2u" (direct payout, e.g. the 5 Testnet wallets): admin only.
-//   - release/refund/partial_*: the admin (Pi uid, env ADMIN_PI_UIDS), OR the
+//   - kind "a2u" (direct payout, e.g. the 5 Testnet wallets): admin only,
+//     Testnet only (PR #72 network gate — 422 wrong_network off-testnet).
+//   - release/refund/partial: the admin (Pi uid, env ADMIN_PI_UIDS), OR the
 //     buyer of the original completed U2A payment (verified against Pi's own
 //     record). A seller can never release their own escrow (they are neither
 //     admin nor the buyer of the original payment).
 //   - Refunds are admin- or dispute-only in practice: a non-admin buyer may
 //     trigger a refund only to themselves (the original payer, taken from
 //     Pi's record) — e.g. cancelling their own order.
-//   - The recipient of release/partial_seller NEVER comes from the request
+//   - The recipient of release NEVER comes from the request
 //     body: it is read from the server order record (written at approve /
 //     complete time). Orders with no server record (paid before F4) are
 //     refused here — support pays them via the admin A2U tab instead.
@@ -56,11 +57,22 @@
 // whole cycle. This single-call kind:"a2u" path is KEPT as a legacy
 // fallback; it shares the same KV registry key, so the two paths
 // interoperate. resumeIncompletePayment now lives in _lib.js (shared).
+// PR #72 (V8-P2): the legacy path is now gated to Testnet exactly like
+// the stepped endpoint (a2uNetworkAllowed below + the same gate inside
+// executeDbPayout), and its daily cap fails closed without a DB.
 
 const lib = require('./_lib.js');
 const releaseDb = require('./_release.js'); // Plan B: the shared DB payout routine
 
-const KINDS = ['release', 'refund', 'partial_seller', 'partial_buyer', 'partial', 'a2u', 'insurance'];
+// PR #72 (v7 H-2 remainder / V8-P1): the legacy single-leg partial kinds
+// are REMOVED. Either one alone paid a single leg and finalised the order
+// to terminal resolved_partial, trapping the other party's money in
+// escrow with no exit (the H-02 trap). The only partial settlement is
+// now the atomic kind 'partial' (executeAtomicPartial), which pays BOTH
+// legs before any finalisation. A call with an old kind is refused with
+// 400 bad_payout_request before any money moves. The client already
+// calls only 'partial' (index.html:6377).
+const KINDS = ['release', 'refund', 'partial', 'a2u', 'insurance'];
 
 // F9 (C3): the server-computed seller share for a release — 98% of the
 // seller's list price (display / 1.02 x 0.98). From the order record's
@@ -86,6 +98,16 @@ function getPi() {
   const mod = require('pi-backend');
   const PiNetwork = mod && mod.default ? mod.default : mod;
   return new PiNetwork(apiKey, seed);
+}
+
+// PR #72 (v7 M-4 remainder / V8-P2): A2U pays Test-Pi only — the same
+// fail-closed gate as the stepped endpoint (a2u.js a2uNetworkAllowed):
+// unless the server network PROVES testnet, the legacy single-call
+// kind:"a2u" path is refused. A bad APP_NETWORK or any error fails
+// closed too — it must never open a Mainnet A2U pay.
+function dbm() { return require('./_db.js'); }
+function a2uNetworkAllowed() {
+  try { return dbm().network() === 'testnet'; } catch (e) { return false; }
 }
 
 // Pi allows only ONE ongoing payment per app: if an earlier press created a
@@ -144,7 +166,7 @@ module.exports = async (req, res) => {
     const serverOrderId = typeof body.serverOrderId === 'string' ? body.serverOrderId : '';
     const listingId = (body.listingId !== undefined && body.listingId !== null) ? String(body.listingId) : '';
     // F4 (C1): NO caller-supplied recipient uid is accepted for
-    // release/refund/partial_* — the recipient is resolved from the server
+    // release/refund/partial — the recipient is resolved from the server
     // order record / Pi's own record in section 2. body.uid is ignored.
     // (kind "a2u" is the only exception: the admin types the uid by hand.)
     let uid = body.uid;
@@ -184,12 +206,12 @@ module.exports = async (req, res) => {
     isAdmin = lib.isAdminUid(me.uid);
 
     // 2) Authorisation + amount binding + recipient resolution (F4).
-    // A refund / buyer-partial always goes back to the original payer: the
+    // A refund always goes back to the original payer: the
     // recipient is taken from Pi's own record of the original payment,
     // never from the caller's request body (a caller must not be able to
-    // redirect a refund to another wallet). A release / seller-partial
-    // goes to the seller recorded server-side (order record, else the
-    // listing-ownership registry) — never to a caller-supplied uid. The
+    // redirect a refund to another wallet). A release goes to the seller
+    // recorded server-side (order record, else the listing-ownership
+    // registry) — never to a caller-supplied uid. The
     // amount can never exceed the original payment (and the cumulative
     // ledger in section 4 enforces it across repeated calls).
     let orig = null;
@@ -245,7 +267,7 @@ module.exports = async (req, res) => {
         if (amount > 50) {
           return lib.genericError(res, 422, 'insurance_exceeds_cap', reqId);
         }
-      } else if (kind === 'refund' || kind === 'partial_buyer') {
+      } else if (kind === 'refund') {
         uid = orig.user_uid;
       } else if (kind === 'partial') {
         // PR #70 (v7 H-2, P0): the atomic partial resolves BOTH
@@ -253,7 +275,7 @@ module.exports = async (req, res) => {
         // seller from the order) — no single caller- or record-derived
         // recipient applies here, and body.uid is ignored.
       } else {
-        // release / partial_seller: resolve the seller server-side.
+        // release: resolve the seller server-side.
         uid = await lib.getOrderSellerUid(origPaymentId, listingId);
         if (!uid) {
           return lib.genericError(res, 422, 'seller_not_on_record', reqId);
@@ -281,7 +303,7 @@ module.exports = async (req, res) => {
       // x 0.98). The caller can no longer drain the whole pot (shipping
       // + buyer commission included) to one seller, or pay seller A the
       // cart's total while seller B gets nothing.
-      if (kind === 'release' || kind === 'partial_seller') {
+      if (kind === 'release') {
         const share = await sellerShareFor(origPaymentId, uid, listingId);
         if (share === null) {
           return lib.genericError(res, 422, 'seller_share_unknown', reqId);
@@ -300,6 +322,16 @@ module.exports = async (req, res) => {
       if (!orderId && !serverOrderId && !listingId) {
         return lib.genericError(res, 400, 'missing_order_id', reqId);
       }
+    }
+
+    // PR #72 (v7 M-4 remainder / V8-P2): the legacy single-call a2u
+    // path pays Test-Pi only — the same fail-closed gate as the stepped
+    // endpoint (a2u.js). Refused with 422 wrong_network before the
+    // replay return below, so no stored result is served off-testnet
+    // either; executeDbPayout re-checks the gate defensively before
+    // any Pi call.
+    if (kind === 'a2u' && !a2uNetworkAllowed()) {
+      return lib.genericError(res, 422, 'wrong_network', reqId);
     }
 
     // 3) Idempotency key (F4 H4): one payout per kind + server order id
@@ -365,7 +397,7 @@ module.exports = async (req, res) => {
         if (mode === 'auto' && !windowElapsed) {
           return lib.genericError(res, 422, 'release_too_early', reqId);
         }
-      } else if (kind === 'refund' || kind === 'partial_buyer') {
+      } else if (kind === 'refund') {
         if (!isAdmin) {
           const wasConfirmed = (lid && confirmedListings[lid]) || gateRec.confirmed;
           if (wasConfirmed) {
@@ -376,8 +408,9 @@ module.exports = async (req, res) => {
           }
         }
       }
-      // partial_seller and insurance are admin dispute/cover decisions:
-      // the ledger + seller-share cap govern them, no state flag applies.
+      // insurance is an admin dispute/cover decision: the ledger +
+      // seller-share cap govern it, no state flag applies. (The atomic
+      // kind 'partial' is admin-only and gated by the DB state machine.)
     }
 
     // PR #61 (F2 + A2U daily cap, owner decision Q3 = (أ)): rolling-24h
@@ -453,12 +486,13 @@ module.exports = async (req, res) => {
         // toStatus from the order's current status: a refund that cancels
         // an unshipped order ends 'cancelled' (refund-first is satisfied
         // by the payout row the finalize writes first); a dispute refund
-        // ends 'refunded'; partials end 'resolved_partial'. Insurance and
-        // a2u move no order state.
+        // ends 'refunded'. Insurance and a2u move no order state.
         let toStatus = null;
         if (kind === 'release') toStatus = 'released';
         else if (kind === 'refund') toStatus = (gateRec && gateRec.status === 'escrow_paid') ? 'cancelled' : 'refunded';
-        else if (kind === 'partial_seller' || kind === 'partial_buyer') toStatus = 'resolved_partial';
+        // PR #72 (V8-P1): no legacy-partial toStatus — the old kinds are
+        // refused at the KINDS gate above; only the atomic kind 'partial'
+        // (handled above) moves an order to resolved_partial.
         // Actor role for the state machine: delivered -> released is
         // buyer-or-cron only (transition_order). The caller confirming
         // receipt IS the buyer — including when that buyer is also an
