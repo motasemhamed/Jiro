@@ -36,6 +36,18 @@
 // a Hobby invocation past its 10s cap.
 const lib = require('./_lib.js');
 
+// PR #70 (v7 M-4, P0): the server network, from the environment via
+// _db.network() — never from the client. Lazy, like _lib.js dbm().
+function dbm() { return require('./_db.js'); }
+
+// PR #70 (v7 M-4, P0): A2U pays Test-Pi only. Fail-closed, same shape
+// as lib.demoPurchasesAllowed: unless the server network PROVES
+// testnet, the money-moving steps are refused. A bad APP_NETWORK or
+// any error fails closed too — it must never open a Mainnet A2U pay.
+function a2uNetworkAllowed() {
+  try { return dbm().network() === 'testnet'; } catch (e) { return false; }
+}
+
 function getPi() {
   const apiKey = process.env.PI_API_KEY;
   const seed = process.env.APP_WALLET_SEED;
@@ -115,6 +127,13 @@ module.exports = async (req, res) => {
       const entry = await lib.getReleaseEntry(key);
       if (!entry) return res.status(200).json({ ok: true, state: 'none', requestId: reqId });
       return res.status(200).json({ ok: true, state: entry.state || null, paymentId: entry.paymentId || null, txid: entry.txid || null, payout: entry.result || null, requestId: reqId });
+    }
+
+    // PR #70 (v7 M-4, P0): the network gate — every money-moving step
+    // (create/submit/complete) is refused unless the server network is
+    // testnet. The read-only status step above is unaffected.
+    if (!a2uNetworkAllowed()) {
+      return lib.genericError(res, 422, 'wrong_network', reqId);
     }
 
     const paymentId = typeof body.paymentId === 'string' ? body.paymentId : '';
@@ -255,8 +274,8 @@ module.exports = async (req, res) => {
           await lib.dbWithTx(async (tx) => {
             await tx.query(
               'INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid, idempotency_key, status, attempt_id, network, migrated_from) ' +
-              "VALUES (NULL, $1, 'a2u', $2, $3, $4, 'completed', $5, 'testnet', NULL) ON CONFLICT (idempotency_key) DO NOTHING",
-              [paymentId, Number(amount), uid, key, attemptId]
+              "VALUES (NULL, $1, 'a2u', $2, $3, $4, 'completed', $5, $6, NULL) ON CONFLICT (idempotency_key) DO NOTHING",
+              [paymentId, Number(amount), uid, key, attemptId, dbm().network()]
             );
             await lib.recordAdminAuditTx(tx, {
               actorUid: me.uid, action: 'a2u_pay', targetType: 'user',
