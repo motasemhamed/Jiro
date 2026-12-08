@@ -27,6 +27,14 @@
 
 const path = require('path');
 
+// PR #73 (V8-P3): APP_NETWORK is REQUIRED in production — _db.network()
+// throws when it is absent or blank. The test harness pins it to
+// 'testnet' when the runner did not set it, so suites that never flip
+// the network keep working; suites that flip it (mainnet / bogus) set
+// and restore it themselves. This default lives ONLY in test setup,
+// never in production code.
+if (!process.env.APP_NETWORK) process.env.APP_NETWORK = 'testnet';
+
 // ---------------------------------------------------------------------------
 // Flavour A reporter — ok() logs, test() reports through ok(), eq() throws.
 // ---------------------------------------------------------------------------

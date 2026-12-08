@@ -96,8 +96,9 @@ async function runApiSection() {
   // The admin gate is uid-based (PR #54) — allowlist the fixture
   // admin uid before the api files load.
   process.env.ADMIN_PI_UIDS = ADMIN_UID;
-  // Fail-closed network default: unset APP_NETWORK reads as testnet.
-  delete process.env.APP_NETWORK;
+  // PR #73 (V8-P3): APP_NETWORK is required — no silent testnet default
+  // any more. Pin it explicitly for this suite.
+  process.env.APP_NETWORK = 'testnet';
 
   // Fake pi-backend (a2u.js requires it at call time; the release
   // handler never reaches it for test-seed orders, which dry-run).
@@ -354,7 +355,7 @@ async function runApiSection() {
         eq(FakePi.created.length, before, 'no Pi payment created');
         const rows = await pool.query("SELECT id FROM payouts WHERE kind = 'a2u' AND recipient_uid = $1 AND amount_pi = 1", [SELLER]);
         eq(rows.rows.length, 0, 'no a2u payout row written');
-      } finally { delete process.env.APP_NETWORK; }
+      } finally { process.env.APP_NETWORK = 'testnet'; }
     });
 
     await test('E2 kind a2u on mainnet as non-admin is still 403 (auth precedes the gate)', async () => {
@@ -362,7 +363,7 @@ async function runApiSection() {
       try {
         const r = await rel('token-buyer', { kind: 'a2u', amount: 1, uid: SELLER, memo: 'Jiro A2U test' });
         eq(r.statusCode, 403, 'status'); eq(r.body.error, 'admin_only', 'code');
-      } finally { delete process.env.APP_NETWORK; }
+      } finally { process.env.APP_NETWORK = 'testnet'; }
     });
 
     await test('E3 executeDbPayout refuses kind a2u off-testnet before any Pi call', async () => {
@@ -376,7 +377,7 @@ async function runApiSection() {
         });
         eq(r.outcome, 'skipped', 'outcome'); eq(r.reason, 'wrong_network', 'reason');
         eq(payCalls, 0, 'pay stub never called');
-      } finally { delete process.env.APP_NETWORK; }
+      } finally { process.env.APP_NETWORK = 'testnet'; }
     });
 
     await test('E4 kind a2u on testnet still pays and records db.network()', async () => {

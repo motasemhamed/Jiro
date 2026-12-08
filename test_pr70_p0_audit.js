@@ -68,8 +68,9 @@ async function runApiSection() {
   // The admin gate is uid-based (PR #54) — allowlist the fixture
   // admin uid before the api files load.
   process.env.ADMIN_PI_UIDS = ADMIN_UID;
-  // Fail-closed network default: unset APP_NETWORK reads as testnet.
-  delete process.env.APP_NETWORK;
+  // PR #73 (V8-P3): APP_NETWORK is required — no silent testnet default
+  // any more. Pin it explicitly for this suite.
+  process.env.APP_NETWORK = 'testnet';
 
   // Fake pi-backend (a2u.js requires it at call time; the release
   // handler never reaches it for test-seed orders, which dry-run).
@@ -417,7 +418,7 @@ async function runApiSection() {
       try {
         const r = await a2uCall('token-admin', { step: 'create', amount: 1, memo: 'A2U test', uid: SELLER });
         eq(r.statusCode, 422, 'status'); eq(r.body.error, 'wrong_network', 'code');
-      } finally { delete process.env.APP_NETWORK; }
+      } finally { process.env.APP_NETWORK = 'testnet'; }
     });
 
     await test('C2 A2U status on mainnet still works (read-only, not gated)', async () => {
@@ -425,7 +426,7 @@ async function runApiSection() {
       try {
         const r = await a2uCall('token-admin', { step: 'status', amount: 1, memo: 'A2U test', uid: SELLER });
         eq(r.statusCode, 200, 'status'); eq(r.body.ok, true, 'ok');
-      } finally { delete process.env.APP_NETWORK; }
+      } finally { process.env.APP_NETWORK = 'testnet'; }
     });
 
     await test('C3 A2U create/submit/complete on testnet succeeds and records db.network()', async () => {

@@ -44,10 +44,22 @@ function databaseUrl() {
 
 // The app network, set by the server from the environment — never from the
 // client (design §0.1). jiro-site must have APP_NETWORK=testnet;
-// validation-key will have APP_NETWORK=mainnet. Defaults to testnet so a
-// missing var fails toward the Testnet project, never toward Mainnet.
+// validation-key will have APP_NETWORK=mainnet.
+//
+// PR #73 (V8-P3): APP_NETWORK is REQUIRED — there is no default. The old
+// code defaulted a missing var to 'testnet', which silently weakened the
+// A2U and demo-purchase gates: a Mainnet project that lost the var would
+// have believed itself Testnet while its keys and wallet were Mainnet,
+// and would have paid real Pi. A missing or blank var now throws, and
+// every caller fails closed: the gates (a2uNetworkAllowed,
+// demoPurchasesAllowed) catch and refuse, and the money paths abort
+// before any Pi call or row write.
 function network() {
-  const n = (process.env.APP_NETWORK || 'testnet').trim().toLowerCase();
+  const raw = process.env.APP_NETWORK;
+  if (raw == null || String(raw).trim() === '') {
+    throw new Error('APP_NETWORK is not set — it is required (must be "testnet" or "mainnet")');
+  }
+  const n = String(raw).trim().toLowerCase();
   if (n !== 'testnet' && n !== 'mainnet') {
     throw new Error('APP_NETWORK must be "testnet" or "mainnet", got: ' + n);
   }
