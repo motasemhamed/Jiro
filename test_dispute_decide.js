@@ -27,17 +27,9 @@ const SITE = path.join(__dirname, 'jiro-site');
 // Dummy AI key BEFORE requiring any handler (orders.js requires _ai.js).
 process.env.AI_API_KEY = 'AIza-test-dummy-key-for-harness-only';
 
-let passed = 0, failed = 0, skipped = 0;
-const failures = [];
-function ok(cond, label, extra) {
-  if (cond) { passed++; console.log('PASS  ' + label); }
-  else { failed++; failures.push(label); console.log('FAIL  ' + label + (extra !== undefined ? '  [' + JSON.stringify(extra) + ']' : '')); }
-}
-async function test(name, fn) {
-  try { await fn(); ok(true, name); }
-  catch (e) { ok(false, name, String((e && e.message) || e)); }
-}
-function eq(a, b, label) { if (a !== b) throw new Error(label + ': expected ' + JSON.stringify(b) + ', got ' + JSON.stringify(a)); }
+const harness = require('./test/_harness.js');
+const rep = harness.createReporterA();
+const { ok, test, eq } = rep;
 
 // ---------------------------------------------------------------------------
 // Test identities (fixed valid UUIDs; nothing here is a real user)
@@ -61,26 +53,8 @@ const iso = (ms) => new Date(ms).toISOString();
 // Section A — API tests against real Postgres
 // ---------------------------------------------------------------------------
 async function runApiSection() {
-  const TEST_URL = process.env.TEST_DATABASE_URL;
-  if (!TEST_URL) {
-    console.log('SKIP  API section: TEST_DATABASE_URL is not set (see header).');
-    skipped++;
-    return;
-  }
-  if (TEST_URL.indexOf('neon.tech') === -1 && !process.env.TEST_ALLOW_NON_NEON) {
-    console.log('SKIP  API section: TEST_DATABASE_URL is not a Neon URL and TEST_ALLOW_NON_NEON is not set.');
-    skipped++;
-    return;
-  }
-  let pg;
-  try { pg = require('pg'); }
-  catch (e) {
-    try { pg = require(__dirname + '/harness-deps/node_modules/pg'); }
-    catch (e2) { console.log('SKIP  API section: pg module not found (npm install pg).'); skipped++; return; }
-  }
-  const { Pool } = pg;
-  const pool = new Pool({ connectionString: TEST_URL });
-  process.env.DATABASE_URL = TEST_URL;
+  const pool = await harness.openTestPool(rep.state, __dirname, 'API section');
+  if (!pool) return;
   // PR #69: the admin gate is uid-based (PR #54) — allowlist the fixture
   // admin uid before the api files load (same pattern the other suites
   // use). Without this every admin call is 403 not_admin.
@@ -88,60 +62,13 @@ async function runApiSection() {
 
   // Fake _db.js with the identical shapes, backed by pg (see test_ai_arbitration.js).
   const realDb = require(SITE + '/api/payments/_db.js');
-  const fakeDb = {
-    query: async (text, params) => (await pool.query(text, params || [])).rows,
-    queryOne: async (text, params) => {
-      const r = await pool.query(text, params || []);
-      return r.rows.length ? r.rows[0] : null;
-    },
-    withTx: async (fn) => {
-      const client = await pool.connect();
-      const tx = {
-        query: async (text, params) => (await client.query(text, params || [])).rows,
-        queryOne: async (text, params) => {
-          const r = await client.query(text, params || []);
-          return r.rows.length ? r.rows[0] : null;
-        },
-      };
-      try { await client.query('BEGIN'); const out = await fn(tx); await client.query('COMMIT'); return out; }
-      catch (e) { try { await client.query('ROLLBACK'); } catch (_) {} throw e; }
-      finally { client.release(); }
-    },
-    transitionOrder: (dbArg, opts) => realDb.transitionOrder(dbArg, opts),
-    transitionCode: realDb.transitionCode,
-    canTransition: (dbArg, from, to) => realDb.canTransition(dbArg, from, to),
-    network: () => realDb.network(),
-  };
-  const dbPath = require.resolve(SITE + '/api/payments/_db.js');
-  require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: fakeDb };
+  const fakeDb = harness.createFakeDb(pool, realDb);
+  harness.installFakeDb(SITE, fakeDb);
   const lib = require(SITE + '/api/payments/_lib.js');
   lib.piGetMe = async (token) => TOKENS[token] || null;
   const orders = require(SITE + '/api/orders.js');
 
-  let reqSeq = 0;
-  function fakeReq(o) {
-    reqSeq++;
-    return {
-      method: o.method, query: o.query || {}, body: o.body || {},
-      headers: Object.assign({ 'x-real-ip': '10.3.0.' + reqSeq }, o.token ? { authorization: 'Bearer ' + o.token } : {}, o.headers || {}),
-    };
-  }
-  function fakeRes() {
-    const res = {
-      statusCode: 200, headers: {}, body: null,
-      setHeader(k, v) { this.headers[String(k).toLowerCase()] = v; },
-      getHeader(k) { return this.headers[String(k).toLowerCase()]; },
-      status(c) { this.statusCode = c; return this; },
-      json(o) { this.body = o; return this; },
-      end(d) { this.body = d; return this; },
-    };
-    return res;
-  }
-  async function call(handler, o) {
-    const req = fakeReq(o), res = fakeRes();
-    await handler(req, res);
-    return res;
-  }
+  const { fakeReq, fakeRes, call } = harness.createHttp({ ipBase: '10.3.0.', tokenHeader: true });
   const decide = (token, body) => call(orders, { method: 'POST', token, body: Object.assign({ action: 'dispute-decide' }, body) });
   const decideNoToken = (body) => call(orders, { method: 'POST', body: Object.assign({ action: 'dispute-decide' }, body) });
   async function disputeRow(n) {
@@ -309,7 +236,6 @@ async function runApiSection() {
 
 (async () => {
   await runApiSection();
-  console.log('\n' + passed + ' passed, ' + failed + ' failed, ' + skipped + ' skipped');
-  if (failures.length) { console.log('FAILURES:'); failures.forEach((f) => console.log(' - ' + f)); }
-  process.exit(failed ? 1 : 0);
+  harness.printSummary(rep.state, '');
+  process.exit(rep.state.failed ? 1 : 0);
 })().catch((e) => { console.error('HARNESS CRASH:', e); process.exit(2); });

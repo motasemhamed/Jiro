@@ -82,21 +82,9 @@ const ADMIN69 = 'd69b0000-0000-4000-8000-000000000003';
 const STRANGER69 = 'd69b0000-0000-4000-8000-000000000004';
 const OWNER69 = 'ffa50fa0-0cff-4e81-8914-d1a2bb8dc6d8'; // the demo seed's seller (013)
 
-let passed = 0, failed = 0, skipped = 0;
-const failures = [];
-function ok(c, msg) { if (c) { passed++; } else { failed++; failures.push(msg); console.log('FAIL  ' + msg); } }
-function eq(a, b, msg) { ok(a === b, msg + ' (got ' + JSON.stringify(a) + ', want ' + JSON.stringify(b) + ')'); }
-function assert(c, msg) { ok(!!c, msg); }
-async function test(name, fn) {
-  try { await fn(); console.log('PASS  ' + name); }
-  catch (e) { failed++; failures.push(name + ': ' + (e && e.message)); console.log('FAIL  ' + name + ': ' + (e && e.message)); }
-}
-function section(name) { console.log('\n--- ' + name + ' ---'); }
-function summary() {
-  console.log('\nPR69: ' + passed + ' passed, ' + failed + ' failed, ' + skipped + ' skipped');
-  if (failures.length) { console.log('Failures:'); failures.forEach((f) => console.log('  - ' + f)); }
-  process.exit(failed ? 1 : 0);
-}
+const harness = require('./test/_harness.js');
+const rep = harness.createReporterB('PR69');
+const { ok, test, eq, assert, section, summary } = rep;
 
 // ---------------------------------------------------------------------------
 // Section A — source (no DB): §7 poll + invariants
@@ -241,20 +229,8 @@ const SELLER_ANALYSIS_69 = {
 
 async function runApiSection() {
   section('B/C/D — API (Postgres)');
-  const TEST_URL = process.env.TEST_DATABASE_URL;
-  if (!TEST_URL) { console.log('SKIP  API sections: TEST_DATABASE_URL is not set (see header).'); skipped++; return; }
-  if (TEST_URL.indexOf('neon.tech') === -1 && !process.env.TEST_ALLOW_NON_NEON) {
-    console.log('SKIP  API sections: TEST_DATABASE_URL is not a Neon URL and TEST_ALLOW_NON_NEON is not set.'); skipped++; return;
-  }
-  let pg;
-  try { pg = require('pg'); }
-  catch (e) {
-    try { pg = require(path.join(__dirname, 'harness-deps', 'node_modules', 'pg')); }
-    catch (e2) { console.log('SKIP  API sections: pg module not found (npm install pg).'); skipped++; return; }
-  }
-  const { Pool } = pg;
-  const pool = new Pool({ connectionString: TEST_URL });
-  process.env.DATABASE_URL = TEST_URL;
+  const pool = await harness.openTestPool(rep.state, __dirname, 'API sections');
+  if (!pool) return;
   process.env.PI_API_KEY = process.env.PI_API_KEY || 'test-api-key-69';
   process.env.APP_WALLET_SEED = process.env.APP_WALLET_SEED || ('S' + 'A'.repeat(55));
   process.env.AI_API_KEY = process.env.AI_API_KEY || 'test-ai-key-69';
@@ -266,36 +242,13 @@ async function runApiSection() {
   await pool.query(fs.readFileSync(path.join(__dirname, 'plan-b', 'migrations', '016-purge-expired-evidence.sql'), 'utf-8'));
 
   const realDb = require(path.join(SITE, 'api', 'payments', '_db.js'));
-  const fakeDb = {
-    query: async (text, params) => (await pool.query(text, params || [])).rows,
-    queryOne: async (text, params) => {
-      const r = await pool.query(text, params || []);
-      return r.rows.length ? r.rows[0] : null;
-    },
-    withTx: async (fn) => {
-      const client = await pool.connect();
-      const tx = {
-        query: async (text, params) => (await client.query(text, params || [])).rows,
-        queryOne: async (text, params) => {
-          const r = await client.query(text, params || []);
-          return r.rows.length ? r.rows[0] : null;
-        },
-      };
-      try { await client.query('BEGIN'); const out = await fn(tx); await client.query('COMMIT'); return out; }
-      catch (e) { try { await client.query('ROLLBACK'); } catch (_) {} throw e; }
-      finally { client.release(); }
-    },
-    transitionOrder: (dbArg, opts) => realDb.transitionOrder(dbArg, opts),
-    transitionCode: realDb.transitionCode,
-    canTransition: (dbArg, from, to) => realDb.canTransition(dbArg, from, to),
-    network: () => realDb.network(),
+  const fakeDb = harness.createFakeDb(pool, realDb, {
     sellerTotalSalesDb: async (sellerUid) => {
       const r = await pool.query('SELECT seller_total_sales($1, $2) AS total', [sellerUid, realDb.network()]);
       return Number((r.rows[0] && r.rows[0].total) || 0);
     },
-  };
-  const dbPath = require.resolve(path.join(SITE, 'api', 'payments', '_db.js'));
-  require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: fakeDb };
+  });
+  harness.installFakeDb(SITE, fakeDb);
   // PR54: the admin gate is uid-based now — allowlist the fixture admin uid
   // before the api files load.
   process.env.ADMIN_PI_UIDS = ADMIN69;
@@ -319,30 +272,7 @@ async function runApiSection() {
   const oid = (n) => 'e69d1000-0000-4000-8000-' + String(n).padStart(12, '0');
   const did = (n) => 'f69d2000-0000-4000-8000-' + String(n).padStart(12, '0');
   const lid = (n) => 'd69b0000-0000-4000-8000-0000000001' + String(n).padStart(2, '0');
-  let reqSeq = 0;
-  function fakeReq(o) {
-    reqSeq++;
-    return {
-      method: o.method, query: o.query || {}, body: o.body || {},
-      headers: Object.assign({ 'x-real-ip': '10.69.0.' + reqSeq }, o.headers || {}),
-    };
-  }
-  function fakeRes() {
-    const res = {
-      statusCode: 200, headers: {}, body: null,
-      setHeader(k, v) { this.headers[String(k).toLowerCase()] = v; },
-      getHeader(k) { return this.headers[String(k).toLowerCase()]; },
-      status(c) { this.statusCode = c; return this; },
-      json(o) { this.body = o; return this; },
-      end(d) { this.body = d; return this; },
-    };
-    return res;
-  }
-  async function call(handler, o) {
-    const req = fakeReq(o), res = fakeRes();
-    await handler(req, res);
-    return res;
-  }
+  const { fakeReq, fakeRes, call } = harness.createHttp({ ipBase: '10.69.0.', tokenHeader: false });
   const postOrders = (token, body) => call(ordersHandler, {
     method: 'POST', body,
     headers: token ? { authorization: 'Bearer ' + token } : {},
@@ -803,7 +733,7 @@ async function runPhoneSection() {
     try { JSDOM = require(path.join(__dirname, 'harness-deps', 'node_modules', 'jsdom')).JSDOM; }
     catch (e2) {
       try { JSDOM = require('/tmp/harness/node_modules/jsdom').JSDOM; }
-      catch (e3) { console.log('SKIP  Phone section: jsdom not found.'); skipped++; return; }
+      catch (e3) { console.log('SKIP  Phone section: jsdom not found.'); rep.state.skipped++; return; }
     }
   }
   const tick = (ms) => new Promise((r) => setTimeout(r, ms || 0));
