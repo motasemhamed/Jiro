@@ -449,7 +449,8 @@ async function runApiSection() {
       const stSeller = await adminCall('token-seller', { action: 'verification-status' });
       eq(stSeller.statusCode, 200, 'status as owner 200');
       eq(stSeller.body.verification.status, 'pending', 'owner sees their pending row');
-      eq(stSeller.body.verification.idPhotoRef, blobUrl64(SELLER64, 'id-photo', 'jpg'), 'owner sees their own ID photo ref');
+      assert(stSeller.body.verification.idPhotoRef && stSeller.body.verification.idPhotoRef.indexOf('/api/orders?action=blob-media&token=') === 0, 'owner sees their own ID photo as a signed proxy URL (PR #74 H-03), got: ' + stSeller.body.verification.idPhotoRef);
+      assert(stSeller.body.verification.idPhotoRef.indexOf(encodeURIComponent(blobUrl64(SELLER64, 'id-photo', 'jpg'))) >= 0, 'the proxy URL carries the owner\'s Blob URL');
       assert(JSON.stringify(stSeller.body).indexOf(OTHER64) === -1, 'owner response leaks no other uid');
     });
 
@@ -461,9 +462,11 @@ async function runApiSection() {
       eq(v.uid, SELLER64, 'queue row is the seller');
       eq(v.idName, 'Test Seller', 'queue shows the ID name');
       eq(v.idNumberLast4, '1234', 'queue shows the last 4 digits');
-      eq(v.idPhotoRef, blobUrl64(SELLER64, 'id-photo', 'jpg'), 'admin CAN see the ID photo URL');
-      eq(v.selfieRef, blobUrl64(SELLER64, 'selfie', 'jpg'), 'admin CAN see the selfie URL');
-      eq(v.videoRef, blobUrl64(SELLER64, 'video', 'webm'), 'admin CAN see the video URL');
+      // PR #74 (H-03): the queue returns signed proxy URLs, never raw Blob URLs.
+      for (const [field, kind, ext] of [['idPhotoRef', 'id-photo', 'jpg'], ['selfieRef', 'selfie', 'jpg'], ['videoRef', 'video', 'webm']]) {
+        assert(v[field] && v[field].indexOf('/api/orders?action=blob-media&token=') === 0, 'admin CAN see the ' + kind + ' as a signed proxy URL, got: ' + v[field]);
+        assert(v[field].indexOf(encodeURIComponent(blobUrl64(SELLER64, kind, ext))) >= 0, 'the proxy URL carries the ' + kind + ' Blob URL');
+      }
       const ok = await adminCall('token-admin', { action: 'verify-seller', uid: SELLER64 });
       eq(ok.statusCode, 200, 'verify-seller 200');
       const rows = await pool.query('SELECT status, decided_by_uid, id_photo_ref FROM verifications WHERE user_uid = $1', [SELLER64]);
@@ -603,7 +606,7 @@ async function runClientSection() {
     assert(put.url.indexOf('https://vercel.com/api/blob/?pathname=') === 0, 'PUT goes to the Blob control plane, got: ' + put.url);
     eq(put.headers['x-api-version'], '13', 'PUT x-api-version 13');
     eq(put.headers['Authorization'], 'Bearer vercel_blob_client_' + STORE_C + '_FAKE', 'PUT Bearer <redacted> token');
-    eq(put.headers['x-access'], 'public', 'PUT x-access public (same as dispute evidence — unguessable URL, server-gated distribution)');
+    eq(put.headers['x-access'], 'private', 'PUT x-access private (PR #74 H-03)');
     eq(put.headers['x-content-type'], 'image/jpeg', 'PUT x-content-type image/jpeg');
     eq(put.headers['x-add-random-suffix'], '1', 'PUT x-add-random-suffix 1');
     const tokenPost = fake.calls.filter((c) => c.method === 'POST' && c.body && c.body.action === 'verification-upload-token')[0];

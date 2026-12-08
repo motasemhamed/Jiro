@@ -237,9 +237,21 @@ function mapOrderRow(o) {
 }
 
 async function handleGet(req, res, reqId) {
+  // PR #74 (H-03): GET /api/orders?action=blob-media&token=...&u=...
+  // — the authenticated proxy for PRIVATE Blob media (verification
+  // documents + dispute evidence). The HMAC token IS the authorisation:
+  // it is minted server-side only for a viewer the queue/detail
+  // endpoints already authorised (admin, or a dispute's own party),
+  // and it expires after 15 minutes. No Pi token ever travels in an
+  // <img> URL (it would leak into logs). The fetch runs server-side
+  // with BLOB_READ_WRITE_TOKEN, so a private Blob object loads; only
+  // image/video content is ever served back.
+  const q = req.query || {};
+  if (q.action === 'blob-media') {
+    return await handleBlobMedia(req, res, reqId);
+  }
   // GET /api/orders?extensions=1 — the caller's extension requests
   // (moved verbatim from the former extensions endpoint, same consolidation).
-  const q = req.query || {};
   if (q.extensions === '1' || q.extensions === 1) {
     const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
     if (!accessToken) {
@@ -1066,6 +1078,49 @@ function mapDisputeRow(d, evs, isAdmin, withEvidence) {
   return out;
 }
 
+// PR #74 (H-03): the private-Blob media proxy (see handleGet).
+// Token verification is the whole authorisation — the token is minted
+// only inside verification-queue / verification-status / dispute-detail
+// responses, which already checked the viewer. The upstream fetch
+// follows no redirect (a Blob URL that redirects elsewhere is not a
+// Blob object any more) and sends the read-write token ONLY to the
+// Blob host (the allowlist in verifyBlobMediaToken guarantees it).
+async function handleBlobMedia(req, res, reqId) {
+  const q = req.query || {};
+  const token = typeof q.token === 'string' ? q.token : '';
+  const url = typeof q.u === 'string' ? q.u : '';
+  if (!token || !url || !lib.verifyBlobMediaToken(token, url)) {
+    return lib.genericError(res, 403, 'bad_media_token', reqId);
+  }
+  const rwToken = process.env.BLOB_READ_WRITE_TOKEN || '';
+  if (!rwToken) {
+    return lib.genericError(res, 500, 'blob_not_configured', reqId);
+  }
+  let upstream;
+  try {
+    upstream = await lib.withTimeout(fetch(url, {
+      headers: { Authorization: 'Bearer ' + rwToken },
+      redirect: 'error',
+    }), 5000, 'blob-media');
+  } catch (_) { return lib.genericError(res, 502, 'media_unavailable', reqId); }
+  if (!upstream || !upstream.ok) {
+    return lib.genericError(res, 502, 'media_unavailable', reqId);
+  }
+  const ct = String((upstream.headers && upstream.headers.get) ? (upstream.headers.get('content-type') || '') : '').split(';')[0].trim().toLowerCase();
+  if (ct.indexOf('image/') !== 0 && ct.indexOf('video/') !== 0) {
+    return lib.genericError(res, 502, 'media_unavailable', reqId);
+  }
+  let buf;
+  try { buf = Buffer.from(await upstream.arrayBuffer()); } catch (_) { return lib.genericError(res, 502, 'media_unavailable', reqId); }
+  if (!buf.length || buf.length > 4500000) {
+    return lib.genericError(res, 502, 'media_unavailable', reqId);
+  }
+  res.setHeader('Content-Type', ct);
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Content-Length', String(buf.length));
+  return res.status(200).end(buf);
+}
+
 async function handleDisputeList(req, res, reqId, me) {
   const isAdmin = lib.isAdminUid(me.uid);
   const rows = await db.query(
@@ -1183,9 +1238,15 @@ async function handleDisputeDetail(req, res, reqId, me) {
   const ev = await db.query(
     'SELECT dispute_id, kind, storage_ref, uploaded_by_uid FROM dispute_evidence WHERE dispute_id = $1 ORDER BY created_at ASC',
     [disputeId]);
+  // PR #74 (H-03): evidence Blob URLs are PRIVATE now — the viewer
+  // gets signed proxy URLs, never the raw Blob URL. data: URLs (legacy
+  // local evidence) pass through unchanged; a ref that maps to null
+  // (no Blob token to sign with) renders as no image, never as a bare
+  // private URL.
+  const evProxied = (ev || []).map((e) => Object.assign({}, e, { storage_ref: lib.blobMediaProxyUrl(e.storage_ref) }));
   return res.status(200).json({
     ok: true,
-    dispute: mapDisputeRow(row, ev || [], isAdmin, true),
+    dispute: mapDisputeRow(row, evProxied, isAdmin, true),
     requestId: reqId,
   });
 }

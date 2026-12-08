@@ -126,9 +126,9 @@ async function runSourceSection() {
 
   await test('(a8) index.html is the PR #70 build (atomic partial client call, +5 B)', async () => {
     const buf = fs.readFileSync(path.join(SITE, 'index.html'));
-    eq(buf.length, 1479154, 'index.html size is the PR #70 build (1,479,149 + 5)');
+    eq(buf.length, 1479794, 'index.html size is the PR #74 build (1,479,154 + 640)');
     eq(crypto.createHash('sha256').update(buf).digest('hex'),
-      '77b630019e21ca506a993e061d8771c23d3abf5c14d3e9d9805b6318d15bd818',
+      '0ee8a8c0307011b62dde09fed1d8774042e2d7a3edd3a337f064d876dae81acd',
       'index.html sha256 is the PR #70 build');
   });
 
@@ -282,7 +282,7 @@ async function runApiSection() {
     // (idempotent). Without this the first DELETE throws and the whole
     // cleanup is skipped, leaving rows that break the next suite.
     await pool.query('DROP TRIGGER IF EXISTS trg_admin_audit_append_only ON admin_audit');
-    await pool.query("DELETE FROM admin_audit WHERE action IN ('purge_verification_docs','purge_dispute_evidence') AND (target_id IN (" + vids + ') OR target_id IN (' + eids + '))');
+    await pool.query("DELETE FROM admin_audit WHERE action IN ('purge_verification_docs','purge_pending_verification','purge_dispute_evidence','purge_dispute_evidence_base64') AND (target_id IN (" + vids + ') OR target_id IN (' + eids + '))');
     await pool.query(fs.readFileSync(path.join(__dirname, 'plan-b', 'migrations', '014-admin-audit-append-only.sql'), 'utf-8'));
     await pool.query('DELETE FROM dispute_evidence WHERE dispute_id IN (SELECT id FROM disputes WHERE order_id IN ' + ord + ')');
     await pool.query('DELETE FROM disputes WHERE order_id IN ' + ord);
@@ -351,16 +351,21 @@ async function runApiSection() {
       const r = await releaseDb.sweepPurgeExpiredEvidence({ maxRows: 20, delBlob: stubDelBlob });
       eq(r.ran, true, 'the run ran');
       eq(r.runDate, todayStr, 'runDate is today (UTC)');
-      eq(r.verifications.checked, 3, 'verifications checked: V1, V5, V6 (V2/V3 too recent or pending)');
+      eq(r.verifications.checked, 3, 'verifications checked: V1, V5, V6 (V2 too recent, V3 pending goes to its own section)');
       eq(r.verifications.purged, 2, 'verifications purged: V1 + V6');
+      eq(r.verificationsPending.checked, 1, 'pending verifications checked: V3');
+      eq(r.verificationsPending.purged, 1, 'pending verifications purged: V3 (PR #74 V8-A2: pending 30+ days)');
       eq(r.verifications.skipped, 2, 'verifications skipped: V4 (no decided_at) + V5 (non-Blob ref)');
-      eq(r.evidence.checked, 4, 'evidence checked: D1, D4, D5, D6 (D2 open, D3 too recent)');
+      eq(r.evidence.checked, 3, 'evidence checked: D1, D4, D6 (D2 open, D3 too recent; D5 data: URL counts in the base64 section)');
       eq(r.evidence.purged, 1, 'evidence purged: D1 only');
-      eq(r.evidence.skipped, 2, 'evidence skipped: D4 (text) + D5 (data: URL)');
+      eq(r.evidence.skipped, 1, 'evidence skipped: D4 (text); D5 is counted in evidenceBase64, not here');
+      eq(r.evidenceBase64.checked, 1, 'base64 evidence checked: D5');
+      eq(r.evidenceBase64.purged, 1, 'base64 evidence purged: D5 (PR #74 V8-A2)');
       eq(r.blobFailures, 1, 'one Blob failure: D6 video delete threw');
       eq(r.auditFailures, 0, 'all audit rows landed');
-      eq(deleteCalls.length, 5, 'delBlob called 5 times: V1 x3 + D1 + D6 (failing)');
+      eq(deleteCalls.length, 6, 'delBlob called 6 times: V1 x3 + V3 + D1 + D6 (failing)');
       assert(deleteCalls.indexOf(vBlob(SELLER68, 'id-photo')) >= 0, 'V1 id-photo delete attempted');
+      assert(deleteCalls.indexOf(vBlob(STRANGER68, 'id-photo')) >= 0, 'V3 (pending 40d) delete attempted');
       assert(deleteCalls.indexOf(eBlob(orow(1), 'photo')) >= 0, 'D1 photo delete attempted');
       assert(deleteCalls.indexOf(vBlob(BUYER68, 'id-photo')) < 0, 'V2 (10d) never touched');
       assert(deleteCalls.indexOf(eBlob(orow(2), 'photo')) < 0, 'D2 (open) never touched');
@@ -377,6 +382,8 @@ async function runApiSection() {
       const v6 = await verifRow(6);
       assert(v6.purged_at, 'V6 (no refs) is marked purged');
       eq(v6.status, 'rejected', 'V6 decision record is untouched');
+      const v3 = await verifRow(3);
+      eq(v3, null, 'V3 (pending 40d) is DELETED outright (PR #74 V8-A2), not marked');
       const v2 = await verifRow(2);
       assert(!v2.purged_at, 'V2 (10d) is not purged');
       assert(v2.id_photo_ref, 'V2 refs are intact');
@@ -393,8 +400,8 @@ async function runApiSection() {
       assert(!e4.purged_at, 'D4 (text) is not purged');
       eq(e4.storage_ref, 'The box arrived crushed on one corner.', 'D4 text is intact');
       const e5 = await evRow(5);
-      assert(!e5.purged_at, 'D5 (data: URL) is not purged');
-      assert(e5.storage_ref.indexOf('data:') === 0, 'D5 data: ref is intact');
+      assert(e5.purged_at, 'D5 (base64) is purged by the PR #74 base64 section');
+      eq(e5.storage_ref, '', 'D5 base64 ref is wiped (tombstone, row stays)');
       const e6 = await evRow(6);
       assert(!e6.purged_at, 'D6 (Blob delete failed) is not purged');
       eq(e6.storage_ref, eBlob(orow(6), 'video'), 'D6 ref is intact for the retry');
@@ -406,18 +413,24 @@ async function runApiSection() {
       const run = await purgeRun(todayStr);
       assert(run, 'a purge_runs row exists for today');
       assert(run.finished_at, 'the run is marked finished');
-      eq(Number(run.verifications_purged), 2, 'run row: 2 verifications purged');
+      eq(Number(run.verifications_purged), 2, 'run row: 2 decided verifications purged (V1 + V6); V3 pending lives in verifications_pending_purged');
+      eq(Number(run.verifications_pending_purged), 1, 'run row: 1 pending verification purged');
       eq(Number(run.evidence_purged), 1, 'run row: 1 evidence purged');
+      eq(Number(run.evidence_base64_purged), 1, 'run row: 1 base64 evidence purged');
       eq(Number(run.blob_failures), 1, 'run row: 1 blob failure');
       const a1 = await auditRowsFor('purge_verification_docs', vid(1));
       eq(a1.length, 1, 'one audit row for V1');
       assert(a1[0].actor_uid === 'system', 'audit actor is system');
       assert((a1[0].detail && a1[0].detail.refs || []).length === 3, 'audit detail keeps the 3 deleted refs (before)');
+      const a3 = await auditRowsFor('purge_pending_verification', vid(3));
+      eq(a3.length, 1, 'one audit row for V3 (pending purge)');
       const a6 = await auditRowsFor('purge_verification_docs', vid(6));
       eq(a6.length, 1, 'one audit row for V6');
       const ae1 = await auditRowsFor('purge_dispute_evidence', eid(1));
       eq(ae1.length, 1, 'one audit row for D1 evidence');
       assert(ae1[0].detail && ae1[0].detail.ref === eBlob(orow(1), 'photo'), 'audit detail keeps the deleted ref (before)');
+      const ae5 = await auditRowsFor('purge_dispute_evidence_base64', eid(5));
+      eq(ae5.length, 1, 'one audit row for D5 base64 purge');
       const ae6 = await auditRowsFor('purge_dispute_evidence', eid(6));
       eq(ae6.length, 0, 'no audit row for D6 — its delete failed, nothing was purged');
     });
@@ -439,7 +452,7 @@ async function runApiSection() {
       eq(r.computed, true, 'the health report computed');
       assert(r.payload && r.payload.purge, 'the payload has a purge section');
       eq(r.payload.purge.ran, true, 'purge.ran is true for today');
-      eq(r.payload.purge.verificationsPurged, 2, 'purge section: 2 verifications');
+      eq(r.payload.purge.verificationsPurged, 2, 'purge section: 2 decided verifications (pending is a separate counter)');
       eq(r.payload.purge.evidencePurged, 1, 'purge section: 1 evidence');
       eq(r.payload.purge.blobFailures, 1, 'purge section: 1 blob failure');
     });

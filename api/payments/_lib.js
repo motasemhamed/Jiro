@@ -98,6 +98,58 @@ function isAdminUid(uid) {
   return ADMIN_PI_UIDS.indexOf(String(uid).trim().toLowerCase()) >= 0;
 }
 
+// PR #74 (H-03, v8 audit): private Blob media — signed proxy URLs.
+// Verification documents and dispute evidence upload PRIVATE now
+// (index.html sends x-access "private"), so a raw Blob URL no longer
+// loads in any browser. The admin (and a dispute's own parties) read
+// them through GET /api/orders?action=blob-media&token=...&u=...,
+// where the token is a short-lived HMAC over the URL + expiry, keyed
+// by the existing BLOB_READ_WRITE_TOKEN — no new secret, and the
+// token itself is the authorisation (no Pi token in an <img> URL,
+// which would leak into logs). blobMediaProxyUrl() maps a stored ref:
+// data: URLs pass through unchanged (legacy local evidence), Blob
+// URLs become signed proxy URLs, anything else becomes null (never
+// served). Without BLOB_READ_WRITE_TOKEN no token can be minted and
+// the ref maps to null — fail-closed, never a bare private URL in
+// the UI.
+const BLOB_MEDIA_TOKEN_TTL_MS = 15 * 60 * 1000; // signed media URLs live 15 min
+const BLOB_MEDIA_MAX_URL_CHARS = 2000;
+function isBlobHostUrl(ref) {
+  if (typeof ref !== 'string' || !ref || ref.length > BLOB_MEDIA_MAX_URL_CHARS) return false;
+  let u;
+  try { u = new URL(ref); } catch (_) { return false; }
+  if (u.protocol !== 'https:') return false;
+  return u.hostname.endsWith('.blob.vercel-storage.com');
+}
+function signBlobMediaUrl(url) {
+  const key = process.env.BLOB_READ_WRITE_TOKEN || '';
+  if (!key || !isBlobHostUrl(url)) return null;
+  const exp = Date.now() + BLOB_MEDIA_TOKEN_TTL_MS;
+  const mac = crypto.createHmac('sha256', key).update(String(exp) + '\n' + url).digest('hex');
+  return String(exp) + '.' + mac;
+}
+function verifyBlobMediaToken(token, url) {
+  const key = process.env.BLOB_READ_WRITE_TOKEN || '';
+  if (!key || typeof token !== 'string' || !isBlobHostUrl(url)) return false;
+  const dot = token.indexOf('.');
+  if (dot <= 0) return false;
+  const exp = Number(token.slice(0, dot));
+  if (!Number.isFinite(exp) || exp <= Date.now()) return false;
+  const mac = crypto.createHmac('sha256', key).update(String(exp) + '\n' + url).digest('hex');
+  const given = token.slice(dot + 1);
+  if (given.length !== mac.length) return false;
+  try { return crypto.timingSafeEqual(Buffer.from(given), Buffer.from(mac)); }
+  catch (_) { return false; }
+}
+function blobMediaProxyUrl(ref) {
+  if (typeof ref !== 'string' || !ref) return null;
+  if (ref.indexOf('data:') === 0) return ref;
+  if (!isBlobHostUrl(ref)) return null;
+  const token = signBlobMediaUrl(ref);
+  if (!token) return null;
+  return '/api/orders?action=blob-media&token=' + encodeURIComponent(token) + '&u=' + encodeURIComponent(ref);
+}
+
 // Plan B seed (live purchase test, 2026-11-29): the canonical test
 // marker is the 'test-seed:' prefix on an order's pi_payment_id
 // (orders.pi_payment_id is UNIQUE NOT NULL, so the prefix can never
@@ -2157,6 +2209,10 @@ module.exports = {
   SHIPPING_PI,
   BOOST_PRICE_PI,
   isValidPiUid,
+  isBlobHostUrl,
+  signBlobMediaUrl,
+  verifyBlobMediaToken,
+  blobMediaProxyUrl,
   withTimeout,
   extractTxid,
   kvRequired,

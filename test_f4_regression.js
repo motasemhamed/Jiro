@@ -251,8 +251,12 @@ async function releaseTests() {
   ok(res.code === 200 && res.body && res.body.replayed === true && FakePi.created.length === createdAfterT1, 'H4: same serverOrderId replays, no second payment', { code: res.code, body: res.body });
   res = fakeRes();
   await relH(req('tok-buyer', { kind: 'release', orderId: '2', serverOrderId: 'srv-ord-1', listingId: 102, amount: 4.6, memo: 'Jiro release: Phone', origPaymentId: 'orig-1' }), res);
-  ok(res.code === 200, 'C1: second payout up to the remaining 4.6 is allowed (ledger now exactly 102.6)', { code: res.code, body: res.body });
-  ok((await lib.ledgerTotal('orig-1')) === 102.6, 'C1: ledger is exactly 102.6 (full pot)', await lib.ledgerTotal('orig-1'));
+  // PR #74 (V8-P4): a release must equal the seller share exactly (98,
+  // already paid) — the old "drain the remaining 4.6" second release
+  // paid the seller the platform's commission + shipping. Splits go
+  // through the atomic kind 'partial' now.
+  ok(res.code === 422 && res.body && res.body.error === 'amount_must_be_exact', 'C1: second payout of the remaining 4.6 is refused (exact share only)', { code: res.code, body: res.body });
+  ok((await lib.ledgerTotal('orig-1')) === 98, 'C1: ledger stays exactly 98 after the refused second payout', await lib.ledgerTotal('orig-1'));
   // PR #72 (V8-P1): the legacy partial_buyer kind is REMOVED — the drain
   // check below now uses kind 'refund' (same 422 refund_after_confirmation
   // assertion: the pot is empty and the order was confirmed).
@@ -261,7 +265,9 @@ async function releaseTests() {
   // F10: the C2 gate refuses first (the order was confirmed by the
   // release above) — the ledger remains the backstop and would refuse
   // with payout_exceeds_remaining.
-  ok(res.code === 422 && res.body && res.body.error === 'refund_after_confirmation', 'C1: any further payout after the pot is empty -> 422', { code: res.code, body: res.body });
+  // PR #74 (V8-P4): a short refund (4.6 of 102.6) is refused by the
+  // exact-amount check before the C2 gate is even reached.
+  ok(res.code === 422 && res.body && res.body.error === 'amount_must_be_exact', 'C1: a short refund after the release -> 422 amount_must_be_exact', { code: res.code, body: res.body });
   res = fakeRes();
   await relH(req('tok-buyer', { kind: 'refund', orderId: '4', serverOrderId: 'srv-ord-1', listingId: 101, amount: 102.6, memo: 'Jiro refund: Phone', origPaymentId: 'orig-1' }), res);
   ok(res.code === 422 && res.body && res.body.error === 'refund_after_confirmation', 'C1: full refund after a release -> 422 (drain closed)', { code: res.code, body: res.body });

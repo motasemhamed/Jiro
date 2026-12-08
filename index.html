@@ -5,7 +5,7 @@
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
 <meta name="color-scheme" content="light dark"/>
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://sdk.minepi.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https://*.public.blob.vercel-storage.com; media-src 'self' data: blob: https://*.public.blob.vercel-storage.com; connect-src 'self' https://*.minepi.com https://socialchain.app https://*.socialchain.app https://api.bigdatacloud.net https://jiro-site-eta.vercel.app https://validation-key-sandy.vercel.app https://vercel.com; frame-src https://*.minepi.com; object-src 'none'; base-uri 'self'; form-action 'self'"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://sdk.minepi.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https://*.public.blob.vercel-storage.com https://*.private.blob.vercel-storage.com; media-src 'self' data: blob: https://*.public.blob.vercel-storage.com https://*.private.blob.vercel-storage.com; connect-src 'self' https://*.minepi.com https://socialchain.app https://*.socialchain.app https://api.bigdatacloud.net https://jiro-site-eta.vercel.app https://validation-key-sandy.vercel.app https://vercel.com; frame-src https://*.minepi.com; object-src 'none'; base-uri 'self'; form-action 'self'"/>
 <link rel="icon" type="image/jpeg" href="assets/Jirologo1024x1024-72dpi.jpg"/>
 <title>Jiro — Deal with Confidence</title>
 <script defer src="https://sdk.minepi.com/pi-sdk.js" onerror="window.__piSdkFailed=true"></script>
@@ -1756,7 +1756,7 @@ function piBackendPost(path, body){
    @vercel/blob SDK (CSP script-src), so the upload is a plain fetch
    PUT to the Blob control plane with the short-lived client token the
    server issued — the same request the SDK's client put() makes
-   (x-api-version from the token response, x-access public,
+   (x-api-version from the token response, x-access private,
    x-add-random-suffix). A failure here rejects: the caller shows a
    clear message and never queues a doomed dispute. */
 function blobUploadDisputeEvidence(orderId, kind, dataUrl){
@@ -1770,7 +1770,7 @@ function blobUploadDisputeEvidence(orderId, kind, dataUrl){
     return piBackendPost("/api/orders", {action:"dispute-upload-token", orderId:orderId, kind:kind, contentType:mime});
   }).then(function(r){
     if(!r || !r.token || !r.uploadUrl){ var e0=new Error("BLOB_TOKEN_FAILED"); e0.data={error:"blob_token_failed"}; throw e0; }
-    return fetch(r.uploadUrl, {method:"PUT", headers:{"x-api-version":String(r.apiVersion||"13"), "Authorization":"Bearer "+r.token, "x-access":"public", "x-content-type":mime, "x-add-random-suffix":"1"}, body:fileBlob}).then(function(res){
+    return fetch(r.uploadUrl, {method:"PUT", headers:{"x-api-version":String(r.apiVersion||"13"), "Authorization":"Bearer "+r.token, "x-access":"private", "x-content-type":mime, "x-add-random-suffix":"1"}, body:fileBlob}).then(function(res){
       if(!res.ok){ var e1=new Error("BLOB_UPLOAD_FAILED"); throw e1; }
       return res.json();
     }).then(function(j){
@@ -1797,7 +1797,7 @@ function blobUploadVerificationEvidence(kind, dataUrl){
     return piBackendPost("/api/payments/admin", {action:"verification-upload-token", kind:kind, contentType:mime});
   }).then(function(r){
     if(!r || !r.token || !r.uploadUrl){ var e0=new Error("BLOB_TOKEN_FAILED"); e0.data={error:"blob_token_failed"}; throw e0; }
-    return fetch(r.uploadUrl, {method:"PUT", headers:{"x-api-version":String(r.apiVersion||"13"), "Authorization":"Bearer "+r.token, "x-access":"public", "x-content-type":mime, "x-add-random-suffix":"1"}, body:fileBlob}).then(function(res){
+    return fetch(r.uploadUrl, {method:"PUT", headers:{"x-api-version":String(r.apiVersion||"13"), "Authorization":"Bearer "+r.token, "x-access":"private", "x-content-type":mime, "x-add-random-suffix":"1"}, body:fileBlob}).then(function(res){
       if(!res.ok){ var e1=new Error("BLOB_UPLOAD_FAILED"); throw e1; }
       return res.json();
     }).then(function(j){
@@ -6392,14 +6392,18 @@ function wireAdmin(m){
       /* F2 (#2): full refund first; the dispute is decided only when the
          money is back with the buyer. */
       b.disabled=true;
-      callReleasePayout(o, "refund", o.totalPi, null).then(function(res){
+      callReleasePayout(o, "refund", o.totalPi, null, null, d.serverDisputeId).then(function(res){
         if(!res.ok){ toast(t("xDisputePayoutFailed")); b.disabled=false; return; }
         /* §8: record the decision on the server (the refund above
            already moved, or was deduped). On failure the dispute
            stays open so the admin can retry; the money is never
            moved twice. (PR #44, K1: decideNow is only reached with a
            real order — the fetch gate above fetched it from the server
-           when the admin had no local copy.) */
+           when the admin had no local copy.) PR #74 (V8-P6): the
+           payout above already recorded the decision server-side in
+           the same transaction (disputeId rode along); this call is
+           now an idempotent replay (alreadyRecorded) — it stays so a
+           decision recorded before this build still lands. */
         var recP = callRecordDisputeDecision(d, "refund", null, o.totalPi);
         return recP.then(function(rec){
           if(!rec.ok){ toast(t("xDisputePayoutFailed")); b.disabled=false; return; }
@@ -6416,13 +6420,16 @@ function wireAdmin(m){
          decided only when the money moved. */
       b.disabled=true;
       var suid2=orderSellerUid(o), samt=o?sellerPayoutOf(o):null;
-      var payP=(suid2 && samt!==null) ? callReleasePayout(o, "release", samt, suid2) : Promise.resolve({ok:false, reason:"no_seller"});
+      var payP=(suid2 && samt!==null) ? callReleasePayout(o, "release", samt, suid2, null, d.serverDisputeId) : Promise.resolve({ok:false, reason:"no_seller"});
       payP.then(function(res){
         if(!res.ok){ toast(t(res.reason==="no_seller"?"xReleaseNoSeller":"xDisputePayoutFailed")); b.disabled=false; return; }
         /* §8: record the decision on the server (the release above
            already moved, or was deduped). On failure the dispute
            stays open so the admin can retry; the money is never
-           moved twice. */
+           moved twice. PR #74 (V8-P6): the payout above already
+           recorded the decision server-side in the same transaction
+           (disputeId rode along); this call is now an idempotent
+           replay (alreadyRecorded). */
         var recP = (samt!==null) ? callRecordDisputeDecision(d, "release", samt, null) : Promise.resolve({ok:false});
         return recP.then(function(rec){
           if(!rec.ok){ toast(t("xDisputePayoutFailed")); b.disabled=false; return; }
