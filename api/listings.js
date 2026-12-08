@@ -61,6 +61,21 @@ const MAX_TEXT = 5000;
 const MAX_MEDIA_LEN = 4200000;
 const MAX_PHOTOS = 10;
 
+// PR #74 (M-01 + V8-A1, v8 audit): listing media may only be a data:
+// URL (what the browser sends — photos/video captured on the phone)
+// or a Vercel Blob URL (same host check as isBlobUrl in api/orders.js).
+// An arbitrary http(s) URL used to be stored verbatim in listing_media
+// and fetched server-side by the AI comparison (mediaPartAsync) with no
+// allowlist — any registered seller could make the server fetch an
+// internal address (cloud metadata, localhost) or an external server
+// and have the bytes reflected to the admin through the AI analysis.
+// A non-Blob, non-data: ref is refused with 400 bad_media.
+function isListingMediaRef(ref) {
+  if (typeof ref !== 'string' || !ref || ref.length > MAX_MEDIA_LEN) return false;
+  if (ref.indexOf('data:') === 0) return true;
+  return lib.isBlobHostUrl(ref);
+}
+
 /* PR #43 (option A — real server review): the review columns land via
    migration 006. Until it is applied the code behaves exactly as before
    (no review gate — listings are public on publish); once applied, new
@@ -271,13 +286,14 @@ async function handlePost(req, res, reqId) {
       return lib.genericError(res, 400, 'too_many_photos', reqId);
     }
     for (const p of photos) {
-      if (typeof p !== 'string' || p.length > MAX_MEDIA_LEN) {
+      if (typeof p !== 'string' || p.length > MAX_MEDIA_LEN || !isListingMediaRef(p)) {
         return lib.genericError(res, 400, 'bad_photo', reqId);
       }
     }
     const videoUrl = typeof body.videoUrl === 'string' && body.videoUrl ? body.videoUrl : null;
     const diagnosticUrl = typeof body.diagnosticUrl === 'string' && body.diagnosticUrl ? body.diagnosticUrl : null;
-    if ((videoUrl && videoUrl.length > MAX_MEDIA_LEN) || (diagnosticUrl && diagnosticUrl.length > MAX_MEDIA_LEN)) {
+    if ((videoUrl && (videoUrl.length > MAX_MEDIA_LEN || !isListingMediaRef(videoUrl))) ||
+        (diagnosticUrl && (diagnosticUrl.length > MAX_MEDIA_LEN || !isListingMediaRef(diagnosticUrl)))) {
       return lib.genericError(res, 400, 'bad_media', reqId);
     }
     // F11: a publish needs at least 1 photo AND 1 video (10-15s, enforced

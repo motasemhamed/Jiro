@@ -165,7 +165,7 @@ async function runSourceSection() {
     assert(helperBody.indexOf('action:"dispute-upload-token"') >= 0 || helperBody.indexOf("action:\"dispute-upload-token\"") >= 0, 'helper asks the server for a token');
     assert(helperBody.indexOf('"x-api-version"') >= 0, 'helper sends x-api-version');
     assert(helperBody.indexOf('"Authorization":"Bearer "') >= 0, 'helper sends Bearer token');
-    assert(helperBody.indexOf('"x-access":"public"') >= 0, 'helper sends x-access public');
+    assert(helperBody.indexOf('"x-access":"private"') >= 0, 'helper sends x-access private (PR #74 H-03)');
     assert(helperBody.indexOf('"x-add-random-suffix":"1"') >= 0, 'helper sends x-add-random-suffix');
     assert(helperBody.indexOf('.blob.vercel-storage.com/') >= 0, 'helper validates the returned URL host');
     assert(html.indexOf('blobUploadDisputeEvidence(o.serverOrderId, "photo", p)') >= 0, 'submit uploads photos first');
@@ -186,7 +186,7 @@ async function runSourceSection() {
     assert(aiJs.indexOf('_mediaPartAsync: mediaPartAsync') >= 0, 'exported for the harness');
     eq((aiJs.match(/await mediaPartAsync\(/g) || []).length, 3, 'three call sites await it (seller, buyer, compare)');
     assert(aiJs.indexOf('function mediaPart(ref)') >= 0, 'sync data-URL mediaPart still exists');
-    assert(aiJs.indexOf('lib.withTimeout(fetch(ref), 5000') >= 0, 'Blob fetch is bounded at 5 s');
+    assert(aiJs.indexOf("lib.withTimeout(fetch(ref, { headers: headers, redirect: 'error' }), 5000, 'blob-evidence')") >= 0, 'Blob fetch is bounded at 5 s, forbids redirects, and authenticates (PR #74 M-01)');
     assert(aiJs.indexOf('buf.length > 4500000') >= 0, 'Blob fetch is capped at 4.5 MB of bytes');
   });
 
@@ -556,10 +556,19 @@ async function runAiSection() {
   const base = 'http://127.0.0.1:' + server.address().port;
   try {
     await test('(c1) mediaPartAsync fetches a Blob URL and returns Gemini inlineData', async () => {
-      const part = await ai._mediaPartAsync(base + '/p.png');
-      assert(part && part.inlineData, 'inlineData returned');
-      eq(part.inlineData.mimeType, 'image/png', 'mime from the response content-type');
-      eq(part.inlineData.data, PNG_B64, 'bytes round-trip as base64');
+      // PR #74 (M-01): only Blob hosts are fetched now — the old test
+      // fetched a plain-HTTP localhost URL, which is exactly the SSRF
+      // hole that closed. Stub the DNS lookup (public IP) + fetch so
+      // the test still proves the Blob fetch path end to end.
+      const realFetch = global.fetch;
+      ai._setMediaDnsLookup(async () => [{ address: '8.8.8.8', family: 4 }]);
+      global.fetch = async () => ({ ok: true, headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? 'image/png' : null) }, arrayBuffer: async () => pngBytes });
+      try {
+        const part = await ai._mediaPartAsync('https://x.blob.vercel-storage.com/disputes/x/p.png');
+        assert(part && part.inlineData, 'inlineData returned');
+        eq(part.inlineData.mimeType, 'image/png', 'mime from the response content-type');
+        eq(part.inlineData.data, PNG_B64, 'bytes round-trip as base64');
+      } finally { ai._setMediaDnsLookup(null); global.fetch = realFetch; }
     });
 
     await test('(c2) mediaPartAsync still passes a data URL through', async () => {
@@ -663,7 +672,7 @@ async function runClientSection() {
     assert(put.url.indexOf('https://vercel.com/api/blob/?pathname=') === 0, 'PUT goes to the Blob control plane, got: ' + put.url);
     eq(put.headers['x-api-version'], '13', 'PUT x-api-version 13');
     eq(put.headers['Authorization'], 'Bearer vercel_blob_client_' + STORE_ID + '_FAKE', 'PUT Bearer client token');
-    eq(put.headers['x-access'], 'public', 'PUT x-access public');
+    eq(put.headers['x-access'], 'private', 'PUT x-access private (PR #74 H-03)');
     eq(put.headers['x-content-type'], 'image/jpeg', 'PUT x-content-type image/jpeg');
     eq(put.headers['x-add-random-suffix'], '1', 'PUT x-add-random-suffix 1');
     const tokenPost = fake.calls.filter((c) => c.method === 'POST' && c.body && c.body.action === 'dispute-upload-token')[0];

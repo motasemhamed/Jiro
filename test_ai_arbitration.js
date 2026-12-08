@@ -720,10 +720,17 @@ async function runApiSection() {
       const envs = [...src.matchAll(/process\.env\.([A-Z_]+)/g)].map((m) => m[1]);
       assert(envs.length > 0, 'the module reads env vars');
       for (const e of envs) {
+        // PR #74 (H-03): the AI reads PRIVATE Blob evidence with the
+        // read-write token — read-only evidence access, no payout, no
+        // seed. Everything else must still be an AI_ var.
+        if (e === 'BLOB_READ_WRITE_TOKEN') continue;
         if (!e.startsWith('AI_')) throw new Error('_ai.js reads a non-AI env var: ' + e);
       }
       const reqs = [...src.matchAll(/require\(['"]([^'"]+)['"]\)/g)].map((m) => m[1]);
-      eq(JSON.stringify(reqs), JSON.stringify(['./_db', './_lib']), 'only _db and _lib are required');
+      // PR #74 (M-01/V8-A1): 'dns' joins the allowlist — the SSRF guard
+      // resolves media hosts before fetch and refuses private/loopback
+      // IPs. Read-only lookup, no payout code, no network send of its own.
+      eq(JSON.stringify(reqs), JSON.stringify(['./_db', './_lib', 'dns']), 'only _db, _lib and dns (SSRF guard) are required');
       const d = await disputeRow(1);
       eq(d.decision, null, 'decision column untouched by the AI');
       eq(d.decided_by_uid, null, 'decided_by_uid untouched by the AI');

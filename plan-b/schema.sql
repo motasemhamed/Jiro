@@ -1191,6 +1191,9 @@ CREATE TABLE IF NOT EXISTS purge_runs (
   evidence_purged       INT NOT NULL DEFAULT 0,
   evidence_skipped      INT NOT NULL DEFAULT 0,
   blob_failures         INT NOT NULL DEFAULT 0,
+  -- PR #74 (migration 017, folded): the two new purge counts.
+  verifications_pending_purged INT NOT NULL DEFAULT 0,
+  evidence_base64_purged       INT NOT NULL DEFAULT 0,
   error                 TEXT,
   CONSTRAINT purge_runs_one_per_day UNIQUE (run_date)
 );
@@ -1198,6 +1201,10 @@ CREATE INDEX IF NOT EXISTS idx_verif_purge
   ON verifications (status, decided_at) WHERE purged_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_dispute_evidence_purge
   ON dispute_evidence (purged_at) WHERE purged_at IS NULL;
+-- PR #74 (migration 017, folded from 017-purge-pending-and-base64.sql):
+-- the pending-verification purge SELECT.
+CREATE INDEX IF NOT EXISTS idx_verif_pending_purge
+  ON verifications (status, submitted_at) WHERE purged_at IS NULL;
 
 COMMIT;
 
@@ -1225,3 +1232,6 @@ COMMIT;
 -- PR #68 addendum (2026-12-07, folded migration 016): the tables
 -- list grows by purge_runs; verifications + dispute_evidence gain
 -- purged_at.
+-- PR #74 addendum (2026-12-08, folded migration 017): purge_runs
+-- gains verifications_pending_purged + evidence_base64_purged; the
+-- pending-verification purge index idx_verif_pending_purge is added.

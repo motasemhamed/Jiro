@@ -348,15 +348,19 @@ module.exports = async (req, res) => {
       return res.status(200).json({
         ok: true,
         action: action,
+        // PR #74 (H-03): the document refs are PRIVATE Blob URLs now —
+        // the admin gets signed proxy URLs, never the raw Blob URL.
+        // A ref that maps to null (no Blob token to sign with) renders
+        // as no image, never as a bare private URL.
         verifications: rows.map((r) => ({
           id: String(r.id),
           uid: String(r.user_uid),
           username: r.pi_username || null,
           idName: r.id_name || null,
           idNumberLast4: r.national_id_last4 || null,
-          idPhotoRef: r.id_photo_ref || null,
-          selfieRef: r.selfie_ref || null,
-          videoRef: r.video_ref || null,
+          idPhotoRef: lib.blobMediaProxyUrl(r.id_photo_ref),
+          selfieRef: lib.blobMediaProxyUrl(r.selfie_ref),
+          videoRef: lib.blobMediaProxyUrl(r.video_ref),
           status: r.status,
           submittedAt: r.submitted_at ? new Date(r.submitted_at).toISOString() : null,
           decidedByUid: r.decided_by_uid || null,
@@ -379,14 +383,17 @@ module.exports = async (req, res) => {
       return res.status(200).json({
         ok: true,
         action: action,
+        // PR #74 (H-03): same signed proxy URLs as the queue — the
+        // owner sees their own documents through the proxy, never as
+        // bare private Blob URLs.
         verification: row ? {
           id: String(row.id),
           status: row.status,
           idName: row.id_name || null,
           idNumberLast4: row.national_id_last4 || null,
-          idPhotoRef: row.id_photo_ref || null,
-          selfieRef: row.selfie_ref || null,
-          videoRef: row.video_ref || null,
+          idPhotoRef: lib.blobMediaProxyUrl(row.id_photo_ref),
+          selfieRef: lib.blobMediaProxyUrl(row.selfie_ref),
+          videoRef: lib.blobMediaProxyUrl(row.video_ref),
           submittedAt: row.submitted_at ? new Date(row.submitted_at).toISOString() : null,
           decidedAt: row.decided_at ? new Date(row.decided_at).toISOString() : null,
         } : null,

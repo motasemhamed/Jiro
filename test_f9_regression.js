@@ -272,7 +272,7 @@ async function backendTests() {
   await seedOrderRecord('orig-b1b', BUYER_UID, { listingId: 101, displayPrice: 102, priceSig: 'x', sellerUid: SELLER_UID, shipping: 0.6, tax: 0 }, 102.6, 'srv-b1b');
   res = fakeRes();
   await relH(req('tok-buyer', { kind: 'release', orderId: '1', serverOrderId: 'srv-b1b', listingId: 101, amount: 99, memo: 'Jiro release: Phone', origPaymentId: 'orig-b1b' }), res);
-  ok(res.code === 422 && res.body && res.body.error === 'amount_exceeds_seller_share', 'B1: release of 99 (> 98 share) -> 422 amount_exceeds_seller_share', { code: res.code, body: res.body });
+  ok(res.code === 422 && res.body && res.body.error === 'amount_must_be_exact', 'B1: release of 99 (> 98 share) -> 422 amount_must_be_exact (PR #74 V8-P4: exact, not an upper bound)', { code: res.code, body: res.body });
   // Legacy record without sellerAmounts: falls back to the listing registry price.
   fakePiPayments['orig-b1c'] = payDto('orig-b1c', BUYER_UID, 102.6, { approved: true, verified: true, completed: true, txid: 'tx-b1c' });
   await signH(req('tok-seller', { kind: 'listing', listingId: 104, pricePi: 102 }), res);
@@ -297,7 +297,7 @@ async function backendTests() {
   // (same 422 / 200 assertions: the share cap is identical for a release).
   res = fakeRes();
   await relH(req('tok-buyer', { kind: 'release', orderId: '1', serverOrderId: 'srv-b1e', listingId: 201, amount: 99, memo: 'Jiro release: A', origPaymentId: 'orig-b1e' }), res);
-  ok(res.code === 422 && res.body && res.body.error === 'amount_exceeds_seller_share', 'B1: cart seller A cannot take 99 from a 102 subtotal (share 98)', { code: res.code, body: res.body });
+  ok(res.code === 422 && res.body && res.body.error === 'amount_must_be_exact', 'B1: cart seller A cannot take 99 from a 102 subtotal (share 98) (PR #74 V8-P4)', { code: res.code, body: res.body });
   res = fakeRes();
   await relH(req('tok-buyer', { kind: 'release', orderId: '1', serverOrderId: 'srv-b1e', listingId: 201, amount: 98, memo: 'Jiro release: A', origPaymentId: 'orig-b1e' }), res);
   ok(res.code === 200, 'B1: cart seller A taking exactly 98 succeeds', { code: res.code, body: res.body });
@@ -610,7 +610,7 @@ async function backendTests2() {
 
   // ---------- B16 (C28): ledger debit for a resumed payment ----------
   fakePiPayments['orig-b16'] = payDto('orig-b16', BUYER_UID, 102.6, { approved: true, verified: true, completed: true, txid: 'tx-b16' });
-  await seedOrderRecord('orig-b16', BUYER_UID, { items: [{ id: 401, sellerUid: SELLER_UID, displayPrice: 102 }, { id: 402, sellerUid: SELLER_UID, displayPrice: 102 }] }, 205.2, 'srv-b16');
+  await seedOrderRecord('orig-b16', BUYER_UID, { items: [{ id: 401, sellerUid: SELLER_UID, displayPrice: 2.6 }, { id: 402, sellerUid: SELLER_UID, displayPrice: 2.6 }] }, 205.2, 'srv-b16'); // PR #74 (V8-P4): display 2.6 + 2.6 => seller share exactly 5.0, so the test's 5-Pi releases still pass the exact-amount check
   // The match is by kind + recipient + origPaymentId (see
   // matchIncompletePayment): a stuck payment from the SAME original
   // escrow IS this call's payment. To exercise the NON-matched B16 path
@@ -837,7 +837,10 @@ function frontendTests() {
   // ---------- F17 (P9): tightened img-src ----------
   const metaCsp = (html.match(/<meta[^>]*http-equiv="Content-Security-Policy"[^>]*>/) || [''])[0];
   const metaImgSrc = (metaCsp.match(/img-src[^;]*/) || [''])[0];
-  ok(metaImgSrc === "img-src 'self' data: https://*.public.blob.vercel-storage.com", 'F17: the meta CSP allows exactly one external image host (Vercel Blob, PR #47 dispute evidence)', metaImgSrc);
+  // PR #74 (H-03): a second Blob host joins img-src — the private host for
+  // authenticated admin reads. Still Vercel Blob only: no other external
+  // image host is allowed.
+  ok(metaImgSrc === "img-src 'self' data: https://*.public.blob.vercel-storage.com https://*.private.blob.vercel-storage.com", 'F17: the meta CSP allows exactly two external image hosts, both Vercel Blob (public + private, PR #74 H-03)', metaImgSrc);
   const vercel = JSON.parse(fs.readFileSync(SITE + '/vercel.json', 'utf-8'));
   const vCsp = JSON.stringify(vercel);
   ok(vCsp.indexOf("img-src 'self' data:") >= 0 && vCsp.indexOf("img-src 'self' data: blob: https:") < 0, 'F17: vercel.json has the same tightened img-src');

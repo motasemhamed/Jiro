@@ -160,6 +160,17 @@ module.exports = async (req, res) => {
     const body = req.body || {};
     const kind = body.kind;
     const orderId = typeof body.orderId === 'string' ? body.orderId : '';
+    // PR #74 (V8-P6): the dispute this payout decides (release/refund
+    // dispute decisions, and the atomic 'partial' — which reads it in
+    // its own branch below). A malformed id, or an id on a kind that
+    // never decides a dispute, is refused before any money moves.
+    const disputeId = (typeof body.disputeId === 'string' && body.disputeId.trim()) ? body.disputeId.trim() : null;
+    if (disputeId && !lib.isValidPiUid(disputeId)) {
+      return lib.genericError(res, 400, 'bad_dispute_id', reqId);
+    }
+    if (disputeId && kind !== 'release' && kind !== 'refund' && kind !== 'partial') {
+      return lib.genericError(res, 400, 'bad_payout_request', reqId);
+    }
     // F4 (H4): the client orderId is a reference only. The canonical id is
     // the server order id minted at payment completion; legacy orders (paid
     // before F4) have none and fall back to origPaymentId + listingId.
@@ -254,6 +265,13 @@ module.exports = async (req, res) => {
       if (amount > orig.amount + 0.001) {
         return lib.genericError(res, 422, 'payout_exceeds_original', reqId);
       }
+      // PR #74 (V8-P4): a refund must return EXACTLY the original
+      // total (tolerance 0.001) — a short refund finalises the order
+      // terminal and strands the remainder in escrow with no exit.
+      // Any split goes through the atomic kind 'partial'.
+      if (kind === 'refund' && Math.abs(amount - lib.round2(Number(orig.amount))) > 0.001) {
+        return lib.genericError(res, 422, 'amount_must_be_exact', reqId);
+      }
       if (kind === 'insurance') {
         // F9 (C13): an insurance payout goes ONLY to the buyer of the
         // original payment, from the server order record — never to a
@@ -303,13 +321,16 @@ module.exports = async (req, res) => {
       // x 0.98). The caller can no longer drain the whole pot (shipping
       // + buyer commission included) to one seller, or pay seller A the
       // cart's total while seller B gets nothing.
+      // PR #74 (V8-P4): the bound is now EXACT, not an upper bound —
+      // a short release finalises the order terminal and strands the
+      // remainder in escrow with no exit (tolerance 0.001).
       if (kind === 'release') {
         const share = await sellerShareFor(origPaymentId, uid, listingId);
         if (share === null) {
           return lib.genericError(res, 422, 'seller_share_unknown', reqId);
         }
-        if (amount > share + 0.001) {
-          return lib.genericError(res, 422, 'amount_exceeds_seller_share', reqId);
+        if (Math.abs(amount - share) > 0.001) {
+          return lib.genericError(res, 422, 'amount_must_be_exact', reqId);
         }
       }
     }
@@ -538,6 +559,13 @@ module.exports = async (req, res) => {
           actorUid: me.uid,
           actorRole: releaseActorRole,
           requireReleaseAt: mode === 'auto',
+          // PR #74 (V8-P5): a release/refund with an open dispute is
+          // refused BEFORE any Pi moves — the check used to run for
+          // the cron sweep only. A payout that IS a dispute decision
+          // carries disputeId instead: its dispute is decided in the
+          // finalize (V8-P6) and must not trip its own guard.
+          requireNoOpenDispute: (kind === 'release' || kind === 'refund') && !disputeId,
+          disputeId: disputeId,
         });
         if (r.outcome === 'released') return r.result;
         if (r.outcome === 'skipped' && r.reason === 'already_paid') {
@@ -731,6 +759,9 @@ module.exports = async (req, res) => {
       if (o.reason === 'not_delivered') return lib.genericError(res, 422, 'not_delivered', reqId);
       if (o.reason === 'dispute_open') return lib.genericError(res, 422, 'dispute_open', reqId);
       if (o.reason === 'bad_payout_request') return lib.genericError(res, 400, 'bad_payout_request', reqId);
+      // PR #74 (V8-P4): the exact-amount refusal from the claim
+      // (defence in depth behind the release.js checks above).
+      if (o.reason === 'amount_not_exact') return lib.genericError(res, 422, 'amount_must_be_exact', reqId);
       // PR #70 (H-2): the atomic partial's dispute outcomes.
       if (o.reason === 'dispute_not_found') return lib.genericError(res, 404, 'dispute_not_found', reqId);
       if (o.reason === 'dispute_not_open') return lib.genericError(res, 409, 'dispute_not_open', reqId);

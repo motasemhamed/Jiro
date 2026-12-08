@@ -260,8 +260,22 @@ async function payViaPi(spec) {
 //   actorUid / actorRole — recorded in the escrow event + transition
 //   requireStatus — e.g. 'delivered' (the sweep only)
 //   requireReleaseAt — the 5-day window must have passed (mode 'auto' only)
-//   requireNoOpenDispute — no open dispute (the sweep only)
+//   requireNoOpenDispute — no open dispute (the sweep + release.js for
+//     release/refund without a disputeId; a payout that IS a dispute
+//     decision carries disputeId instead — the open dispute it decides
+//     is exempted from this check, see hasOpenDispute)
+//   disputeId — the disputes row this payout decides (release/refund
+//     only, PR #74 V8-P6). The decision (derived from kind + amounts,
+//     like executeAtomicPartial) is recorded in the SAME finalize
+//     transaction as the payout + transition, so the money can never
+//     move while the dispute row stays 'open'.
 //   pay — optional pay stub: (paySpec) => { paymentId, txid } (tests)
+// PR #74 (V8-P4): a whole-order release must move EXACTLY the seller
+// share (amount_seller_pi) and a whole-order refund EXACTLY the buyer
+// total (amount_total_pi), tolerance 0.001 — enforced in the claim
+// below (defence in depth behind release.js, which enforces the same
+// rule against the per-listing seller share / original total). Any
+// split goes through the atomic kind 'partial'.
 // PR #45 (H3): the dispute re-check. The claim-time guard
 // (requireNoOpenDispute, below) can be outrun by a dispute opened
 // between the claim and the Pi payment, so the guard is re-checked
@@ -274,11 +288,15 @@ async function payViaPi(spec) {
 // call is caught by the finalize check, which fails loudly instead of
 // silently releasing); it cannot be closed without holding a DB lock
 // across a slow Pi call.
-async function hasOpenDispute(orderId) {
-  const row = await db.queryOne(
-    'SELECT id FROM disputes WHERE order_id = $1 AND status = $2 LIMIT 1',
-    [orderId, 'open']
-  );
+async function hasOpenDispute(orderId, exceptDisputeId) {
+  // PR #74 (V8-P6): exceptDisputeId is the dispute THIS payout is
+  // deciding in its finalize — it is 'open' until the finalize
+  // records it, so it must not trip its own guard.
+  const params = [orderId, 'open'];
+  let sql = 'SELECT id FROM disputes WHERE order_id = $1 AND status = $2';
+  if (exceptDisputeId) { sql += ' AND id <> $3'; params.push(exceptDisputeId); }
+  sql += ' LIMIT 1';
+  const row = await db.queryOne(sql, params);
   return !!row;
 }
 
@@ -298,6 +316,17 @@ async function executeDbPayout(opts) {
   // can reach the Pi payment off-testnet.
   if (kind === 'a2u' && network !== 'testnet') {
     return { outcome: 'skipped', reason: 'wrong_network' };
+  }
+  // PR #74 (V8-P6): a disputeId rides only on a dispute-decision
+  // payout (release/refund). Anything else carrying one is a caller
+  // bug — refuse it before any money moves. A malformed id is
+  // refused the same way, never silently ignored.
+  const disputeId = (opts.disputeId != null && String(opts.disputeId).trim()) ? String(opts.disputeId).trim() : null;
+  if (disputeId && !lib.isValidPiUid(disputeId)) {
+    return { outcome: 'failed', reason: 'bad_dispute_id' };
+  }
+  if (disputeId && kind !== 'release' && kind !== 'refund') {
+    return { outcome: 'failed', reason: 'bad_payout_request' };
   }
   const attemptId = opts.attemptId || crypto.randomUUID();
   const payFn = opts.pay || payViaPi;
@@ -322,6 +351,10 @@ async function executeDbPayout(opts) {
       // there is no such row).
       let resumePaymentId = null;
       let resumeTxid = null;
+      // PR #74 (V8-P6): the dispute this payout decides (resolved
+      // below, inside the order block); declared here so the claim
+      // return below can carry it.
+      let claimDispute = null;
 
       let amount = (opts.amount != null) ? lib.round2(Number(opts.amount)) : null;
       let recipientUid = opts.recipientUid || null;
@@ -337,16 +370,68 @@ async function executeDbPayout(opts) {
           return { outcome: 'skipped', reason: 'too_early' };
         }
         if (opts.requireNoOpenDispute) {
-          const openDispute = await tx.queryOne(
-            'SELECT id FROM disputes WHERE order_id = $1 AND status = $2 LIMIT 1',
-            [order.id, 'open']
-          );
+          // PR #74 (V8-P6): the dispute THIS payout is deciding is
+          // exempt — it is 'open' until the finalize records it.
+          const qParams = [order.id, 'open'];
+          let qSql = 'SELECT id FROM disputes WHERE order_id = $1 AND status = $2';
+          if (disputeId) { qSql += ' AND id <> $3'; qParams.push(disputeId); }
+          qSql += ' LIMIT 1';
+          const openDispute = await tx.queryOne(qSql, qParams);
           if (openDispute) return { outcome: 'skipped', reason: 'dispute_open' };
         }
         // Defaults from the order (a release: the whole seller share).
         if (amount == null) amount = lib.round2(Number(order.amount_seller_pi));
         if (!recipientUid) recipientUid = order.seller_uid;
         if (!memo) memo = 'Jiro escrow release ' + order.server_order_id;
+        // PR #74 (V8-P4): exact amounts for whole-order payouts (see
+        // header) — a short release/refund finalises the order
+        // terminal and strands the remainder in escrow forever.
+        // Per-listing payouts carry a line share release.js already
+        // bound, so this layer checks whole-order calls only.
+        if (!listingId) {
+          if (kind === 'release' && Math.abs(amount - lib.round2(Number(order.amount_seller_pi))) > 0.001) {
+            return { outcome: 'failed', reason: 'amount_not_exact' };
+          }
+          if (kind === 'refund' && Math.abs(amount - lib.round2(Number(order.amount_total_pi))) > 0.001) {
+            return { outcome: 'failed', reason: 'amount_not_exact' };
+          }
+        }
+        // PR #74 (V8-P6): the dispute this payout decides. Loaded
+        // FOR UPDATE with the order, so two deciders serialize here.
+        // The decision is derived from the kind + amounts, exactly as
+        // executeAtomicPartial derives its 'partial' decision — and,
+        // like handleDisputeDecide, only the deciding side's amount
+        // is stored (the other stays NULL).
+        if (disputeId) {
+          const drow = await tx.queryOne(
+            'SELECT id, order_id, status, decision, decision_release_pi, decision_refund_pi FROM disputes WHERE id = $1 FOR UPDATE',
+            [disputeId]);
+          if (!drow) return { outcome: 'failed', reason: 'dispute_not_found' };
+          if (String(drow.order_id) !== String(order.id)) return { outcome: 'failed', reason: 'dispute_order_mismatch' };
+          if (drow.status === 'decided') {
+            // Already decided (a previous attempt's finalize, or the
+            // admin's separate dispute-decide call): proceed with the
+            // payout ONLY when the recorded decision is THIS one.
+            const dec = kind === 'release' ? 'release' : 'refund';
+            const relPi = kind === 'release' ? amount : null;
+            const refPi = kind === 'refund' ? amount : null;
+            if (drow.decision !== dec ||
+                Math.abs(Number(drow.decision_release_pi || 0) - (relPi || 0)) > 0.001 ||
+                Math.abs(Number(drow.decision_refund_pi || 0) - (refPi || 0)) > 0.001) {
+              return { outcome: 'failed', reason: 'already_decided' };
+            }
+            claimDispute = null; // decided already: pay only
+          } else if (drow.status !== 'open') {
+            return { outcome: 'failed', reason: 'dispute_not_open' };
+          } else {
+            claimDispute = {
+              id: String(drow.id),
+              decision: kind === 'release' ? 'release' : 'refund',
+              releasePi: kind === 'release' ? amount : null,
+              refundPi: kind === 'refund' ? amount : null,
+            };
+          }
+        }
         // The C2 gate, probed BEFORE money moves: can_transition() is the
         // edge table of transition_order(). The full gate (actor, window,
         // dispute) runs again in the finalize — a race there leaves the
@@ -483,7 +568,7 @@ async function executeDbPayout(opts) {
       return {
         outcome: 'claimed', order: order, payoutId: inserted[0].id, attemptId: attemptId,
         amount: amount, recipientUid: recipientUid, memo: memo, metadata: metadata, idemKey: idemKey,
-        resumePaymentId: resumePaymentId, resumeTxid: resumeTxid,
+        resumePaymentId: resumePaymentId, resumeTxid: resumeTxid, dispute: claimDispute,
       };
     });
   } catch (e) {
@@ -505,7 +590,9 @@ async function executeDbPayout(opts) {
   // to 422). Dispute-decision payouts never reach this branch: their
   // dispute is 'decided' by payout time.
   if (opts.requireNoOpenDispute && claim.order) {
-    if (await hasOpenDispute(claim.order.id)) {
+    // PR #74 (V8-P6): the dispute this payout is deciding is exempt
+    // — the finalize records it; any OTHER open dispute still refuses.
+    if (await hasOpenDispute(claim.order.id, claim.dispute ? claim.dispute.id : null)) {
       await db.withTx(async (tx) => {
         await tx.query(
           "UPDATE payouts SET status = 'failed', idempotency_key = idempotency_key || ':stale-failed:' || id::text WHERE id = $1 AND status = 'processing'",
@@ -589,6 +676,10 @@ async function executeDbPayout(opts) {
     result.dryRun = true;
     result.test = true;
   }
+  if (claim.dispute) {
+    result.disputeId = claim.dispute.id;
+    result.decision = claim.dispute.decision;
+  }
   try {
     await db.withTx(async (tx) => {
       // PR #45 (H3): re-check inside the finalize — a dispute opened
@@ -596,11 +687,13 @@ async function executeDbPayout(opts) {
       // release. Throwing rolls the whole tx back (the payout stays
       // 'processing' with the Pi ids, the existing finalize-failure
       // mode) and the caller gets 'finalize_failed: dispute_open'.
+      // PR #74 (V8-P6): the dispute this payout is deciding is exempt.
       if (opts.requireNoOpenDispute && claim.order) {
-        const openDispute = await tx.queryOne(
-          'SELECT id FROM disputes WHERE order_id = $1 AND status = $2 LIMIT 1',
-          [claim.order.id, 'open']
-        );
+        const fParams = [claim.order.id, 'open'];
+        let fSql = 'SELECT id FROM disputes WHERE order_id = $1 AND status = $2';
+        if (claim.dispute) { fSql += ' AND id <> $3'; fParams.push(claim.dispute.id); }
+        fSql += ' LIMIT 1';
+        const openDispute = await tx.queryOne(fSql, fParams);
         if (openDispute) throw new Error('dispute_open');
       }
       const updated = await tx.query(
@@ -616,6 +709,34 @@ async function executeDbPayout(opts) {
           'UPDATE payouts SET orig_payment_id = $1 WHERE id = $2',
           [paid.paymentId, claim.payoutId]
         );
+      }
+      // PR #74 (V8-P6): record the dispute decision in THIS
+      // transaction — the payout row, the decision, the transition
+      // and the escrow event commit together, so the money can never
+      // move while the dispute row stays 'open' (the V8-P6 hole: the
+      // decision used to be a separate client call AFTER the payout).
+      // A lost race with another decide proceeds only when the
+      // recorded decision is THIS one, else the whole finalize rolls
+      // back — same shape as executeAtomicPartial.
+      if (claim.dispute) {
+        const decided = await tx.queryOne(
+          'UPDATE disputes SET status = $1, decision = $2, decision_release_pi = $3, decision_refund_pi = $4, decided_by_uid = $5, decided_at = now() ' +
+          'WHERE id = $6 AND status = $7 RETURNING decided_at',
+          ['decided', claim.dispute.decision, claim.dispute.releasePi, claim.dispute.refundPi, actorUid, claim.dispute.id, 'open']);
+        if (decided) {
+          await lib.recordAdminAuditTx(tx, {
+            actorUid: actorUid, action: 'dispute_decide', targetType: 'dispute',
+            targetId: String(claim.dispute.id), decision: claim.dispute.decision,
+            detail: { releasePi: claim.dispute.releasePi, refundPi: claim.dispute.refundPi },
+          });
+        } else {
+          const again = await tx.queryOne('SELECT status, decision, decision_release_pi, decision_refund_pi FROM disputes WHERE id = $1', [claim.dispute.id]);
+          if (!(again && again.status === 'decided' && again.decision === claim.dispute.decision &&
+              Math.abs(Number(again.decision_release_pi || 0) - (claim.dispute.releasePi || 0)) <= 0.001 &&
+              Math.abs(Number(again.decision_refund_pi || 0) - (claim.dispute.refundPi || 0)) <= 0.001)) {
+            throw new Error('already_decided');
+          }
+        }
       }
       if (claim.order && opts.toStatus) {
         await db.transitionOrder(tx, {
@@ -1494,9 +1615,17 @@ async function sweepOverdueDisputes(opts) {
 //     a human): the purge only ever deletes Blob objects.
 //   dispute_evidence — its dispute is status 'decided', decided_at NOT
 //     NULL and 30+ days ago, purged_at IS NULL, and storage_ref is a
-//     Blob URL. kind 'text' rows (the text IS the evidence) and legacy
-//     data: URLs are SKIPPED: there is no Blob object to delete and the
-//     row itself is the record.
+//     Blob URL. kind 'text' rows (the text IS the evidence) are
+//     SKIPPED: there is no Blob object to delete and the row itself is
+//     the record.
+//   PR #74 (V8-A2, migration 017): verifications STILL pending 30+
+//     days after submitted_at — their Blob documents are deleted and
+//     the ROW itself is deleted (no decision to preserve; the user can
+//     re-submit). And legacy base64 dispute_evidence (storage_ref a
+//     data: URL) on a decided 30+ day dispute — the bytes live in the
+//     DB, so the ref is wiped to '' (tombstone) and purged_at stamped.
+//     Both counts land in purge_runs (verifications_pending_purged,
+//     evidence_base64_purged) and in the returned out object.
 //   Rows with a final decision but a MISSING decided_at are counted as
 //     skipped and never purged: no clock start, no purge.
 // Runs at most once per UTC day, guarded by purge_runs (migration 016):
@@ -1511,7 +1640,9 @@ async function sweepOverdueDisputes(opts) {
 // is @vercel/blob del() with BLOB_READ_WRITE_TOKEN (same store/token
 // as the verification + dispute uploads). Returns { ran, runDate,
 // verifications: {checked, purged, skipped}, evidence: {checked,
-// purged, skipped}, blobFailures, auditFailures }.
+// purged, skipped}, verificationsPending: {checked, purged, skipped},
+// evidenceBase64: {checked, purged, skipped}, blobFailures,
+// auditFailures }.
 const PURGE_RETENTION_DAYS = 30;
 const PURGE_MAX_ROWS = 20;
 
@@ -1542,21 +1673,31 @@ async function sweepPurgeExpiredEvidence(opts) {
     ran: false, skipped: 0, runDate,
     verifications: { checked: 0, purged: 0, skipped: 0 },
     evidence: { checked: 0, purged: 0, skipped: 0 },
+    // PR #74 (V8-A2): pending verifications + legacy base64 evidence.
+    verificationsPending: { checked: 0, purged: 0, skipped: 0 },
+    evidenceBase64: { checked: 0, purged: 0, skipped: 0 },
     blobFailures: 0, auditFailures: 0,
   };
   if (!lib.dbEnabled()) return Object.assign(out, { skipped: 1, reason: 'db_disabled' });
   // Migration 016 present? Probe the table + both columns; a missing
   // migration is the expected pre-publish state, not an error.
+  // PR #74 (V8-A2): migration 017 adds the two new purge_runs
+  // counters — when it is not applied yet the new sections are
+  // skipped (the legacy sections still run) and the finish UPDATE
+  // omits the new columns.
+  let has017 = false;
   try {
     const probe = await db.query(
       "SELECT (SELECT to_regclass('public.purge_runs') IS NOT NULL) AS has_runs, " +
       "(SELECT count(*)::int FROM information_schema.columns WHERE table_name = 'verifications' AND column_name = 'purged_at') AS has_verif, " +
-      "(SELECT count(*)::int FROM information_schema.columns WHERE table_name = 'dispute_evidence' AND column_name = 'purged_at') AS has_evidence"
+      "(SELECT count(*)::int FROM information_schema.columns WHERE table_name = 'dispute_evidence' AND column_name = 'purged_at') AS has_evidence, " +
+      "(SELECT count(*)::int FROM information_schema.columns WHERE table_name = 'purge_runs' AND column_name IN ('verifications_pending_purged', 'evidence_base64_purged')) AS has_017"
     );
     const p = (probe && probe[0]) || {};
     if (!p.has_runs || Number(p.has_verif) !== 1 || Number(p.has_evidence) !== 1) {
       return Object.assign(out, { skipped: 1, reason: 'migration_pending' });
     }
+    has017 = Number(p.has_017) === 2;
   } catch (_) {
     return Object.assign(out, { skipped: 1, reason: 'db_error' });
   }
@@ -1622,6 +1763,7 @@ async function sweepPurgeExpiredEvidence(opts) {
   }
   let verifRows = [];
   let evRows = [];
+  let pendingRows = [];
   try {
     verifRows = await db.query(
       "SELECT id, user_uid, id_photo_ref, selfie_ref, video_ref, status, decided_at FROM verifications " +
@@ -1636,6 +1778,16 @@ async function sweepPurgeExpiredEvidence(opts) {
       'AND de.purged_at IS NULL ORDER BY d.decided_at ASC LIMIT $1',
       [maxRows]
     );
+    // PR #74 (V8-A2): pending verifications, 30+ days after
+    // submission — fetched only with migration 017 applied.
+    if (has017) {
+      pendingRows = await db.query(
+        "SELECT id, user_uid, id_photo_ref, selfie_ref, video_ref, submitted_at FROM verifications " +
+        "WHERE status = 'pending' AND submitted_at < (now() - interval '" + PURGE_RETENTION_DAYS + " days') " +
+        'AND purged_at IS NULL ORDER BY submitted_at ASC LIMIT $1',
+        [maxRows]
+      );
+    }
   } catch (_) {
     return Object.assign(out, { skipped: 1, reason: 'db_error' });
   }
@@ -1683,9 +1835,82 @@ async function sweepPurgeExpiredEvidence(opts) {
       // the UPDATE lands, so no false "purged" record is ever made.
     }
   }
+  // --- pending verifications (PR #74, V8-A2) --------------------------
+  // A verification that is STILL pending 30 days after submission is
+  // deleted: its Blob documents are deleted first, then the ROW itself
+  // is deleted — there is no decision to preserve, and a doc-less
+  // pending row would sit in the admin queue forever. The user can
+  // re-submit afterwards. A row with a non-Blob ref is skipped for a
+  // human, like the decided rows above. Runs only with migration 017
+  // applied (pendingRows is empty without it).
+  for (const r of pendingRows) {
+    if (Date.now() > deadline - 500) break;
+    out.verificationsPending.checked += 1;
+    const refs = [r.id_photo_ref, r.selfie_ref, r.video_ref].filter((x) => x);
+    if (refs.some((x) => !isBlobHostUrl(x))) {
+      out.verificationsPending.skipped += 1;
+      continue;
+    }
+    let failed = false;
+    for (const ref of refs) {
+      try {
+        await delBlob(ref);
+      } catch (e) {
+        failed = true;
+        out.blobFailures += 1;
+        try { console.error('[purge] blob delete failed for pending verification ' + String(r.id) + ': ' + String((e && e.message) || e)); } catch (_) {}
+        break;
+      }
+    }
+    if (failed) continue; // row stays: the next daily run retries.
+    try {
+      const done = await db.query(
+        'DELETE FROM verifications WHERE id = $1 AND status = $2 AND purged_at IS NULL RETURNING id',
+        [r.id, 'pending']
+      );
+      if (done && done.length) {
+        out.verificationsPending.purged += 1;
+        await audit({
+          actorUid: 'system', action: 'purge_pending_verification', targetType: 'verification',
+          targetId: String(r.id), decision: 'pending_expired',
+          detail: { userUid: String(r.user_uid || ''), refs, submittedAt: iso(r.submitted_at), purgedAt: new Date().toISOString() },
+        });
+      }
+    } catch (_) {
+      // Row-level failure (transient): the Blob objects are already
+      // gone but the row is unmarked — the next daily run retries.
+    }
+  }
   // --- dispute evidence ----------------------------------------------
   for (const r of evRows) {
     if (Date.now() > deadline - 500) break;
+    if (has017 && typeof r.storage_ref === 'string' && r.storage_ref.indexOf('data:') === 0) {
+      // PR #74 (V8-A2): legacy base64 evidence — the bytes live IN
+      // the DB, so there is no Blob object to delete. Wipe the ref
+      // (a tombstone: the row stays as the record that evidence was
+      // submitted) and stamp purged_at, like the Blob rows. The bytes
+      // themselves are never written to the audit log. 'text' rows
+      // never reach here: their storage_ref is prose, not data:.
+      out.evidenceBase64.checked += 1;
+      try {
+        const done = await db.query(
+          "UPDATE dispute_evidence SET storage_ref = '', purged_at = now() WHERE id = $1 AND purged_at IS NULL RETURNING id",
+          [r.id]
+        );
+        if (done && done.length) {
+          out.evidenceBase64.purged += 1;
+          await audit({
+            actorUid: 'system', action: 'purge_dispute_evidence_base64', targetType: 'dispute_evidence',
+            targetId: String(r.id), decision: null,
+            detail: { disputeId: String(r.dispute_id || ''), kind: String(r.kind || ''), decidedAt: iso(r.decided_at), purgedAt: new Date().toISOString() },
+          });
+        }
+      } catch (_) {
+        // Row already purged by a concurrent run, or a transient
+        // error: the purged_at guard makes a retry safe.
+      }
+      continue;
+    }
     out.evidence.checked += 1;
     if (r.kind === 'text' || !isBlobHostUrl(r.storage_ref)) {
       // 'text' evidence lives in the row itself; legacy data: URLs
@@ -1720,13 +1945,21 @@ async function sweepPurgeExpiredEvidence(opts) {
   }
   // Finish the run row (best-effort: a failed finish leaves
   // finished_at NULL and the next run resumes idempotently).
+  // PR #74 (V8-A2): the two new counters are written only when
+  // migration 017 applied — without it the columns do not exist.
   try {
+    const finishSets = ['finished_at = now()', 'verifications_checked = $2', 'verifications_purged = $3',
+      'verifications_skipped = $4', 'evidence_checked = $5', 'evidence_purged = $6', 'evidence_skipped = $7',
+      'blob_failures = $8'];
+    const finishParams = [runId, out.verifications.checked, out.verifications.purged, out.verifications.skipped,
+      out.evidence.checked, out.evidence.purged, out.evidence.skipped, out.blobFailures];
+    if (has017) {
+      finishSets.push('verifications_pending_purged = $9', 'evidence_base64_purged = $10');
+      finishParams.push(out.verificationsPending.purged, out.evidenceBase64.purged);
+    }
     await db.query(
-      'UPDATE purge_runs SET finished_at = now(), verifications_checked = $2, verifications_purged = $3, ' +
-      'verifications_skipped = $4, evidence_checked = $5, evidence_purged = $6, evidence_skipped = $7, ' +
-      'blob_failures = $8 WHERE id = $1',
-      [runId, out.verifications.checked, out.verifications.purged, out.verifications.skipped,
-       out.evidence.checked, out.evidence.purged, out.evidence.skipped, out.blobFailures]
+      'UPDATE purge_runs SET ' + finishSets.join(', ') + ' WHERE id = $1',
+      finishParams
     );
   } catch (e) {
     out.error = 'finish_failed: ' + String((e && e.message) || e);

@@ -16,7 +16,9 @@ function ok(cond, label, extra) {
 
 // The CSP, byte-identical to build_fix_f5.py — meta tag and vercel.json
 // must both carry exactly this string.
-const CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' https://sdk.minepi.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https://*.public.blob.vercel-storage.com; media-src 'self' data: blob: https://*.public.blob.vercel-storage.com; connect-src 'self' https://*.minepi.com https://socialchain.app https://*.socialchain.app https://api.bigdatacloud.net https://jiro-site-eta.vercel.app https://validation-key-sandy.vercel.app https://vercel.com; frame-src https://*.minepi.com; object-src 'none'; base-uri 'self'; form-action 'self'";
+// PR #74 (H-03): the private Blob host joins img-src/media-src —
+// authenticated admin reads of private verification/dispute media.
+const CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' https://sdk.minepi.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https://*.public.blob.vercel-storage.com https://*.private.blob.vercel-storage.com; media-src 'self' data: blob: https://*.public.blob.vercel-storage.com https://*.private.blob.vercel-storage.com; connect-src 'self' https://*.minepi.com https://socialchain.app https://*.socialchain.app https://api.bigdatacloud.net https://jiro-site-eta.vercel.app https://validation-key-sandy.vercel.app https://vercel.com; frame-src https://*.minepi.com; object-src 'none'; base-uri 'self'; form-action 'self'";
 
 function freshLib() {
   delete require.cache[require.resolve(LIB_PATH)];
@@ -136,7 +138,7 @@ const hdr = vercel.headers[0].headers;
 ok(hdr.length === 1 && hdr[0].key === 'Content-Security-Policy' && hdr[0].value === CSP, 'CSP: vercel.json header value is exactly the current policy (PR #61: header == meta)');
 ok(CSP.indexOf("'unsafe-inline'") >= 0 && (CSP.match(/'unsafe-inline'/g) || []).length === 2, 'CSP: unsafe-inline in script-src and style-src only');
 ok(CSP.indexOf("'unsafe-eval'") === -1, 'CSP: no unsafe-eval (page has no eval/new Function)');
-for (const tok of ['https://sdk.minepi.com', 'https://fonts.googleapis.com', 'https://fonts.gstatic.com', 'https://api.bigdatacloud.net', 'https://*.minepi.com', 'https://socialchain.app', 'https://*.public.blob.vercel-storage.com', 'https://vercel.com', 'data:', 'blob:']) {
+for (const tok of ['https://sdk.minepi.com', 'https://fonts.googleapis.com', 'https://fonts.gstatic.com', 'https://api.bigdatacloud.net', 'https://*.minepi.com', 'https://socialchain.app', 'https://*.public.blob.vercel-storage.com', 'https://*.private.blob.vercel-storage.com', 'https://vercel.com', 'data:', 'blob:']) {
   ok(CSP.indexOf(tok) >= 0, 'CSP: policy covers ' + tok);
 }
 // Every external resource the page actually loads is covered by the policy.

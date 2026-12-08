@@ -119,9 +119,9 @@ async function runSourceSection() {
 
   await test('(a4) index.html is the PR #70 build (atomic partial client call, +5 B)', async () => {
     const buf = fs.readFileSync(path.join(SITE, 'index.html'));
-    eq(buf.length, 1479154, 'index.html size is the PR #70 build (1,479,149 + 5)');
+    eq(buf.length, 1479794, 'index.html size is the PR #74 build (1,479,154 + 640)');
     eq(crypto.createHash('sha256').update(buf).digest('hex'),
-      '77b630019e21ca506a993e061d8771c23d3abf5c14d3e9d9805b6318d15bd818',
+      '0ee8a8c0307011b62dde09fed1d8774042e2d7a3edd3a337f064d876dae81acd',
       'index.html sha256 is the PR #70 build');
   });
 
