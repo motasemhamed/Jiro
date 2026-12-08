@@ -58,21 +58,9 @@ const STRANGER68 = 'c68b0000-0000-4000-8000-000000000004';
 const APIKEY = 'test-api-key-68';
 const BLOB_HOST = 'https://jiro-test.blob.vercel-storage.com';
 
-let passed = 0, failed = 0, skipped = 0;
-const failures = [];
-function ok(c, msg) { if (c) { passed++; } else { failed++; failures.push(msg); console.log('FAIL  ' + msg); } }
-function eq(a, b, msg) { ok(a === b, msg + ' (got ' + JSON.stringify(a) + ', want ' + JSON.stringify(b) + ')'); }
-function assert(c, msg) { ok(!!c, msg); }
-async function test(name, fn) {
-  try { await fn(); console.log('PASS  ' + name); }
-  catch (e) { failed++; failures.push(name + ': ' + (e && e.message)); console.log('FAIL  ' + name + ': ' + (e && e.message)); }
-}
-function section(name) { console.log('\n--- ' + name + ' ---'); }
-function summary() {
-  console.log('\nPR68: ' + passed + ' passed, ' + failed + ' failed, ' + skipped + ' skipped');
-  if (failures.length) { console.log('Failures:'); failures.forEach((f) => console.log('  - ' + f)); }
-  process.exit(failed ? 1 : 0);
-}
+const harness = require('./test/_harness.js');
+const rep = harness.createReporterB('PR68');
+const { ok, test, eq, assert, section, summary } = rep;
 
 // ---------------------------------------------------------------------------
 // Section A — source (no DB)
@@ -156,20 +144,8 @@ async function runSourceSection() {
 // ---------------------------------------------------------------------------
 async function runApiSection() {
   section('B — API (Postgres)');
-  const TEST_URL = process.env.TEST_DATABASE_URL;
-  if (!TEST_URL) { console.log('SKIP  API section: TEST_DATABASE_URL is not set (see header).'); skipped++; return; }
-  if (TEST_URL.indexOf('neon.tech') === -1 && !process.env.TEST_ALLOW_NON_NEON) {
-    console.log('SKIP  API section: TEST_DATABASE_URL is not a Neon URL and TEST_ALLOW_NON_NEON is not set.'); skipped++; return;
-  }
-  let pg;
-  try { pg = require('pg'); }
-  catch (e) {
-    try { pg = require(path.join(__dirname, 'harness-deps', 'node_modules', 'pg')); }
-    catch (e2) { console.log('SKIP  API section: pg module not found (npm install pg).'); skipped++; return; }
-  }
-  const { Pool } = pg;
-  const pool = new Pool({ connectionString: TEST_URL });
-  process.env.DATABASE_URL = TEST_URL;
+  const pool = await harness.openTestPool(rep.state, __dirname, 'API section');
+  if (!pool) return;
   process.env.PI_API_KEY = process.env.PI_API_KEY || APIKEY;
   process.env.APP_WALLET_SEED = process.env.APP_WALLET_SEED || ('S' + 'A'.repeat(55));
   process.env.AI_API_KEY = process.env.AI_API_KEY || 'test-ai-key-68';
@@ -181,36 +157,13 @@ async function runApiSection() {
   await pool.query(fs.readFileSync(MIGRATION_016, 'utf-8'));
 
   const realDb = require(path.join(SITE, 'api', 'payments', '_db.js'));
-  const fakeDb = {
-    query: async (text, params) => (await pool.query(text, params || [])).rows,
-    queryOne: async (text, params) => {
-      const r = await pool.query(text, params || []);
-      return r.rows.length ? r.rows[0] : null;
-    },
-    withTx: async (fn) => {
-      const client = await pool.connect();
-      const tx = {
-        query: async (text, params) => (await client.query(text, params || [])).rows,
-        queryOne: async (text, params) => {
-          const r = await client.query(text, params || []);
-          return r.rows.length ? r.rows[0] : null;
-        },
-      };
-      try { await client.query('BEGIN'); const out = await fn(tx); await client.query('COMMIT'); return out; }
-      catch (e) { try { await client.query('ROLLBACK'); } catch (_) {} throw e; }
-      finally { client.release(); }
-    },
-    transitionOrder: (dbArg, opts) => realDb.transitionOrder(dbArg, opts),
-    transitionCode: realDb.transitionCode,
-    canTransition: (dbArg, from, to) => realDb.canTransition(dbArg, from, to),
-    network: () => realDb.network(),
+  const fakeDb = harness.createFakeDb(pool, realDb, {
     sellerTotalSalesDb: async (sellerUid) => {
       const r = await pool.query('SELECT seller_total_sales($1, $2) AS total', [sellerUid, realDb.network()]);
       return Number((r.rows[0] && r.rows[0].total) || 0);
     },
-  };
-  const dbPath = require.resolve(path.join(SITE, 'api', 'payments', '_db.js'));
-  require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: fakeDb };
+  });
+  harness.installFakeDb(SITE, fakeDb);
   process.env.ADMIN_PI_UIDS = ADMIN68;
   const lib = require(path.join(SITE, 'api', 'payments', '_lib.js'));
   const releaseDb = require(path.join(SITE, 'api', 'payments', '_release.js'));
