@@ -169,6 +169,9 @@ async function runApiSection() {
   process.env.APP_WALLET_SEED = process.env.APP_WALLET_SEED || ('S' + 'A'.repeat(55));
   process.env.AI_API_KEY = process.env.AI_API_KEY || 'test-ai-key-65';
   process.env.CRON_SECRET = process.env.CRON_SECRET || 'test-cron-secret-65';
+  // PR #73 (V8-P3): APP_NETWORK is required — no silent testnet default.
+  // Pin it explicitly; (b1) flips it and restores it.
+  process.env.APP_NETWORK = 'testnet';
 
   // Same order as PR #59: 012 first (the gate must already exempt demo
   // rows before any demo media is deleted), cleanAll, then 013 re-seeds.
@@ -354,16 +357,19 @@ async function runApiSection() {
     await seedUsers();
     await seedReal();
 
-    await test('(b1) demoPurchasesAllowed() truth table: unset/testnet true, mainnet false, bogus false (no throw)', async () => {
+    await test('(b1) demoPurchasesAllowed() truth table: unset false (PR #73), testnet true, mainnet false, bogus false (no throw)', async () => {
       delete process.env.APP_NETWORK;
-      eq(lib.demoPurchasesAllowed(), true, 'unset APP_NETWORK defaults to testnet -> allowed');
+      eq(lib.demoPurchasesAllowed(), false, 'unset APP_NETWORK fails CLOSED (PR #73: no silent testnet default)');
       await withNetwork('testnet', async () => { eq(lib.demoPurchasesAllowed(), true, 'testnet -> allowed'); });
       await withNetwork('mainnet', async () => { eq(lib.demoPurchasesAllowed(), false, 'mainnet -> NOT allowed'); });
       let threw = null;
       try { await withNetwork('bogus', async () => { eq(lib.demoPurchasesAllowed(), false, 'bogus APP_NETWORK fails CLOSED to false'); }); }
       catch (e) { threw = e; }
       eq(threw, null, 'a bogus APP_NETWORK must not throw out of demoPurchasesAllowed');
-      eq(process.env.APP_NETWORK, undefined, 'APP_NETWORK is unset again after the flips');
+      // (b1) deleted the var at its start; restore the suite's explicit
+      // testnet pin so the tests after it can call db.network().
+      process.env.APP_NETWORK = 'testnet';
+      eq(process.env.APP_NETWORK, 'testnet', 'APP_NETWORK is testnet again after the flips');
     });
 
     await test('(b2) TESTNET dbCreateOrderRecord for a demo listing CREATES the escrow order (no throw)', async () => {

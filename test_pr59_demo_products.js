@@ -249,6 +249,9 @@ async function runApiSection() {
   process.env.APP_WALLET_SEED = process.env.APP_WALLET_SEED || ('S' + 'A'.repeat(55));
   process.env.AI_API_KEY = process.env.AI_API_KEY || 'test-ai-key-59';
   process.env.CRON_SECRET = process.env.CRON_SECRET || 'test-cron-secret-59';
+  // PR #73 (V8-P3): APP_NETWORK is required — no silent testnet default.
+  // Pin it explicitly; withNetwork() flips it and restores it.
+  process.env.APP_NETWORK = 'testnet';
 
   // The suite applies migrations 012 + 013 itself (idempotent).
   // 012 FIRST, before cleanAll: deleting a demo row's media row
@@ -419,7 +422,7 @@ async function runApiSection() {
   // PR #65: the demo refusal is Mainnet-only now. _db.network() reads
   // APP_NETWORK on every call, so flipping the env flips the gate.
   // The (b4)/(b5)/(b6) refusal tests run under mainnet; everything
-  // else in this suite runs under the default (testnet).
+  // else in this suite runs under the explicit testnet pin (PR #73).
   async function withNetwork(net, fn) {
     const prev = process.env.APP_NETWORK;
     process.env.APP_NETWORK = net;
