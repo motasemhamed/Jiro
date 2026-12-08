@@ -24,9 +24,10 @@
 // - A2U: recipient uids must be full 36-char UUIDs (see release.js).
 // F2 (reviewer report 2026-11-27, #2): release.js now wires confirm-receipt,
 // the 5-day auto-release sweep and dispute decisions to real A2U payouts
-// (kind "release" / "refund" / "partial_*"); a partial_buyer payout with no
+// (kind "release" / "refund" / "partial"); a refund payout with no
 // caller uid takes its recipient from Pi's own record of the original
-// payment, exactly like a refund.
+// payment. (PR #72: the legacy partial_seller / partial_buyer kinds
+// are removed; the atomic 'partial' resolves both recipients server-side.)
 // F3:
 // - #13: CORS — applyCors() (origins below) answers OPTIONS preflights.
 // - #12: per-seller total sales (recordSellerSale) backstop for the 200 Pi
@@ -2122,9 +2123,13 @@ async function recordAdminAudit(fields) {
 // table (kind = 'a2u', status = 'completed') — both A2U paths record
 // there (release.js via executeDbPayout; a2u.js stepped complete via
 // its own insert), so the sum covers every A2U payout on the DB path.
-// Without a DB there is no ledger and the cap cannot be enforced
-// (a2uDailyTotal returns null); the KV-only path is a degraded local
-// mode and the unenforced state is reported, never hidden.
+// PR #72 (V8-P2): without a DB there is no ledger and the cap cannot
+// be enforced (a2uDailyTotal returns null) — the check now FAILS CLOSED
+// (throws) instead of returning unenforced:true. Both callers
+// (release.js, a2u.js) turn the throw into 500 a2u_cap_check_failed,
+// so an A2U payout can never move on a deployment whose ledger is
+// unreachable. The KV-only path is a degraded local mode and must not
+// pay A2U money without the cap.
 const A2U_DAILY_CAP_PI = 10;
 async function a2uDailyTotal() {
   if (!dbEnabled()) return null;
@@ -2135,7 +2140,8 @@ async function a2uDailyTotal() {
 }
 async function checkA2UDailyCap(amount) {
   const total = await a2uDailyTotal();
-  if (total === null) return { ok: true, total: null, cap: A2U_DAILY_CAP_PI, unenforced: true };
+  // PR #72 (V8-P2): fail closed — no ledger, no payout.
+  if (total === null) throw new Error('a2u_daily_cap_unenforced: no database ledger');
   const projected = total + Number(amount || 0);
   if (projected > A2U_DAILY_CAP_PI + 0.001) return { ok: false, total, cap: A2U_DAILY_CAP_PI };
   return { ok: true, total, cap: A2U_DAILY_CAP_PI };

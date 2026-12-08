@@ -292,11 +292,14 @@ async function backendTests() {
   // Cart split: each seller's share is their own subtotal only.
   fakePiPayments['orig-b1e'] = payDto('orig-b1e', BUYER_UID, 205.2, { approved: true, verified: true, completed: true, txid: 'tx-b1e' });
   await seedOrderRecord('orig-b1e', BUYER_UID, { items: [{ id: 201, sellerUid: SELLER_UID, displayPrice: 102 }, { id: 202, sellerUid: OTHER_UID, displayPrice: 102 }] }, 205.2, 'srv-b1e');
+  // PR #72 (V8-P1): the legacy partial_seller kind is REMOVED — the
+  // seller-share binding below is now exercised through kind 'release'
+  // (same 422 / 200 assertions: the share cap is identical for a release).
   res = fakeRes();
-  await relH(req('tok-buyer', { kind: 'partial_seller', orderId: '1', serverOrderId: 'srv-b1e', listingId: 201, amount: 99, memo: 'Jiro partial: A', origPaymentId: 'orig-b1e' }), res);
+  await relH(req('tok-buyer', { kind: 'release', orderId: '1', serverOrderId: 'srv-b1e', listingId: 201, amount: 99, memo: 'Jiro release: A', origPaymentId: 'orig-b1e' }), res);
   ok(res.code === 422 && res.body && res.body.error === 'amount_exceeds_seller_share', 'B1: cart seller A cannot take 99 from a 102 subtotal (share 98)', { code: res.code, body: res.body });
   res = fakeRes();
-  await relH(req('tok-buyer', { kind: 'partial_seller', orderId: '1', serverOrderId: 'srv-b1e', listingId: 201, amount: 98, memo: 'Jiro partial: A', origPaymentId: 'orig-b1e' }), res);
+  await relH(req('tok-buyer', { kind: 'release', orderId: '1', serverOrderId: 'srv-b1e', listingId: 201, amount: 98, memo: 'Jiro release: A', origPaymentId: 'orig-b1e' }), res);
   ok(res.code === 200, 'B1: cart seller A taking exactly 98 succeeds', { code: res.code, body: res.body });
 
   // ---------- B2 (P1): same-owner re-sign updates the registry price ----------
@@ -331,31 +334,45 @@ async function backendTests() {
   ok(v.ok === false && v.code === 'boost_not_owned', 'B3: a demo id (1-42) can never be boosted', v);
 
   // ---------- B4 (C5): A2U attemptId ----------
+  // PR #72 (V8-P2): without a DB the daily cap fails closed, so a FRESH
+  // stepped create is refused with 500 in this KV-mode file — no payment
+  // is created and no registry entry is written. The replay mechanics
+  // below are still covered by seeding the registry entry directly
+  // (create checks the entry BEFORE the cap, as before).
   const A1 = 'aaaaaaaa-1111-4111-8111-111111111111';
   const A2 = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const beforeB4 = FakePi.created.length;
   res = fakeRes();
   await a2uH(req('tok-admin', { step: 'create', amount: 1, uid: ATTACKER_UID, memo: MEMO, attemptId: A1 }), res);
-  ok(res.code === 200 && res.body && res.body.paymentId, 'B4: create with attemptId A1 creates a payment', { code: res.code, body: res.body });
-  const pidA1 = res.body.paymentId;
+  ok(res.code === 500 && res.body && res.body.error === 'a2u_cap_check_failed', 'B4: fresh create fails closed without a DB (PR #72)', { code: res.code, body: res.body });
+  ok(FakePi.created.length === beforeB4, 'B4: no payment created on the fail-closed path', FakePi.created.length - beforeB4);
+  const entryFresh = await lib.getReleaseEntry('a2u:' + ATTACKER_UID + ':1:' + MEMO + ':' + A1);
+  ok(!entryFresh, 'B4: no registry entry written for a refused create', entryFresh);
+  // Seed the entry directly: the create branch replays it (cap not reached).
+  await lib.setReleaseEntry('a2u:' + ATTACKER_UID + ':1:' + MEMO + ':' + A1, { state: 'created', paymentId: 'pay-b4-seeded' });
   const entryA1 = await lib.getReleaseEntry('a2u:' + ATTACKER_UID + ':1:' + MEMO + ':' + A1);
-  ok(entryA1 && entryA1.paymentId === pidA1, 'B4: the idempotency key includes the attemptId', entryA1);
+  ok(entryA1 && entryA1.paymentId === 'pay-b4-seeded', 'B4: the idempotency key includes the attemptId', entryA1);
   res = fakeRes();
   await a2uH(req('tok-admin', { step: 'create', amount: 1, uid: ATTACKER_UID, memo: MEMO, attemptId: A1 }), res);
-  ok(res.code === 200 && res.body && res.body.paymentId === pidA1, 'B4: retry with the SAME attemptId replays (no second payment)', { code: res.code, body: res.body });
+  ok(res.code === 200 && res.body && res.body.paymentId === 'pay-b4-seeded', 'B4: retry with the SAME attemptId replays (no second payment)', { code: res.code, body: res.body });
+  ok(FakePi.created.length === beforeB4, 'B4: the replay created no second payment', FakePi.created.length - beforeB4);
   res = fakeRes();
   await a2uH(req('tok-admin', { step: 'create', amount: 1, uid: ATTACKER_UID, memo: MEMO, attemptId: A2 }), res);
-  ok(res.code === 200 && res.body && res.body.paymentId && res.body.paymentId !== pidA1, 'B4: a second press (NEW attemptId) pays again', { code: res.code, body: res.body });
+  ok(res.code === 500 && res.body && res.body.error === 'a2u_cap_check_failed', 'B4: a second press (NEW attemptId) fails closed without a DB', { code: res.code, body: res.body });
   res = fakeRes();
   await a2uH(req('tok-admin', { step: 'create', amount: 1, uid: ATTACKER_UID, memo: MEMO, attemptId: 'not-a-uuid' }), res);
-  ok(res.code === 200 && res.body && res.body.paymentId, 'B4: a non-UUID attemptId falls back to the legacy key', { code: res.code, body: res.body });
-  // Legacy release.js a2u branch: two attemptIds -> two payments.
+  ok(res.code === 500 && res.body && res.body.error === 'a2u_cap_check_failed', 'B4: a non-UUID attemptId fails closed without a DB', { code: res.code, body: res.body });
+  // Legacy release.js a2u branch: without a DB the daily cap fails
+  // closed (PR #72, V8-P2) — both attemptIds are refused with 500 and
+  // no payment is created. (The stepped a2u.js path above is unaffected.)
   const beforeA2u = FakePi.created.length;
   res = fakeRes();
   await relH(req('tok-admin', { kind: 'a2u', amount: 1, uid: OTHER_UID, memo: MEMO, attemptId: A1 }), res);
-  ok(res.code === 200, 'B4: legacy a2u branch accepts attemptId', { code: res.code, body: res.body });
+  ok(res.code === 500 && res.body && res.body.error === 'a2u_cap_check_failed', 'B4: legacy a2u branch fails closed without a DB (attemptId A1)', { code: res.code, body: res.body });
   res = fakeRes();
   await relH(req('tok-admin', { kind: 'a2u', amount: 1, uid: OTHER_UID, memo: MEMO, attemptId: A2 }), res);
-  ok(res.code === 200 && FakePi.created.length === beforeA2u + 2, 'B4: legacy a2u branch pays twice for two attemptIds', { created: FakePi.created.length - beforeA2u });
+  ok(res.code === 500 && res.body && res.body.error === 'a2u_cap_check_failed', 'B4: legacy a2u branch fails closed without a DB (attemptId A2)', { code: res.code, body: res.body });
+  ok(FakePi.created.length === beforeA2u, 'B4: no Pi payment created on the fail-closed path', FakePi.created.length - beforeA2u);
 
   // ---------- B5 (C6): fetch timeouts ----------
   let timedOut = null;
@@ -383,7 +400,10 @@ async function backendTests() {
   ok(res.code === 400 && res.body && res.body.error === 'bad_payout_amount', 'B6: stepped A2U of 1001 Pi -> 400', { code: res.code, body: res.body });
   res = fakeRes();
   await a2uH(req('tok-admin', { step: 'create', amount: 1000, uid: ATTACKER_UID, memo: MEMO }), res);
-  ok(res.code === 200, 'B6: stepped A2U of exactly 1000 Pi is allowed', { code: res.code, body: res.body });
+  // PR #72 (V8-P2): the amount bound still holds (1001 -> 400 above), but
+  // a 1000-Pi create can no longer pay without a DB — the daily cap fails
+  // closed before any payment is created.
+  ok(res.code === 500 && res.body && res.body.error === 'a2u_cap_check_failed', 'B6: stepped A2U of exactly 1000 Pi fails closed without a DB', { code: res.code, body: res.body });
   res = fakeRes();
   await relH(req('tok-admin', { kind: 'a2u', amount: 1001, uid: ATTACKER_UID, memo: MEMO }), res);
   ok(res.code === 400 && res.body && res.body.error === 'bad_payout_amount', 'B6: legacy A2U of 1001 Pi -> 400', { code: res.code, body: res.body });
@@ -542,9 +562,11 @@ async function backendTests2() {
   ok(lib.extractTxid(eData) === 'tx-data-3', 'B14: txid extracted from e.response.data');
   ok(lib.extractTxid(new Error('nothing here')) === null, 'B14: no txid anywhere -> null');
   // End-to-end: a submit that fails with "already has a linked txid" recovers the txid.
-  res = fakeRes();
-  await a2uH(req('tok-admin', { step: 'create', amount: 1, uid: OTHER_UID, memo: MEMO, attemptId: 'dddddddd-4444-4444-8444-444444444444' }), res);
-  const pid14 = res.body.paymentId;
+  // PR #72 (V8-P2): the create step can no longer seed the payment in this
+  // KV-mode file (it fails closed without a DB), so the registry entry is
+  // seeded directly — the submit path under test is unchanged.
+  await lib.setReleaseEntry('a2u:' + OTHER_UID + ':1:' + MEMO + ':' + 'dddddddd-4444-4444-8444-444444444444', { state: 'created', paymentId: 'pay-b14-seeded' });
+  const pid14 = 'pay-b14-seeded';
   FakePi.failSubmit = new Error('payment already has a linked txid {"txid":"tx-linked-9"}');
   res = fakeRes();
   await a2uH(req('tok-admin', { step: 'submit', paymentId: pid14, memo: MEMO, uid: OTHER_UID, amount: 1, attemptId: 'dddddddd-4444-4444-8444-444444444444' }), res);

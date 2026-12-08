@@ -3,7 +3,8 @@
 //
 // The ONE routine that moves escrow money on the DB path. Used by:
 //   - api/payments/release.js — every payout kind (release / refund /
-//     partial_seller / partial_buyer / insurance / a2u).
+//     partial / insurance / a2u). The legacy single-leg partial kinds
+//     (partial_seller / partial_buyer) are refused, PR #72 (V8-P1).
 //   - api/cron/auto-release.js — the 5-day sweep (via releaseOrderFromDb).
 // It never touches KV: the payouts row IS the release registry and
 // transition_order() IS the state gate (C2). The F10 KV gate in release.js
@@ -243,8 +244,10 @@ async function payViaPi(spec) {
 // --- the shared payout ---------------------------------------------------------
 // executeDbPayout(opts):
 //   orderId | serverOrderId — the order (one of them; ignored for kind a2u)
-//   kind — 'release' | 'refund' | 'partial_seller' | 'partial_buyer' |
-//     'insurance' | 'a2u'
+//   kind — 'release' | 'refund' | 'insurance' | 'a2u'
+//     ('partial' is routed to executeAtomicPartial by release.js; the
+//     legacy 'partial_seller' / 'partial_buyer' kinds are refused
+//     outright, PR #72 — they paid one leg and finalised the order.)
 //   amount — Pi to move (null for a release: the whole seller share)
 //   recipientUid — who gets it (null for a release: the order's seller)
 //   memo — the Pi memo (null for a release: 'Jiro escrow release <server id>')
@@ -281,7 +284,21 @@ async function hasOpenDispute(orderId) {
 
 async function executeDbPayout(opts) {
   const kind = opts.kind;
+  // PR #72 (V8-P1): the legacy single-leg partial kinds are refused
+  // here as well as in release.js — no caller may pay one leg of a
+  // dispute settlement and finalise the order (the H-02 trap). The
+  // atomic settlement is executeAtomicPartial (kind 'partial'); its
+  // per-leg payout rows are written directly, never via this routine.
+  if (kind === 'partial_seller' || kind === 'partial_buyer') {
+    return { outcome: 'failed', reason: 'bad_payout_request' };
+  }
   const network = db.network();
+  // PR #72 (V8-P2): the legacy kind:"a2u" path pays Test-Pi only —
+  // the same fail-closed gate as a2u.js, re-checked here so no caller
+  // can reach the Pi payment off-testnet.
+  if (kind === 'a2u' && network !== 'testnet') {
+    return { outcome: 'skipped', reason: 'wrong_network' };
+  }
   const attemptId = opts.attemptId || crypto.randomUUID();
   const payFn = opts.pay || payViaPi;
   const actorUid = opts.actorUid || 'system';
