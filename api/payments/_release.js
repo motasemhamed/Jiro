@@ -658,6 +658,416 @@ async function executeDbPayout(opts) {
   return { outcome: 'released', paymentId: paid.paymentId, txid: paid.txid, result: result };
 }
 
+// --- the atomic partial settlement (PR #70, v7 H-2, P0) ----------------------
+// executeAtomicPartial(opts) — ONE call settles a dispute partially:
+//   both legs (buyer refund + seller share) are computed on the server,
+//   claimed in ONE transaction, paid, and finalised in ONE transaction
+//   (both payout rows -> 'completed' + ONE dispute_open ->
+//   resolved_partial transition + the dispute decision + audit + escrow
+//   events). The H-2 trap this closes: the old client flow called
+//   partial_buyer and partial_seller as TWO release calls, and the first
+//   leg's finalize already moved the order to terminal resolved_partial —
+//   a failed second leg then left the seller's share in escrow with no
+//   exit (resolved_partial -> resolved_partial is not an edge). Here the
+//   order moves ONLY in the finalize, after BOTH legs paid: a failed leg
+//   leaves the order dispute_open and the dispute open, so the admin
+//   retries the SAME call and the resume logic pays the missing leg
+//   (the paid leg's Pi ids are recorded on its row and resolved via Pi,
+//   never paid twice).
+//
+// opts:
+//   orderId | serverOrderId — the order (one of them)
+//   refundPi — the buyer's refund, in list-price Pi (0 < refundPi <=
+//     seller list price). The seller leg is computed server-side:
+//     sellerLeg = round2(amount_seller_pi - refundPi * 0.98), i.e.
+//     (listPrice - refundPi) * 0.98 — the seller's share after the 2%
+//     commission. A zero seller leg (refundPi == list price) is skipped:
+//     no seller payout row, the decision still records releasePi 0.
+//   disputeId — the disputes row to decide in the finalize tx (optional:
+//     when absent, the open dispute for the order is found and decided;
+//     a dispute already decided with THESE amounts is resumed, not
+//     re-decided).
+//   listingId, attemptId, memo — as executeDbPayout.
+//   actorUid / actorRole — admin (dispute_open -> resolved_partial is
+//     arbitrator-or-admin only).
+//   pay — optional pay stub: (paySpec) => { paymentId, txid } (tests).
+// Outcomes: the executeDbPayout vocabulary, plus
+//   'dispute_not_found' / 'dispute_not_open' / 'already_decided' /
+//   'dispute_order_mismatch' / 'bad_dispute_id' (failed).
+// A full replay (both legs completed) returns { outcome: 'released',
+// result } with result.replayed = true — never a second payment.
+function atomicResult(o) {
+  const buyer = o.buyerPaid ? { paymentId: o.buyerPaid.paymentId, txid: o.buyerPaid.txid, amount: o.buyerLeg, uid: o.order.buyer_uid } : null;
+  const seller = o.sellerPaid ? { paymentId: o.sellerPaid.paymentId, txid: o.sellerPaid.txid, amount: o.sellerLeg, uid: o.order.seller_uid } : null;
+  const result = {
+    kind: 'partial',
+    orderId: String(o.order.id),
+    serverOrderId: o.order.server_order_id,
+    buyer: buyer,
+    seller: seller,
+    releasePi: o.sellerLeg,
+    refundPi: o.buyerLeg,
+    disputeId: o.disputeId || null,
+    attemptId: o.attemptId || null,
+  };
+  if (o.isTest) { result.dryRun = true; result.test = true; }
+  if (o.replayed) result.replayed = true;
+  return result;
+}
+
+async function executeAtomicPartial(opts) {
+  const network = db.network();
+  const attemptId = opts.attemptId || crypto.randomUUID();
+  const payFn = opts.pay || payViaPi;
+  const actorUid = opts.actorUid || 'system';
+  const actorRole = opts.actorRole || 'system';
+  const listingId = opts.listingId ? String(opts.listingId) : null;
+  const disputeId = opts.disputeId ? String(opts.disputeId).trim() : null;
+  if (disputeId && !lib.isValidPiUid(disputeId)) {
+    return { outcome: 'failed', reason: 'bad_dispute_id' };
+  }
+  const refundPi = (opts.refundPi != null) ? lib.round2(Number(opts.refundPi)) : NaN;
+
+  const legs = [
+    { kind: 'partial_buyer', role: 'buyer' },
+    { kind: 'partial_seller', role: 'seller' },
+  ];
+
+  // Step 1 — claim (ONE transaction, order row locked FOR UPDATE).
+  let claim;
+  try {
+    claim = await db.withTx(async (tx) => {
+      let order = null;
+      if (opts.serverOrderId) {
+        order = await tx.queryOne('SELECT * FROM orders WHERE server_order_id = $1 FOR UPDATE', [opts.serverOrderId]);
+      } else if (opts.orderId) {
+        order = await tx.queryOne('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [opts.orderId]);
+      }
+      if (!order) return { outcome: 'failed', reason: 'order_not_found' };
+      if (order.network !== network) {
+        return { outcome: 'skipped', reason: 'wrong_network', status: order.status };
+      }
+      // Amounts, computed on the server from the order row (never from
+      // the client): the seller's list price is the stored seller share
+      // grossed back up (amount_seller_pi is listPrice * 0.98).
+      const sellerShare = lib.round2(Number(order.amount_seller_pi));
+      const sellerPrice = lib.round2(sellerShare / 0.98);
+      if (!Number.isFinite(refundPi) || !(refundPi > 0) || refundPi > sellerPrice + 0.001) {
+        return { outcome: 'failed', reason: 'bad_payout_request' };
+      }
+      const buyerLeg = refundPi;
+      let sellerLeg = lib.round2(sellerShare - buyerLeg * 0.98);
+      if (sellerLeg < 0) sellerLeg = 0; // rounding dust at refundPi == sellerPrice
+      const buyerUid = order.buyer_uid;
+      const sellerUid = order.seller_uid;
+      if (!lib.isValidPiUid(buyerUid) || !lib.isValidPiUid(sellerUid)) {
+        return { outcome: 'failed', reason: 'bad_recipient_uid' };
+      }
+      // The ACTOR gate — BEFORE any payout row is claimed: dispute
+      // decisions are arbitrator/admin only.
+      if (actorRole !== 'admin' && actorRole !== 'arbitrator') {
+        return { outcome: 'failed', reason: 'invalid_actor', status: order.status, detail: actorRole + ' cannot move ' + order.status + ' -> resolved_partial' };
+      }
+      // Per-leg dedup (same shape as executeDbPayout): the latest
+      // processing/completed payout for this (order, kind) in this
+      // listing's scope. Completed legs are remembered for the replay;
+      // fresh processing legs block the retry (in_flight); stale
+      // processing legs are marked failed (key freed) and their Pi ids
+      // remembered so Step 2 resolves the SAME payment via Pi.
+      const amounts = { partial_buyer: buyerLeg, partial_seller: sellerLeg };
+      const recipients = { partial_buyer: buyerUid, partial_seller: sellerUid };
+      for (const leg of legs) {
+        if (leg.kind === 'partial_seller' && sellerLeg <= 0) { leg.skipped = true; continue; }
+        // Set before the dedup: the replay branch below compares the
+        // completed row's amount against THIS call's leg amount.
+        leg.amount = amounts[leg.kind];
+        leg.recipientUid = recipients[leg.kind];
+        const keyPattern = listingId ? (leg.kind + ':' + order.server_order_id + ':' + listingId + '%') : null;
+        const existing = keyPattern
+          ? await tx.queryOne(
+            'SELECT id, status, created_at, pi_payment_id, txid, amount_pi FROM payouts WHERE order_id = $1 AND kind = $2 AND status IN ($3, $4) AND idempotency_key LIKE $5 ORDER BY created_at DESC LIMIT 1',
+            [order.id, leg.kind, 'processing', 'completed', keyPattern])
+          : await tx.queryOne(
+            'SELECT id, status, created_at, pi_payment_id, txid, amount_pi FROM payouts WHERE order_id = $1 AND kind = $2 AND status IN ($3, $4) ORDER BY created_at DESC LIMIT 1',
+            [order.id, leg.kind, 'processing', 'completed']);
+        if (existing) {
+          if (existing.status === 'completed') {
+            leg.completed = { payoutId: existing.id, paymentId: existing.pi_payment_id, txid: existing.txid, amount: Number(existing.amount_pi) };
+            continue;
+          }
+          const ageMs = Date.now() - new Date(existing.created_at).getTime();
+          if (ageMs < STALE_PROCESSING_MINUTES * 60 * 1000) {
+            return { outcome: 'skipped', reason: 'in_flight' };
+          }
+          if (existing.pi_payment_id || existing.txid) {
+            leg.resumePaymentId = existing.pi_payment_id;
+            leg.resumeTxid = existing.txid;
+          }
+          await tx.query(
+            "UPDATE payouts SET status = 'failed', idempotency_key = idempotency_key || ':stale-failed:' || id::text WHERE id = $1 AND status = 'processing'",
+            [existing.id]
+          );
+        }
+      }
+      // Full replay: every payable leg already completed. The amounts
+      // must match this call's legs — a different split is a re-decide,
+      // refused (the dispute row is the authority when disputeId is
+      // given; without it the legs themselves are).
+      const payable = legs.filter((l) => !l.skipped);
+      if (payable.length && payable.every((l) => l.completed)) {
+        const mismatch = payable.some((l) => Math.abs(l.completed.amount - l.amount) > 0.001);
+        if (mismatch) return { outcome: 'failed', reason: 'already_decided' };
+        if (disputeId) {
+          const drow = await tx.queryOne('SELECT status, decision, decision_release_pi, decision_refund_pi FROM disputes WHERE id = $1', [disputeId]);
+          if (!drow) return { outcome: 'failed', reason: 'dispute_not_found' };
+          if (drow.status === 'decided') {
+            if (drow.decision !== 'partial' ||
+                Math.abs(Number(drow.decision_release_pi || 0) - sellerLeg) > 0.001 ||
+                Math.abs(Number(drow.decision_refund_pi || 0) - buyerLeg) > 0.001) {
+              return { outcome: 'failed', reason: 'already_decided' };
+            }
+          }
+        }
+        return {
+          outcome: 'released',
+          result: atomicResult({ order: order, buyerLeg: buyerLeg, sellerLeg: sellerLeg, buyerPaid: legs[0].completed, sellerPaid: (legs[1].completed || null), disputeId: disputeId, attemptId: attemptId, replayed: true, isTest: lib.isTestOrder(order) }),
+        };
+      }
+      // The C2 gate, probed BEFORE money moves (same as executeDbPayout):
+      // dispute_open -> resolved_partial must be an edge. It runs AFTER
+      // the replay branch above: a full replay (both legs completed,
+      // order already terminal) must return the stored result, never
+      // an invalid_transition.
+      const can = await db.canTransition(tx, order.status, 'resolved_partial');
+      if (!can) {
+        return { outcome: 'skipped', reason: 'invalid_transition', status: order.status, detail: order.status + ' -> resolved_partial' };
+      }
+      // The dispute to decide in the finalize. When disputeId is given
+      // it must belong to this order and be open (or already decided
+      // with THESE amounts — the old flow recorded the decision after
+      // paying, so a resume must not re-decide it). Without a disputeId
+      // the open dispute for the order is found and decided.
+      let dispute = null;
+      if (disputeId) {
+        dispute = await tx.queryOne('SELECT id, order_id, status, decision, decision_release_pi, decision_refund_pi FROM disputes WHERE id = $1', [disputeId]);
+        if (!dispute) return { outcome: 'failed', reason: 'dispute_not_found' };
+        if (String(dispute.order_id) !== String(order.id)) return { outcome: 'failed', reason: 'dispute_order_mismatch' };
+        if (dispute.status === 'decided') {
+          if (dispute.decision !== 'partial' ||
+              Math.abs(Number(dispute.decision_release_pi || 0) - sellerLeg) > 0.001 ||
+              Math.abs(Number(dispute.decision_refund_pi || 0) - buyerLeg) > 0.001) {
+            return { outcome: 'failed', reason: 'already_decided' };
+          }
+          dispute = null; // decided already, with these amounts: resume the legs only
+        } else if (dispute.status !== 'open') {
+          return { outcome: 'failed', reason: 'dispute_not_open' };
+        }
+      } else {
+        dispute = await tx.queryOne('SELECT id FROM disputes WHERE order_id = $1 AND status = $2 LIMIT 1', [order.id, 'open']);
+        if (!dispute) return { outcome: 'failed', reason: 'dispute_not_open' };
+      }
+      // Ledger cap: both legs together must never exceed what the buyer paid.
+      const ledger = await tx.queryOne('SELECT payout_ledger_total($1, $2) AS total', [order.pi_payment_id, network]);
+      if (Number(ledger.total || 0) + buyerLeg + sellerLeg > Number(order.amount_total_pi) + 0.001) {
+        return { outcome: 'failed', reason: 'payout_exceeds_remaining' };
+      }
+      // Claim both legs as 'processing' in THIS transaction. The keys
+      // reuse the old per-leg scheme (kind:serverOrderId:listingId) so
+      // a retry finds rows the old two-call flow left behind.
+      const memo = opts.memo || ('Jiro partial: ' + order.server_order_id);
+      const keyAttempt = opts.attemptId ? ':' + opts.attemptId : '';
+      for (const leg of payable) {
+        if (leg.completed) continue; // a completed leg is reused, not re-claimed
+        const idemKey = leg.kind + ':' + order.server_order_id + ':' + (listingId || '') + keyAttempt;
+        const inserted = await tx.query(
+          'INSERT INTO payouts (order_id, orig_payment_id, kind, amount_pi, recipient_uid, idempotency_key, status, attempt_id, network, migrated_from) ' +
+          'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id',
+          [order.id, order.pi_payment_id, leg.kind, leg.amount, leg.recipientUid, idemKey, 'processing', attemptId, network, lib.isTestOrder(order) ? 'test-seed' : null]
+        );
+        leg.payoutId = inserted[0].id;
+        leg.idemKey = idemKey;
+      }
+      return {
+        outcome: 'claimed', order: order, dispute: dispute,
+        buyerLeg: buyerLeg, sellerLeg: sellerLeg,
+        legs: legs, attemptId: attemptId, memo: memo,
+      };
+    });
+  } catch (e) {
+    // A duplicate idempotency key racing the claim: the other attempt owns
+    // this payout — report it as already paid, never as a 500.
+    if (String((e && e.message) || '').indexOf('duplicate key') !== -1) {
+      return { outcome: 'skipped', reason: 'already_paid' };
+    }
+    throw e;
+  }
+
+  if (claim.outcome !== 'claimed') return claim;
+
+  // Step 2 — pay each leg with Pi (outside any transaction; Pi calls
+  // are slow). A test order is a DRY RUN for both legs (no Pi call).
+  const isTest = claim.order && lib.isTestOrder(claim.order);
+  const paid = {};
+  let payFailed = null;
+  for (const leg of claim.legs) {
+    if (leg.skipped) continue;
+    if (leg.completed) { paid[leg.kind] = { paymentId: leg.completed.paymentId, txid: leg.completed.txid, resumed: true }; continue; }
+    const paySpec = {
+      order: claim.order, attemptId: claim.attemptId,
+      amount: leg.amount, memo: claim.memo,
+      metadata: { kind: leg.kind, orderId: claim.order.id, serverOrderId: claim.order.server_order_id, origPaymentId: claim.order.pi_payment_id, listingId: listingId },
+      uid: leg.recipientUid, kind: leg.kind,
+      serverOrderId: claim.order.server_order_id,
+      origPaymentId: claim.order.pi_payment_id,
+      listingId: listingId, orderId: claim.order.id,
+      resumePaymentId: leg.resumePaymentId || null, resumeTxid: leg.resumeTxid || null,
+    };
+    if (isTest) { paid[leg.kind] = { paymentId: null, txid: null, dryRun: true }; continue; }
+    try {
+      paid[leg.kind] = await payFn(paySpec);
+    } catch (payErr) {
+      payFailed = { leg: leg, error: payErr };
+      break;
+    }
+  }
+  if (payFailed) {
+    // A leg failed: the money for the other leg may already have moved.
+    // Record Pi ids on any leg that paid (its row stays 'processing'
+    // with its key, so the retry resolves the SAME payment via Pi);
+    // mark every other claimed leg 'failed' with its key freed (it
+    // never moved money). The order stays dispute_open and the dispute
+    // stays open — the retry pays the missing leg. This is the H-2
+    // fix: the old flow had already finalised the first leg (order
+    // terminal) before the second leg was even attempted.
+    const failedLeg = payFailed.leg;
+    const err = payFailed.error;
+    await db.withTx(async (tx) => {
+      for (const leg of claim.legs) {
+        if (leg.skipped || leg.completed) continue;
+        if (leg === failedLeg) {
+          const pid = (err && err.paymentId) || leg.resumePaymentId || null;
+          const ptx = (err && err.txid) || leg.resumeTxid || null;
+          if (pid) {
+            await tx.query(
+              'UPDATE payouts SET pi_payment_id = $2, txid = $3 WHERE id = $1 AND status = $4',
+              [leg.payoutId, pid, ptx, 'processing']
+            );
+          } else {
+            await tx.query(
+              "UPDATE payouts SET status = 'failed', idempotency_key = idempotency_key || ':stale-failed:' || id::text WHERE id = $1 AND status = 'processing'",
+              [leg.payoutId]
+            );
+          }
+        } else {
+          const p = paid[leg.kind];
+          if (p && p.paymentId) {
+            // This leg paid before the failure: keep its row
+            // 'processing' with the Pi ids (the retry resumes it).
+            await tx.query(
+              'UPDATE payouts SET pi_payment_id = $2, txid = $3 WHERE id = $1 AND status = $4',
+              [leg.payoutId, p.paymentId, p.txid || null, 'processing']
+            );
+          } else {
+            // Never attempted (the failure came first): free the key so
+            // the retry claims it fresh.
+            await tx.query(
+              "UPDATE payouts SET status = 'failed', idempotency_key = idempotency_key || ':stale-failed:' || id::text WHERE id = $1 AND status = 'processing'",
+              [leg.payoutId]
+            );
+          }
+        }
+      }
+    });
+    const pid = (err && err.paymentId) || failedLeg.resumePaymentId || null;
+    const ptx = (err && err.txid) || failedLeg.resumeTxid || null;
+    return { outcome: 'failed', reason: (err && err.message) || 'pi_payment_failed', paymentId: pid, txid: ptx, leg: failedLeg.kind };
+  }
+
+  // Step 3 — finalize: both payout rows -> 'completed' + the dispute
+  // decision + ONE transition + audit + escrow events, all in ONE
+  // transaction.
+  const buyerPaid = paid['partial_buyer'];
+  const sellerPaid = paid['partial_seller'] || null;
+  const result = atomicResult({ order: claim.order, buyerLeg: claim.buyerLeg, sellerLeg: claim.sellerLeg, buyerPaid: buyerPaid, sellerPaid: sellerPaid, disputeId: claim.dispute ? String(claim.dispute.id) : (disputeId || null), attemptId: claim.attemptId, isTest: isTest });
+  try {
+    const decidedAt = await db.withTx(async (tx) => {
+      for (const leg of claim.legs) {
+        if (leg.skipped || leg.completed) continue;
+        const p = paid[leg.kind];
+        const updated = await tx.query(
+          'UPDATE payouts SET status = $1, pi_payment_id = $2, txid = $3, result = $4::jsonb WHERE id = $5 AND status = $6 RETURNING id',
+          ['completed', p.paymentId, p.txid || null, JSON.stringify(result), leg.payoutId, 'processing']
+        );
+        if (!updated.length) throw new Error('payout_already_finalized');
+      }
+      let decidedAt = null;
+      if (claim.dispute) {
+        const updated = await tx.queryOne(
+          'UPDATE disputes SET status = $1, decision = $2, decision_release_pi = $3, decision_refund_pi = $4, decided_by_uid = $5, decided_at = now() ' +
+          'WHERE id = $6 AND status = $7 RETURNING decided_at',
+          ['decided', 'partial', claim.sellerLeg, claim.buyerLeg, actorUid, claim.dispute.id, 'open']);
+        if (updated) {
+          decidedAt = updated.decided_at;
+          // PR #61 (F2): the decision and its audit row commit together.
+          await lib.recordAdminAuditTx(tx, {
+            actorUid: actorUid, action: 'dispute_decide', targetType: 'dispute',
+            targetId: String(claim.dispute.id), decision: 'partial',
+            detail: { releasePi: claim.sellerLeg, refundPi: claim.buyerLeg },
+          });
+        } else {
+          // Lost a race with another decide: proceed only when the
+          // recorded decision is THIS split, else roll everything back.
+          const again = await tx.queryOne('SELECT status, decision, decision_release_pi, decision_refund_pi FROM disputes WHERE id = $1', [claim.dispute.id]);
+          if (!(again && again.status === 'decided' && again.decision === 'partial' &&
+              Math.abs(Number(again.decision_release_pi || 0) - claim.sellerLeg) <= 0.001 &&
+              Math.abs(Number(again.decision_refund_pi || 0) - claim.buyerLeg) <= 0.001)) {
+            throw new Error('already_decided');
+          }
+        }
+      }
+      await db.transitionOrder(tx, {
+        orderId: claim.order.id,
+        toStatus: 'resolved_partial',
+        actorUid: actorUid,
+        actorRole: actorRole,
+        detail: { payoutIds: claim.legs.filter((l) => !l.skipped && !l.completed).map((l) => l.payoutId), paymentIds: [buyerPaid && buyerPaid.paymentId, sellerPaid && sellerPaid.paymentId].filter(Boolean) },
+      });
+      for (const leg of claim.legs) {
+        if (leg.skipped || leg.completed) continue;
+        await tx.query(
+          'INSERT INTO escrow_events (order_id, event_type, amount_pi, actor_uid, actor_role, network) VALUES ($1, $2, $3, $4, $5, $6)',
+          [claim.order.id, 'partial', leg.amount, actorUid, actorRole, network]
+        );
+      }
+      return decidedAt;
+    });
+    if (decidedAt) result.decidedAt = new Date(decidedAt).toISOString();
+    return { outcome: 'released', paymentId: (buyerPaid && buyerPaid.paymentId) || (sellerPaid && sellerPaid.paymentId) || null, txid: (buyerPaid && buyerPaid.txid) || (sellerPaid && sellerPaid.txid) || null, result: result };
+  } catch (finalErr) {
+    // The money moved at Pi but the DB finalize failed: record the Pi ids
+    // on the rows (status stays 'processing') so the next run's stale-row
+    // path resolves the SAME payment via Pi instead of paying twice.
+    try {
+      await db.withTx(async (tx) => {
+        for (const leg of claim.legs) {
+          if (leg.skipped || leg.completed) continue;
+          const p = paid[leg.kind];
+          await tx.query(
+            'UPDATE payouts SET pi_payment_id = $1, txid = $2, result = $3::jsonb WHERE id = $4 AND status = $5',
+            [p.paymentId, p.txid || null, JSON.stringify(result), leg.payoutId, 'processing']
+          );
+        }
+      });
+    } catch (_) { /* the row may already be finalized; ignore */ }
+    return {
+      outcome: 'failed',
+      reason: 'finalize_failed: ' + ((finalErr && finalErr.message) || 'unknown'),
+      paymentId: (buyerPaid && buyerPaid.paymentId) || null,
+      txid: (buyerPaid && buyerPaid.txid) || null,
+    };
+  }
+}
+
 // --- the 5-day sweep's release (the cron's shape) ------------------------------
 // Whole-order, single seller, only from 'delivered' after the window, no
 // open dispute. Kept so api/cron/auto-release.js (and the test suite) keep
@@ -1497,6 +1907,7 @@ async function maybeComputeDailyHealthReport(opts) {
 
 module.exports = {
   executeDbPayout,
+  executeAtomicPartial,
   recoverPaidWithoutOrder,
   sweepPaidWithoutOrder,
   sweepStalePayouts,

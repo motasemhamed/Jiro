@@ -3125,14 +3125,15 @@ function orderSellerUid(o){
    flagged), "no_seller" (no seller wallet recorded), "no_payment" (no
    original payment to bind to) or "failed" (the backend or Pi refused).
    Only defined values go in the metadata (skill rule). */
-function callReleasePayout(o, kind, amount, uid, mode){
+function callReleasePayout(o, kind, amount, uid, mode, disputeId){
   if(!o || !o.paymentId) return Promise.resolve({ok:false, reason:"no_payment"});
   if(kind==="refund") uid=null;
   /* WAVE 3 (cluster D, D3-04): insurance resolves its recipient
      server-side (the buyer, from the order record) — a null uid must
      reach the server instead of failing here as no_seller. (D3-26's
-     partial_buyer exemption is already in this gate.) */
-  if(kind!=="refund" && kind!=="partial_buyer" && kind!=="insurance" && !isValidPiUid(uid)) return Promise.resolve({ok:false, reason:"no_seller"});
+     partial_buyer exemption is already in this gate.) PR #70 (H-2):
+     the atomic 'partial' resolves BOTH recipients server-side too. */
+  if(kind!=="refund" && kind!=="partial_buyer" && kind!=="partial" && kind!=="insurance" && !isValidPiUid(uid)) return Promise.resolve({ok:false, reason:"no_seller"});
   if(!piAccessToken) return Promise.resolve({ok:false, reason:"no_token"});
   if(!(amount>0)) return Promise.resolve({ok:false, reason:"no_payment"});
   var body={kind:kind, orderId:String(o.id), amount:round2(amount), memo:"Jiro "+kind+": "+o.listingTitle, origPaymentId:o.paymentId};
@@ -3142,6 +3143,9 @@ function callReleasePayout(o, kind, amount, uid, mode){
      that share one payment. The per-device orderId stays as a reference. */
   if(o.serverOrderId) body.serverOrderId=o.serverOrderId;
   if(o.listingId) body.listingId=o.listingId;
+  /* PR #70 (H-2): the atomic partial records the dispute decision in
+     the same server transaction as the payouts. */
+  if(disputeId) body.disputeId=disputeId;
   if(mode) body.mode=mode; /* F10 (C2): "auto" = 5-day sweep, "confirm" = buyer confirm-receipt */
   return piBackendPost("/api/payments/release", body).then(function(r){
     /* WAVE 3 (cluster K, D3-11/D7-05): a non-ok answer still carries the
@@ -6358,34 +6362,29 @@ function wireAdmin(m){
     else if(outcome==="partial"){
       var pamt=Number((m.querySelector("#partial-amt-"+did)||{}).value)||0;
       if(!(pamt>0) || !o || !(o.sellerPrice>0) || pamt>o.sellerPrice){ toast(t("xPartialInvalid")); return; } /* M7: the split is on the seller's price — never above it */
-      /* F2 (#2): move the money BEFORE marking the dispute decided. The
-         buyer gets pamt; the seller gets the remaining seller price less
-         the 2% commission. Both payouts must succeed; on failure the
-         dispute stays open (and the typed amount is kept — no re-render),
-         so the admin can retry. */
+      /* PR #70 (v7 H-2, P0): ONE atomic call settles the partial — the
+         server computes both legs (buyer refund pamt + seller share
+         (sellerPrice-pamt)*0.98), pays both, moves the order
+         dispute_open -> resolved_partial once, and records the decision
+         in a single transaction. The old two-call flow (partial_buyer
+         then partial_seller) could pay the buyer leg and then trap the
+         seller's share in escrow when the second leg failed, because
+         the first leg's finalize had already moved the order to
+         terminal resolved_partial. On failure the dispute stays open
+         (and the typed amount is kept — no re-render), so the admin
+         can retry the same call. */
       b.disabled=true;
-      var buid=isValidPiUid(o.buyerUid)?o.buyerUid:null;
-      var suid=orderSellerUid(o);
-      callReleasePayout(o, "partial_buyer", pamt, buid).then(function(r1){
-        if(!r1.ok) return r1;
-        if(!suid) return {ok:false, reason:"no_seller"};
-        return callReleasePayout(o, "partial_seller", round2((o.sellerPrice-pamt)*0.98), suid);
-      }).then(function(res){
-        if(!res.ok){ toast(t(res.reason==="no_seller"?"xReleaseNoSeller":"xDisputePayoutFailed")); b.disabled=false; return; }
-        /* §8: record the decision on the server (both payouts above
-           already moved, or were deduped). On failure the dispute
-           stays open so the admin can retry; the money is never
-           moved twice. */
-        return callRecordDisputeDecision(d, "partial", round2((o.sellerPrice-pamt)*0.98), pamt).then(function(rec){
-          if(!rec.ok){ toast(t("xDisputePayoutFailed")); b.disabled=false; return; }
-          d.status="decided_partial";
-          d.partialRefund=pamt;
-          d.decisionNote = note || ("Arbitration — partial refund: "+fmt(pamt)+" π"+" returns to the buyer and the remaining "+fmt(round2((o.sellerPrice-pamt)*0.98))+" π"+" of the seller's price (less the 2% commission) is released to the seller."); /* F9: the seller is paid (sellerPrice-pamt)*0.98, not sellerPrice-pamt */
-          d.decidedAt=Date.now();
-          if(o){ o.status="partial_refund"; o.partialRefund=pamt; }
-          logEvent("admin","dispute", d.listingTitle+" → "+t("xStatusPartial"));
-          saveState(); renderAdmin(m);
-        });
+      callReleasePayout(o, "partial", pamt, null, null, d.serverDisputeId).then(function(res){
+        if(!res.ok){ toast(t("xDisputePayoutFailed")); b.disabled=false; return; }
+        var pay=(res.payout||{});
+        var relPi=(typeof pay.releasePi==="number")?pay.releasePi:round2((o.sellerPrice-pamt)*0.98);
+        d.status="decided_partial";
+        d.partialRefund=pamt;
+        d.decisionNote = note || ("Arbitration — partial refund: "+fmt(pamt)+" π"+" returns to the buyer and the remaining "+fmt(relPi)+" π"+" of the seller's price (less the 2% commission) is released to the seller."); /* F9: the seller is paid (sellerPrice-pamt)*0.98, not sellerPrice-pamt */
+        d.decidedAt=Date.now();
+        if(o){ o.status="partial_refund"; o.partialRefund=pamt; }
+        logEvent("admin","dispute", d.listingTitle+" → "+t("xStatusPartial"));
+        saveState(); renderAdmin(m);
       }).catch(function(){ b.disabled=false; toast(t("xDisputePayoutFailed")); }); /* WAVE 2 (D7-29): a throw inside the chain must not strand the decide button disabled */
       return;
     }

@@ -60,7 +60,7 @@
 const lib = require('./_lib.js');
 const releaseDb = require('./_release.js'); // Plan B: the shared DB payout routine
 
-const KINDS = ['release', 'refund', 'partial_seller', 'partial_buyer', 'a2u', 'insurance'];
+const KINDS = ['release', 'refund', 'partial_seller', 'partial_buyer', 'partial', 'a2u', 'insurance'];
 
 // F9 (C3): the server-computed seller share for a release — 98% of the
 // seller's list price (display / 1.02 x 0.98). From the order record's
@@ -247,6 +247,11 @@ module.exports = async (req, res) => {
         }
       } else if (kind === 'refund' || kind === 'partial_buyer') {
         uid = orig.user_uid;
+      } else if (kind === 'partial') {
+        // PR #70 (v7 H-2, P0): the atomic partial resolves BOTH
+        // recipients server-side in _release.js (buyer from the order,
+        // seller from the order) — no single caller- or record-derived
+        // recipient applies here, and body.uid is ignored.
       } else {
         // release / partial_seller: resolve the seller server-side.
         uid = await lib.getOrderSellerUid(origPaymentId, listingId);
@@ -259,7 +264,9 @@ module.exports = async (req, res) => {
       // must be a full 36-char UUID before the idempotency key is built
       // or Pi is called — a malformed stored seller uid fails here with
       // a clear 400, never a 502 after a Pi round-trip.
-      if (!lib.isValidPiUid(uid)) {
+      // PR #70 (H-2): kind 'partial' has no single recipient — both are
+      // resolved inside executeAtomicPartial, so this check is skipped.
+      if (kind !== 'partial' && !lib.isValidPiUid(uid)) {
         return lib.genericError(res, 400, 'bad_recipient_uid', reqId);
       }
       // A supplied serverOrderId must belong to this original payment.
@@ -284,7 +291,7 @@ module.exports = async (req, res) => {
         }
       }
     }
-    if (kind === 'a2u' || kind === 'insurance') {
+    if (kind === 'a2u' || kind === 'insurance' || kind === 'partial') {
       if (!isAdmin) return lib.genericError(res, 403, 'admin_only', reqId);
     } else {
       if (!isAdmin && (!orig || orig.user_uid !== me.uid)) {
@@ -400,12 +407,49 @@ module.exports = async (req, res) => {
       }
     }
 
+    // PR #70 (v7 H-2, P0): the atomic partial settlement is DB-only —
+    // the claim, the two payout rows, the single transition and the
+    // decision record must commit in one transaction, which the KV path
+    // cannot do.
+    if (kind === 'partial' && !lib.dbEnabled()) {
+      return lib.genericError(res, 500, 'db_required', reqId);
+    }
+
     // 4) Execute, serialised (one A2U at a time).
     const payout = await lib.runA2UExclusive(async () => {
       // Plan B (DB path): one shared routine for every kind — the claim
       // (ledger + transition probe + dedup), the Pi pay, and the finalize
       // (payout row + transition_order + escrow event) live in _release.js.
       if (lib.dbEnabled()) {
+        // PR #70 (v7 H-2, P0): the atomic partial settlement — ONE call
+        // pays both legs, transitions once, and records the decision.
+        // The client sends the buyer's refund only (body.amount); the
+        // seller leg is computed on the server in _release.js.
+        if (kind === 'partial') {
+          const disputeId = (typeof body.disputeId === 'string' && body.disputeId.trim()) ? body.disputeId.trim() : null;
+          const atomicOpts = {
+            orderId: orderId || null,
+            serverOrderId: serverOrderId || null,
+            refundPi: amount,
+            disputeId: disputeId,
+            listingId: listingId || null,
+            attemptId: attemptId,
+            memo: memo,
+            actorUid: me.uid,
+            actorRole: 'admin',
+          };
+          let r = await releaseDb.executeAtomicPartial(atomicOpts);
+          if (r.outcome === 'skipped' && r.reason === 'already_paid') {
+            // A duplicate-key race with another attempt: re-read through
+            // the dedup — the other attempt's rows are completed (replay)
+            // or in flight (409) by now.
+            r = await releaseDb.executeAtomicPartial(atomicOpts);
+          }
+          if (r.outcome === 'released') return r.result;
+          const e = new Error(r.reason || 'payout_failed');
+          e.dbOutcome = r;
+          throw e;
+        }
         // toStatus from the order's current status: a refund that cancels
         // an unshipped order ends 'cancelled' (refund-first is satisfied
         // by the payout row the finalize writes first); a dispute refund
@@ -653,6 +697,12 @@ module.exports = async (req, res) => {
       if (o.reason === 'not_delivered') return lib.genericError(res, 422, 'not_delivered', reqId);
       if (o.reason === 'dispute_open') return lib.genericError(res, 422, 'dispute_open', reqId);
       if (o.reason === 'bad_payout_request') return lib.genericError(res, 400, 'bad_payout_request', reqId);
+      // PR #70 (H-2): the atomic partial's dispute outcomes.
+      if (o.reason === 'dispute_not_found') return lib.genericError(res, 404, 'dispute_not_found', reqId);
+      if (o.reason === 'dispute_not_open') return lib.genericError(res, 409, 'dispute_not_open', reqId);
+      if (o.reason === 'already_decided') return lib.genericError(res, 409, 'already_decided', reqId);
+      if (o.reason === 'dispute_order_mismatch') return lib.genericError(res, 422, 'dispute_order_mismatch', reqId);
+      if (o.reason === 'bad_dispute_id') return lib.genericError(res, 400, 'bad_dispute_id', reqId);
       // finalize_failed / pi_payment_failed / others: fall through to the 502 below.
     }
     // The ledger refused: the cumulative payout would exceed the original
