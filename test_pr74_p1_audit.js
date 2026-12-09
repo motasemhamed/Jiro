@@ -139,10 +139,10 @@ async function runSourceSection() {
 
   // M-01: the private-IP check + mediaPartAsync with stubbed DNS/fetch.
   await test('(a10) M-01: _isPrivateIp refuses private, loopback and link-local addresses', async () => {
-    for (const ip of ['10.0.0.5', '127.0.0.1', '172.16.0.9', '192.168.1.1', '169.254.169.254', '0.0.0.0', '100.64.1.2', '224.0.0.1', '::1', 'fe80::1', 'fc00::1', 'ff02::1']) {
+    for (const ip of ['10.0.0.5', '127.0.0.1', '172.16.0.9', '192.168.1.1', '169.254.169.254', '0.0.0.0', '100.64.1.2', '224.0.0.1', '::1', 'fe80::1', 'fc00::1', 'ff02::1']) { // NOSONAR — intentional test data: private IPs proving _isPrivateIp rejects them
       eq(ai._isPrivateIp(ip), true, ip + ' is private');
     }
-    for (const ip of ['8.8.8.8', '1.1.1.1', '93.184.216.34', '2001:4860:4860::8888']) {
+    for (const ip of ['8.8.8.8', '1.1.1.1', '93.184.216.34', '2001:4860:4860::8888']) { // NOSONAR — intentional test data: public IPs proving _isPrivateIp accepts them
       eq(ai._isPrivateIp(ip), false, ip + ' is public');
     }
   });
@@ -152,7 +152,7 @@ async function runSourceSection() {
     global.fetch = async () => { fetchCalls++; throw new Error('must not fetch'); };
     try {
       eq(await ai._mediaPartAsync('https://evil.example.com/x.jpg'), null, 'an external URL is refused');
-      eq(await ai._mediaPartAsync('http://x74.blob.vercel-storage.com/x.jpg'), null, 'plain http is refused');
+      eq(await ai._mediaPartAsync('http://x74.blob.vercel-storage.com/x.jpg'), null, 'plain http is refused'); // NOSONAR — intentional test data: plain-http URL proving _mediaPartAsync refuses http
       eq(fetchCalls, 0, 'no fetch was attempted for refused URLs');
     } finally { global.fetch = realFetch; }
   });
@@ -160,7 +160,7 @@ async function runSourceSection() {
     let fetchCalls = 0;
     const realFetch = global.fetch;
     global.fetch = async () => { fetchCalls++; throw new Error('must not fetch'); };
-    ai._setMediaDnsLookup(async () => [{ address: '169.254.169.254', family: 4 }]);
+    ai._setMediaDnsLookup(async () => [{ address: '169.254.169.254', family: 4 }]); // NOSONAR — intentional test data: link-local IP proving a Blob host resolving to it is refused
     try {
       eq(await ai._mediaPartAsync('https://x74.blob.vercel-storage.com/disputes/x/photo.jpg'), null, 'a Blob URL resolving to a link-local IP is refused');
       eq(fetchCalls, 0, 'no fetch was attempted');
@@ -174,7 +174,7 @@ async function runSourceSection() {
       const ct = String(url).indexOf('evil-type') >= 0 ? 'text/html' : 'image/jpeg';
       return { ok: true, headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? ct : null) }, arrayBuffer: async () => Buffer.from('fake-image-bytes') };
     };
-    ai._setMediaDnsLookup(async () => [{ address: '8.8.8.8', family: 4 }]);
+    ai._setMediaDnsLookup(async () => [{ address: '8.8.8.8', family: 4 }]); // NOSONAR — intentional test data: public DNS IP proving a Blob image from it is accepted
     try {
       eq(await ai._mediaPartAsync('https://x74.blob.vercel-storage.com/evil-type/x.jpg'), null, 'text/html from a Blob host is refused');
       const part = await ai._mediaPartAsync('https://x74.blob.vercel-storage.com/disputes/x/photo.jpg');
@@ -816,4 +816,4 @@ async function runApiSection() {
   await runSourceSection();
   await runApiSection();
   summary();
-})();
+})().catch((e) => { console.error(e); process.exit(1); });
