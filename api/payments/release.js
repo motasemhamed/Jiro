@@ -655,10 +655,11 @@ module.exports = async (req, res) => {
       }
       let txid = entry && entry.txid ? entry.txid : null;
       if (!txid) {
-        txid = await lib.withTimeout(pi.submitPayment(paymentId), 5000, 'pi-submit');
+        txid = await pi.getPayment(paymentId).then((dto) => lib.findSubmittedA2uTxid(dto)).catch(() => null);
+        if (!txid) txid = await lib.withTimeout(pi.submitPayment(paymentId), 30000, 'pi-submit');
         await lib.setReleaseEntry(key, { state: 'submitted', paymentId, txid });
       }
-      const completed = await lib.withTimeout(pi.completePayment(paymentId, txid), 5000, 'pi-complete');
+      const completed = await lib.withTimeout(pi.completePayment(paymentId, txid), 15000, 'pi-complete');
       const st = (completed && completed.status) || {};
       if (!st.transaction_verified || !st.developer_completed) {
         throw new Error('payout_not_verified');

@@ -228,7 +228,8 @@ module.exports = async (req, res) => {
         if (!pi) throw new Error('payout_not_configured');
         let txid = null;
         try {
-          txid = await lib.withTimeout(pi.submitPayment(paymentId), 5000, 'pi-submit');
+          txid = await pi.getPayment(paymentId).then((dto) => lib.findSubmittedA2uTxid(dto)).catch(() => null);
+        if (!txid) txid = await lib.withTimeout(pi.submitPayment(paymentId), 30000, 'pi-submit');
         } catch (e) {
           const m = String((e && e.message) || '');
           // F9 (C26): robust txid extraction — see lib.extractTxid.
@@ -254,7 +255,7 @@ module.exports = async (req, res) => {
       if (e2 && e2.state === 'done') return e2.result;
       const pi = getPi();
       if (!pi) throw new Error('payout_not_configured');
-      const completed = await lib.withTimeout(pi.completePayment(paymentId, txid), 5000, 'pi-complete');
+      const completed = await lib.withTimeout(pi.completePayment(paymentId, txid), 15000, 'pi-complete');
       const st = (completed && completed.status) || {};
       if (!st.transaction_verified || !st.developer_completed) {
         throw new Error('payout_not_verified');

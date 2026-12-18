@@ -133,13 +133,13 @@ async function payViaPi(spec) {
         return { paymentId: spec.resumePaymentId, txid: (prev.transaction && prev.transaction.txid) || spec.resumeTxid || null };
       }
       if (!pst.cancelled && !pst.user_cancelled) {
-        let rtxid = spec.resumeTxid || (prev.transaction && prev.transaction.txid) || null;
+        let rtxid = spec.resumeTxid || (prev.transaction && prev.transaction.txid) || await lib.findSubmittedA2uTxid(prev).catch(() => null);
         // eslint-disable-next-line global-require
         const rmod = require('pi-backend');
         const RPiNetwork = rmod.Pi || rmod.default || rmod;
         const rpi = new RPiNetwork(apiKey, seed);
         try {
-          if (!rtxid) rtxid = await lib.withTimeout(rpi.submitPayment(spec.resumePaymentId), 5000, 'pi-submit');
+          if (!rtxid) rtxid = await lib.withTimeout(rpi.submitPayment(spec.resumePaymentId), 30000, 'pi-submit');
         } catch (se) {
           const m = String((se && se.message) || '');
           if (m.indexOf('already has a linked txid') !== -1) rtxid = lib.extractTxid(se);
@@ -148,7 +148,7 @@ async function payViaPi(spec) {
             throw se;
           }
         }
-        const done = await lib.withTimeout(rpi.completePayment(spec.resumePaymentId, rtxid), 5000, 'pi-complete');
+        const done = await lib.withTimeout(rpi.completePayment(spec.resumePaymentId, rtxid), 15000, 'pi-complete');
         const dst = (done && done.status) || {};
         if (!dst.transaction_verified || !dst.developer_completed) {
           const e = new Error('payout_not_verified');
@@ -221,11 +221,9 @@ async function payViaPi(spec) {
   // the payout row instead of losing it.
   let txid;
   try {
-    txid = await lib.withTimeout(pi.submitPayment(paymentId), 5000, 'pi-submit');
+    txid = await lib.withTimeout(pi.submitPayment(paymentId), 30000, 'pi-submit');
     const completed = await lib.withTimeout(
-      pi.completePayment(paymentId, txid),
-      5000,
-      'pi-complete'
+      pi.completePayment(paymentId, txid), 15000, 'pi-complete'
     );
     const st = (completed && completed.status) || {};
     if (!st.transaction_verified || !st.developer_completed) {

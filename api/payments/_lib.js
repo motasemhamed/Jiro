@@ -1977,6 +1977,29 @@ const releaseRegistry = new Map();
 // when its metadata matches this call (matched:true). A non-matching
 // stuck payment is recorded under ITS OWN idempotency key (from its
 // metadata, same scheme as the caller) and labelled with ITS kind/order.
+
+// 2026-12-18: pi-backend puts the payment identifier in the on-chain
+// memo. A submit that times out locally may still land; before any
+// re-submit of an existing payment, look for that memo on Horizon and
+// complete with the existing txid instead of paying twice.
+async function findSubmittedA2uTxid(payment) {
+  if (!payment || !payment.identifier) return null;
+  if (payment.transaction && payment.transaction.txid) return payment.transaction.txid;
+  const from = payment.from_address;
+  if (!from) return null;
+  const base = payment.network === 'Pi Network'
+    ? 'https://api.mainnet.minepi.com' : 'https://api.testnet.minepi.com';
+  const r = await withTimeout(fetch(base + '/accounts/' + encodeURIComponent(from) +
+    '/transactions?order=desc&limit=50'), 8000, 'pi-horizon');
+  if (!r.ok) return null;
+  const d = await r.json().catch(() => null);
+  const recs = (d && d._embedded && d._embedded.records) || [];
+  for (const rec of recs) {
+    if (rec && rec.memo === payment.identifier && rec.successful !== false && rec.hash) return rec.hash;
+  }
+  return null;
+}
+
 async function resumeIncompletePayment(pi, ctx) {
   const list = await withTimeout(pi.getIncompleteServerPayments(), 5000, 'pi-incomplete');
   const arr = Array.isArray(list) ? list : ((list && (list.incomplete_server_payments || list.payments)) || []);
@@ -1987,9 +2010,9 @@ async function resumeIncompletePayment(pi, ctx) {
   }
   const matched = !!p;
   if (!p) p = arr[0];
-  let txid = null;
+  let txid = await findSubmittedA2uTxid(p).catch(() => null);
   try {
-    txid = await withTimeout(pi.submitPayment(p.identifier), 5000, 'pi-submit');
+    if (!txid) txid = await withTimeout(pi.submitPayment(p.identifier), 30000, 'pi-submit');
   } catch (e) {
     const m = String((e && e.message) || '');
     // F9 (C26): robust txid extraction — the message may be plain text,
@@ -2004,7 +2027,7 @@ async function resumeIncompletePayment(pi, ctx) {
       throw resumeErr;
     }
   }
-  const completed = await withTimeout(pi.completePayment(p.identifier, txid), 5000, 'pi-complete');
+  const completed = await withTimeout(pi.completePayment(p.identifier, txid), 15000, 'pi-complete');
   const st = (completed && completed.status) || {};
   if (!st.transaction_verified || !st.developer_completed) {
     const notVerifiedErr = new Error('stuck payment ' + p.identifier + ' completed but not verified');
@@ -2240,6 +2263,7 @@ module.exports = {
   releaseRegistry,
   runA2UExclusive,
   resumeIncompletePayment,
+  findSubmittedA2uTxid,
   genericError,
   newRequestId,
   isAdminUid,
