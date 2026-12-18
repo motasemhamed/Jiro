@@ -4202,7 +4202,7 @@ function serverOrderToLocal(r){
   var sellerPrice = (r.amountSeller>0) ? round2(r.amountSeller/0.98) : 0;
   var o={
     id: nextOrderId++, listingId: r.listingId, listingTitle: r.listingTitle||"",
-    buyerName: r.buyerName||"", buyerUid: r.buyerUid||null, sellerUid: r.sellerUid||null,
+    buyerName: r.buyerName||"", buyerUid: r.buyerUid||null, sellerUid: r.sellerUid||null, sellerName: r.sellerName||"",
     status: (r.status==="dispute_open" ? "disputed" : r.status),
     trackingStage: (r.deliveredAt ? 3 : (r.shippedAt ? 1 : 0)),
     sellerPrice: sellerPrice, sellerPayout: r.amountSeller,
@@ -4234,6 +4234,9 @@ function mergeServerOrders(rows){
     if(ex){
       /* Server state wins for status and dates. */
       ex.status=(r.status==="dispute_open" ? "disputed" : r.status);
+      if(r.buyerUid) ex.buyerUid=r.buyerUid;
+      if(r.sellerUid) ex.sellerUid=r.sellerUid;
+      if(r.sellerName) ex.sellerName=r.sellerName;
       ex.trackingStage=(r.deliveredAt ? 3 : (r.shippedAt ? 1 : 0));
       if(r.deliveredAt) ex.deliveredAt=Date.parse(r.deliveredAt);
       if(r.releaseAt) ex.releaseAt=Date.parse(r.releaseAt);
@@ -9489,8 +9492,13 @@ function myDisplayName(){ return profile ? (profile.name||profile.piUsername) : 
 function orderVisibleToMe(o){
   if(!profile) return false;
   if(profile.role==="admin") return true;
+  /* Server orders carry buyer/seller uids: match on uid first. A sold
+     listing leaves the public feed, so listingById can be null and a
+     name-only check hides the seller's own released order. */
+  if(orderIsBuyer(o) || orderIsSeller(o)) return true;
   var me=myDisplayName();
   if(o.buyerName===me || o.buyerName===profile.piUsername) return true;
+  if(o.sellerName && (o.sellerName===me || o.sellerName===profile.piUsername)) return true;
   var l=listingById(o.listingId);
   return !!(l && (l.sellerName===me || l.sellerName===profile.piUsername));
 }
