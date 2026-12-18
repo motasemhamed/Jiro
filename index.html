@@ -2036,6 +2036,7 @@ function piAuthenticate(){
   }).then(function(auth){
     if(!auth || !auth.user || !auth.user.username) throw new Error("PI_NO_USER");
     piAccessToken = auth.accessToken || null;
+    if(piAccessToken){ var _sb1=document.getElementById("stagingBannerApp"); if(_sb1) _sb1.remove(); var _sb2=document.getElementById("stagingBannerOb"); if(_sb2) _sb2.remove(); }
     var resume = piPendingIncompleteId ? sendIncompleteToBackend(piPendingIncompleteId, piPendingIncompleteTxid) : Promise.resolve(true);
     resume.then(function(ok){ if(ok===false) toast(t("xPayResumeUnknown")); /* WAVE 2 (D7-07): a failed resume must never claim "nothing was charged" — the payment may already have moved */ recoverPaidOrders(auth.user.username); });
     return {username:auth.user.username, uid:auth.user.uid || null, sdk:true, serverVerified:false, savedAt:Date.now()};
@@ -2458,6 +2459,7 @@ function enterApp(startView){
   }
   renderHeader(); renderNav(); renderSidebar(); renderView();
   window.scrollTo(0,0);
+  if(profile && !piAccessToken) syncBoot();
 }
 document.getElementById("obForm").addEventListener("submit", function(e){
   e.preventDefault();
@@ -4154,8 +4156,12 @@ function syncAfterSignIn(){
 }
 function tryRestorePiSession(){
   if(syncRestoreAttempted) return Promise.resolve(false);
-  syncRestoreAttempted = true;
+  /* The Pi SDK script is deferred, so at boot piAvailable() is usually
+     false and this attempt must NOT be burned: a restored profile would
+     otherwise enter with no access token, never pull server orders, and
+     show only local seed data. Retry once the SDK has loaded. */
   if(!profile || piAccessToken || !isPiBrowser() || !piAvailable()) return Promise.resolve(false);
+  syncRestoreAttempted = true;
   /* One attempt: in Pi Browser an already-authorized app usually resolves
      without a prompt. If Pi needs interaction, this rejects and the header
      dot + settings section say so — never a silent failure. */
@@ -9933,6 +9939,10 @@ var _restored = false;
 try{ _restored = loadState(); }catch(e){}
 fetchServerListings(); /* Phase 2: public feed, so another phone's listings appear */
 syncLoadPersisted(); syncBoot(); /* Sync Center: restore the outbox, try a silent Pi re-auth, pull + flush */
+/* Deferred Pi SDK runs before DOMContentLoaded: retry the silent re-auth
+   then, and again on entering the app, so a restored session always gets
+   its access token and pulls the real server orders. */
+if(typeof document !== "undefined") document.addEventListener("DOMContentLoaded", function(){ if(profile && !piAccessToken) syncBoot(); });
 /* M11: auto-release is a time rule, not a view rule — run it at boot so a
    seller is paid even if nobody opens Orders. Persisted only for a
    restored session (without one, saving would overwrite the stored
