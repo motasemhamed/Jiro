@@ -1721,6 +1721,25 @@ function piInit(){
     return Promise.resolve(window.Pi.init({version:"2.0", sandbox:PI_SANDBOX})).then(function(){ piInitialised=true; return true; }).catch(function(){ return false; });
   }catch(e){ return Promise.resolve(false); }
 }
+/* Pi Ads: one interstitial at a natural break (after a listing is
+   published), at most once per 6 hours on this device. Any failure —
+   outside Pi Browser, ad_network unsupported, no fill — is swallowed
+   and the app continues normally. No rewarded ads (no reward system). */
+function maybeShowInterstitialAd(){
+  try{
+    if(!piAvailable() || !window.Pi.Ads || typeof window.Pi.Ads.showAd!=="function") return;
+    var last=0; try{ last=+localStorage.getItem("jiro_last_ad_at")||0; }catch(e){}
+    if(Date.now()-last < 6*60*60*1000) return;
+    piInit().then(function(ok){
+      if(!ok || typeof window.Pi.nativeFeaturesList!=="function") return;
+      return window.Pi.nativeFeaturesList();
+    }).then(function(features){
+      if(!features || features.indexOf("ad_network")<0) return;
+      try{ localStorage.setItem("jiro_last_ad_at", String(Date.now())); }catch(e){}
+      return window.Pi.Ads.showAd("interstitial");
+    }).catch(function(){});
+  }catch(e){}
+}
 /* POST JSON to the Jiro payment backend with the Pi accessToken as the
    Bearer token (docs pattern). A 25s cap keeps a dead backend from
    hanging the payment: network failure → PI_BACKEND_UNREACHABLE, any
@@ -3033,7 +3052,7 @@ function renderSell(m){
         clearSellDraft(); /* published — the autosaved draft is done; the next listing starts empty */
         m.querySelector("#sell-done").style.display="block";
         sellPublished=true; setSellPublishEnabled(); /* published — keep Publish disabled even if a late attach completes in the 900 ms before navigation */
-        setTimeout(function(){ setView({name:"home"}); }, 900);
+        setTimeout(function(){ setView({name:"home"}); maybeShowInterstitialAd(); }, 900);
         return;
       }
       /* Not on the server (yet): keep Publish disabled so a re-tap cannot
