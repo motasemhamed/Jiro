@@ -2007,6 +2007,26 @@ async function sweepPurgeExpiredEvidence(opts) {
 // the report date and generatedAt — every age/window comparison uses
 // SQL now(), so the counts are stable under a simulated date in tests.
 const HEALTH_REPORT_HOUR_UTC = 6;
+// Env/API config presence for the daily health report (2026-12-20 audit):
+// NAMES + booleans only — never values. Required vars only; optional
+// ones with code fallbacks (ADMIN_PI_UIDS, DATABASE_URL_UNPOOLED, the
+// AI_* tuning knobs) are deliberately excluded so `missing` means a
+// real gap (e.g. APP_WALLET_SEED on Mainnet until the app wallet is
+// resolved), not noise.
+const REQUIRED_ENV_VARS = [
+  'PI_API_KEY', 'APP_WALLET_SEED', 'APP_NETWORK', 'DATABASE_URL',
+  'KV_REST_API_URL', 'KV_REST_API_TOKEN', 'PRICE_SIGN_SECRET',
+  'CRON_SECRET', 'AI_API_KEY', 'BLOB_READ_WRITE_TOKEN',
+];
+function envPresence() {
+  const present = {};
+  const missing = [];
+  for (const name of REQUIRED_ENV_VARS) {
+    present[name] = !!(process.env[name] && String(process.env[name]).trim());
+    if (!present[name]) missing.push(name);
+  }
+  return { present, missing };
+}
 const HEALTH_STUCK_PAYOUT_AGE = "interval '1 hour'";
 const HEALTH_AI_FAILURE_WINDOW = "interval '24 hours'";
 
@@ -2097,6 +2117,7 @@ async function computeDailyHealthReport(opts) {
       escrowPastShipDeadline: { count: Number(staleEscrowPaid.n) || 0, oldestAt: iso(staleEscrowPaid.oldest) },
     },
     purge: purgeToday,
+    env: envPresence(),
   };
 }
 
@@ -2162,6 +2183,7 @@ module.exports = {
   sweepOverdueDisputes,
   sweepPurgeExpiredEvidence,
   computeDailyHealthReport,
+  envPresence,
   maybeComputeDailyHealthReport,
   ledgerUpsert,
   ledgerGet,

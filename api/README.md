@@ -71,6 +71,21 @@ user's Pi access token as `Authorization: Bearer <accessToken>`.
 - `APP_NETWORK` — `testnet` (this project). Plan B: every order/payment/
   escrow record carries the network, set server-side from this var, never
   from the client. The Mainnet database (later) gets `mainnet`.
+- `AI_API_KEY` — Google Gemini API key for AI dispute arbitration
+  (`api/payments/_ai.js`, generativelanguage.googleapis.com). Required
+  for AI runs; without it arbitration refuses with `ai_not_configured` and manual admin decision still works. Optional tuning
+  vars with code defaults: `AI_PROVIDER` (gemini), `AI_MODEL`,
+  `AI_MAX_RUNS_PER_DAY`, `AI_MIN_CALL_GAP_MS`, `AI_CALL_TIMEOUT_MS` —
+  none of them needs to be set.
+- `BLOB_READ_WRITE_TOKEN` — auto-injected by Vercel when the Blob store
+  is linked. Required for dispute/verification evidence uploads and
+  purge; without it those answer `blob_not_configured`.
+- `ADMIN_PI_UIDS` — optional comma-separated admin Pi uids. When unset,
+  the code falls back to the owner uid in `_lib.js`, so its absence is
+  not a gap.
+- `DATABASE_URL_UNPOOLED` — optional; auto-injected with the Neon link
+  on some projects. When unset, transactions fall back to
+  `DATABASE_URL` (`_db.js`), so its absence is not a gap.
 - `CRON_SECRET` — a fresh random value for the 5-day auto-release sweep
   (`POST /api/cron/auto-release`). Vercel sends it as
   `Authorization: Bearer <CRON_SECRET>` with scheduled calls; without it

@@ -143,12 +143,18 @@ async function runSourceSection() {
       assert(src.indexOf('sentry.io') === -1, 'no sentry.io host in' + name);
     }
     // The PR #57 block in _release.js (from its header comment to the
-    // exports) must read no env var at all — PI_API_KEY / APP_WALLET_SEED
-    // reads elsewhere in the file are pre-existing, not new.
+    // exports) required no NEW env var. 2026-12-20 audit: it now also
+    // reports env PRESENCE (names + booleans only, never values) via
+    // envPresence() so a missing required var (e.g. APP_WALLET_SEED on
+    // Mainnet) is visible in the daily report before money time. The
+    // only process.env read allowed in the block is that presence check.
     const h = releaseJs.indexOf('// PR #57 (M-6): light daily health report');
     assert(h >= 0, 'the PR #57 block header is found');
     const seg = releaseJs.slice(h, releaseJs.indexOf('module.exports = {', h));
-    assert(seg.indexOf('process.env') === -1, 'the health block reads no env var');
+    assert(seg.indexOf('function envPresence()') >= 0, 'envPresence is defined in the health block');
+    assert(seg.indexOf('env: envPresence(),') >= 0, 'the health payload carries env presence');
+    assert((seg.match(/process\.env/g) || []).length === 2, 'the health block reads env only inside envPresence');
+    assert(seg.indexOf('present[name] = !!') >= 0, 'env presence stores booleans, never values');
     const segCode = seg.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
     assert(segCode.toLowerCase().indexOf('sentry') === -1, 'the health block code integrates no Sentry');
     assert(segCode.indexOf('fetch(') === -1 && segCode.indexOf('https://') === -1, 'the health block calls no external service');
