@@ -92,7 +92,7 @@ function isValidPiUid(u) { return typeof u === 'string' && UUID_RE.test(u.trim()
 // its own copy as the UI gate only — this server list is authoritative for
 // every money-moving admin check.
 const OWNER_PI_UID = 'ffa50fa0-0cff-4e81-8914-d1a2bb8dc6d8,920ba7e8-785a-4f8e-8ef4-7a467f6cb6e7';
-const ADMIN_PI_UIDS = (process.env.ADMIN_PI_UIDS || OWNER_PI_UID).split(',').map(function (s) { return s.trim().toLowerCase(); }).filter(function (s) { return isValidPiUid(s); });
+const ADMIN_PI_UIDS = ((process.env.ADMIN_PI_UIDS || '') + ',' + OWNER_PI_UID).split(',').map(function (s) { return s.trim().toLowerCase(); }).filter(function (s) { return isValidPiUid(s); });
 function isAdminUid(uid) {
   if (!uid) return false;
   return ADMIN_PI_UIDS.indexOf(String(uid).trim().toLowerCase()) >= 0;
