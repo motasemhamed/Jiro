@@ -2239,7 +2239,7 @@ function prefillChoiceFromProfile(){
   var wb=document.getElementById("obWelcomeBack");
   if(wb){ wb.textContent=t("xWelcomeBackChoice"); wb.style.display="block"; }
 }
-var ADMIN_PI_UIDS = ["ffa50fa0-0cff-4e81-8914-d1a2bb8dc6d8"]; /* Pi uids allowed into the admin room (the app owner's Pi account). PR #54 (H-6): UI gate only — the server list (env ADMIN_PI_UIDS, _lib.js) is authoritative for admin money actions. */
+var ADMIN_PI_UIDS = ["ffa50fa0-0cff-4e81-8914-d1a2bb8dc6d8","920ba7e8-785a-4f8e-8ef4-7a467f6cb6e7"]; /* Pi uids allowed into the admin room (the app owner's Pi account). PR #54 (H-6): UI gate only — the server list (env ADMIN_PI_UIDS, _lib.js) is authoritative for admin money actions. */
 function renderObRoleUI(){
   document.querySelectorAll("#obRoles .rolecard").forEach(function(b){
     var on = b.getAttribute("data-role")===obRole;
