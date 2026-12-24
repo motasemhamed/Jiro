@@ -177,6 +177,14 @@ async function handleGetProfile(req, res, reqId) {
     "FROM orders WHERE (buyer_uid = $1 OR seller_uid = $1) AND status <> 'cancelled' " +
     "AND pi_payment_id NOT LIKE 'test-seed:%'",
     [uid]);
+  // Midpoint feedback: seller-only fulfilment record (the deals count
+  // above mixes buyer+seller). Completed = released to this seller.
+  const sellerDealRow = await db.queryOne(
+    'SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status = \'released\')::int AS successful, ' +
+    'COUNT(*) FILTER (WHERE status IN (\'disputed\', \'partial_refund\'))::int AS disputed ' +
+    "FROM orders WHERE seller_uid = $1 AND status <> 'cancelled' " +
+    "AND pi_payment_id NOT LIKE 'test-seed:%'",
+    [uid]);
   const disputeRows = await db.query(
     'SELECT d.decision, d.status, (o.buyer_uid = $1) AS is_buyer ' +
     'FROM disputes d JOIN orders o ON o.id = d.order_id ' +
@@ -226,6 +234,7 @@ async function handleGetProfile(req, res, reqId) {
       memberSince: user && user.created_at ? new Date(user.created_at).toISOString() : null,
       stars: { overall: overall, asSeller: asSeller, asBuyer: asBuyer },
       deals: { total: dealsTotal, successful: dealsSuccessful },
+      sellerDeals: { total: sellerDealRow ? sellerDealRow.total : 0, successful: sellerDealRow ? sellerDealRow.successful : 0, disputed: sellerDealRow ? sellerDealRow.disputed : 0 },
       seriousness: seriousness,
       tier: ratingTier(dealsTotal, dealsSuccessful, disputesTotal),
       disputes: { total: disputesTotal, won: won, lost: lost, open: open },
