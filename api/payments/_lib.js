@@ -2205,7 +2205,7 @@ async function recordAdminAudit(fields) {
 // so an A2U payout can never move on a deployment whose ledger is
 // unreachable. The KV-only path is a degraded local mode and must not
 // pay A2U money without the cap.
-const A2U_DAILY_CAP_PI = 10;
+const A2U_DAILY_CAP_PI = 100;
 async function a2uDailyTotal() {
   if (!dbEnabled()) return null;
   const row = await dbm().queryOne(
