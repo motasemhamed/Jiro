@@ -123,7 +123,7 @@ async function runSourceSection() {
     assert(html.indexOf('if(err && err.message==="DEMO_LISTING") return t("zDemoNotForSale");') >= 0, 'payErrorText still maps DEMO_LISTING');
   });
 
-  await test('(a4) still 12 Vercel functions, no new api file, index.html +792 B, i18n still 930', async () => {
+  await test('(a4) still 12 Vercel functions, no new api file, index.html 2026-12-25 size, i18n still 937', async () => {
     const apiFiles = [];
     (function walk(dir) {
       for (const f of fs.readdirSync(dir)) {
@@ -137,9 +137,12 @@ async function runSourceSection() {
     eq(fns.length, 12, '12 Vercel functions (non-underscore files, got ' + fns.length + ')');
     assert(!fs.existsSync(path.join(SITE, 'api', 'disputes.js')), 'api/disputes.js was NOT recreated');
     assert(!fs.existsSync(path.join(SITE, 'api', 'extensions.js')), 'api/extensions.js was NOT recreated');
-    eq(fs.statSync(path.join(SITE, 'index.html')).size, 1470452, 'index.html is 1,470,452 B (1,469,660 + 792)');
-    assert(!fs.existsSync(path.join(__dirname, 'jiro-site', 'validation-key.txt')), 'no validation-key.txt in the scratch');
-    assert(!fs.existsSync(path.join(__dirname, 'validation-key.txt')), 'no validation-key.txt at the scratch root');
+    // 2026-12-25 audit build: staging 1,484,952 B / mainnet 1,484,913 B
+    // (mainnet lacks the second staging admin UID, -39 B).
+    const idxSize = fs.statSync(path.join(SITE, 'index.html')).size;
+    assert(idxSize === 1484952 || idxSize === 1484913, 'index.html is the 2026-12-25 build (staging 1484952 / mainnet 1484913, got ' + idxSize + ')');
+    const vk = path.join(SITE, 'validation-key.txt');
+    assert(fs.existsSync(vk) && fs.statSync(vk).size === 128, 'validation-key.txt present (128 B, branch-specific Pi validation key)');
   });
 }
 
@@ -638,7 +641,7 @@ async function runFrontendSection() {
     eq(mn.w.demoBuyAllowed(), false, 'Mainnet -> demoBuyAllowed() false');
   });
 
-  await test('(c1) i18n is still 930 keys/language, xDemoProduct present on both networks', async () => {
+  await test('(c1) i18n is still 937 keys/language, xDemoProduct present on both networks', async () => {
     for (const [name, w] of [['Testnet', tn.w], ['Mainnet', mn.w]]) {
       const STRINGS = w.STRINGS;
       const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
@@ -646,7 +649,7 @@ async function runFrontendSection() {
       for (const lang of LANGS) counts[lang] = Object.keys(STRINGS[lang] || {}).length;
       const uniq = [...new Set(Object.values(counts))];
       eq(uniq.length, 1, name + ': all languages have the same key count (got ' + JSON.stringify(counts) + ')');
-      eq(uniq[0], 930, name + ': merged count is still 930 (PR #65 adds no keys)');
+      eq(uniq[0], 937, name + ': merged count is still 937 (PR #65 adds no keys)');
       eq(STRINGS.en.xDemoProduct, 'Demo product', name + ': en xDemoProduct is authored');
     }
   });

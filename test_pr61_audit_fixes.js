@@ -154,7 +154,7 @@ async function runSourceSection() {
   await test('(a4) F2+A2U: transactional audit + cap + health markers in source', async () => {
     assert(libJs.indexOf('async function recordAdminAuditTx(tx, fields)') >= 0, 'recordAdminAuditTx exists');
     assert(libJs.indexOf('audit_write_failed') >= 0, 'the transactional writer throws audit_write_failed');
-    assert(libJs.indexOf('A2U_DAILY_CAP_PI = 10') >= 0, 'daily cap is 10 Pi');
+    assert(/A2U_DAILY_CAP_PI = (10|100);/.test(libJs), 'daily cap is 10 Pi (mainnet) / 100 Pi (staging, raised 2026-12-24)');
     assert(libJs.indexOf("kind = 'a2u'") >= 0, 'the cap reads the a2u payouts ledger');
     assert(libJs.indexOf("interval '24 hours'") >= 0, 'the cap window is rolling 24h');
     assert(listingsJs.indexOf('recordAdminAuditTx(tx') >= 0, 'listings review writes the audit in its tx');

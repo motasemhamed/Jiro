@@ -20,6 +20,7 @@ function ok(cond, label, extra) {
 process.env.PI_API_KEY = 'test-api-key';
 process.env.PRICE_SIGN_SECRET = 'test-secret-32-chars-long-abcdef'; // PR #55: signing needs the secret (no PI_API_KEY fallback)
 process.env.APP_WALLET_SEED = 'S-TEST-SEED-NOT-REAL';
+process.env.APP_NETWORK = 'testnet'; // PR #73: APP_NETWORK is required (no default) — pin the suite to testnet
 process.env.KV_REST_API_URL = 'https://fake-kv.upstash.io';
 process.env.KV_REST_API_TOKEN = 'fake-token';
 
@@ -122,6 +123,7 @@ class FakePi {
   }
   async submitPayment(id) { return 'txid-' + id; }
   async completePayment(id, txid) { return { status: { transaction_verified: true, developer_completed: true } }; }
+  async getPayment(id) { return { identifier: id, network: 'Pi Testnet', transaction: null, status: { developer_approved: true, transaction_verified: false, developer_completed: false, cancelled: false, user_cancelled: false } }; }
   async getIncompleteServerPayments() { return FakePi.incompleteList || []; }
 }
 FakePi.created = []; FakePi.n = 0; FakePi.failCreate = null; FakePi.incompleteList = [];

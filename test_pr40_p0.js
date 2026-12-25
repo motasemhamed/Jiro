@@ -114,9 +114,9 @@ async function runFrontendSection() {
     assert(/WELCOME5 = −5%/.test(w.STRINGS.en.xCouponHint), 'en xCouponHint still says WELCOME5 = −5%');
   });
 
-  await test('(a5) i18n key count unchanged at 893 per language (PR #40 adds no keys)', async () => {
+  await test('(a5) i18n key count unchanged at 937 per language (PR #40 adds no keys)', async () => {
     for (const lang of LANGS) {
-      eq(Object.keys(w.STRINGS[lang] || {}).length, 893, 'key count in ' + lang);
+      eq(Object.keys(w.STRINGS[lang] || {}).length, 937, 'key count in ' + lang);
     }
   });
 }

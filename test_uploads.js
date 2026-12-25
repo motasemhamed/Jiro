@@ -550,7 +550,8 @@ async function runFrontendSection() {
   function fakeFetch(url, opts) {
     const u = new URL(String(url), 'http://localhost');
     const method = (opts && opts.method) || 'GET';
-    const body = opts && opts.body ? JSON.parse(opts.body) : null;
+    let body = null;
+    try { body = opts && opts.body ? JSON.parse(opts.body) : null; } catch (_) { body = null; }
     fake.calls.push({ method, path: u.pathname + u.search, body });
     const ok = (obj) => Promise.resolve({
       ok: true, status: 200,
@@ -561,6 +562,13 @@ async function runFrontendSection() {
       json: async () => ({ ok: false, error: code }),
       text: async () => JSON.stringify({ ok: false, error: code }),
     });
+    // PR #47/#64: dispute/verification evidence uploads to Blob first
+    // (token from the API, then a PUT to the Blob control plane).
+    if (String(url).indexOf('data:') === 0) return Promise.resolve({ ok: true, status: 200, blob: async () => ({}), json: async () => ({}), text: async () => '' });
+    if (method === 'PUT' && u.hostname.indexOf('.blob.vercel-storage.com') >= 0) return ok({ url: String(url) + '/evidence.jpg' });
+    if (method === 'POST' && body && (body.action === 'dispute-upload-token' || body.action === 'verification-upload-token')) {
+      return ok({ ok: true, token: 'vercel_blob_client_fake', uploadUrl: 'https://store123.private.blob.vercel-storage.com/upload', apiVersion: '13' });
+    }
     if (u.pathname === '/api/orders' && method === 'GET' && u.searchParams.get('extensions') === '1') return ok({ ok: true, requests: fake.extRequests });
     if (u.pathname === '/api/orders' && method === 'GET') return ok({ ok: true, orders: [] });
     if (u.pathname === '/api/listings' && method === 'GET') return ok({ ok: true, listings: [] });
@@ -765,6 +773,9 @@ async function runFrontendSection() {
     { id: 13, uuid: 'c3000013-0000-4000-8000-000000000013', title: 'Demo no video', pricePi: 50, category: 'electronics', condition: 'used', sellerName: 'Seller One', sellerUid: SELLER, governorate: 'Cairo', city: 'Cairo', description: 'd', defects: 'None', createdAt: NOW - 40 * D, sharedPhoto: true, demo: true },
     { id: 14, uuid: 'c3000014-0000-4000-8000-000000000014', title: 'Video old', pricePi: 50, category: 'electronics', condition: 'used', sellerName: 'Seller One', sellerUid: SELLER, governorate: 'Cairo', city: 'Cairo', description: 'd', defects: 'None', createdAt: NOW - 40 * D, sharedPhoto: true, imageUrl: 'data:image/jpeg;base64,AAAAPHOTO', hasVideo: true, videoUrl: 'data:video/mp4;base64,AAAVIDEO' },
   ];
+  // PR #66: seed/demo rows hide once a complete feed has arrived; this
+  // grid test is the never-synced catalog, so clear the feed stamp.
+  if (window.syncState) window.syncState.lastCompleteFeedAt = 0;
   window.view = { name: 'home' };
   window.renderView();
   await flush();

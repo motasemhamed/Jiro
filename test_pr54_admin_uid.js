@@ -35,6 +35,12 @@ const html = fs.readFileSync(path.join(SITE, 'index.html'), 'utf-8');
 const payLibJs = fs.readFileSync(path.join(SITE, 'api', 'payments', '_lib.js'), 'utf-8');
 
 const OWNER = 'ffa50fa0-0cff-4e81-8914-d1a2bb8dc6d8';
+// 2026-12-23/25: pi-staging-new intentionally carries TWO admin uids
+// (owner + staging second, unioned with env so env cannot remove the
+// owner); pi-mainnet-new stays owner-only (env replaces the fallback).
+// This suite ships to both branches, so it pins each known shape.
+const STAGING_SECOND = '920ba7e8-785a-4f8e-8ef4-7a467f6cb6e7';
+const IS_STAGING_ADMIN = payLibJs.indexOf("const OWNER_PI_UID = '" + OWNER + ',' + STAGING_SECOND + "';") >= 0;
 const OTHER = '22222222-2222-4222-8222-222222222222';
 const THIRD = '33333333-3333-4333-8333-333333333333';
 const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
@@ -96,8 +102,13 @@ async function runSourceSection() {
   await test('(a3) api/payments/_lib.js exports ADMIN_PI_UIDS + isAdminUid with the owner fallback (PR #61 F5: the dead api/_lib.js copy is gone)', () => {
     const name = 'api/payments/_lib.js';
     const src = payLibJs;
-    assert(src.indexOf('const OWNER_PI_UID = \'' + OWNER + '\';') >= 0, name + ' has the owner uid fallback');
-    assert(src.indexOf('const ADMIN_PI_UIDS = (process.env.ADMIN_PI_UIDS || OWNER_PI_UID)') >= 0, name + ' reads ADMIN_PI_UIDS');
+    if (IS_STAGING_ADMIN) {
+      assert(src.indexOf("const OWNER_PI_UID = '" + OWNER + ',' + STAGING_SECOND + "';") >= 0, name + ' staging: owner+second uid fallback');
+      assert(src.indexOf("const ADMIN_PI_UIDS = ((process.env.ADMIN_PI_UIDS || '') + ',' + OWNER_PI_UID)") >= 0, name + ' staging: env unioned with owner list');
+    } else {
+      assert(src.indexOf('const OWNER_PI_UID = \'' + OWNER + '\';') >= 0, name + ' mainnet: owner uid fallback only');
+      assert(src.indexOf('const ADMIN_PI_UIDS = (process.env.ADMIN_PI_UIDS || OWNER_PI_UID)') >= 0, name + ' mainnet: env replaces fallback');
+    }
     assert(src.indexOf('function isAdminUid(uid) {') >= 0, name + ' defines isAdminUid');
     assert(src.indexOf('  ADMIN_PI_UIDS,\n') >= 0, name + ' exports ADMIN_PI_UIDS');
     assert(src.indexOf('  isAdminUid,\n') >= 0, name + ' exports isAdminUid');
@@ -105,7 +116,10 @@ async function runSourceSection() {
   });
 
   await test('(a4) the client admin gate uses the uid, not the username', () => {
-    assert(html.indexOf('var ADMIN_PI_UIDS = ["' + OWNER + '"];') >= 0, 'client admin list holds the owner uid');
+    const clientList = IS_STAGING_ADMIN
+      ? 'var ADMIN_PI_UIDS = ["' + OWNER + '","' + STAGING_SECOND + '"];'
+      : 'var ADMIN_PI_UIDS = ["' + OWNER + '"];';
+    assert(html.indexOf(clientList) >= 0, 'client admin list holds ' + (IS_STAGING_ADMIN ? 'owner + staging second uid' : 'the owner uid only'));
     assert(html.indexOf('ADMIN_PI_UIDS.indexOf(String(piAuth.uid)') >= 0, 'client gate checks piAuth.uid');
     assert(html.indexOf('motasemhamed') === -1, 'no motasemhamed left in index.html');
     assert(html.indexOf('ADMIN_PI_USERNAMES') === -1, 'no ADMIN_PI_USERNAMES left in index.html');
@@ -128,12 +142,14 @@ async function runLibSection() {
     const lib = freshLib('payments');
     eq(lib.isAdminUid(OWNER), true, 'owner uid granted');
     eq(lib.isAdminUid(OTHER), false, 'other uid denied');
+    eq(lib.isAdminUid(STAGING_SECOND), IS_STAGING_ADMIN, IS_STAGING_ADMIN ? 'staging second uid granted' : 'staging second uid denied on mainnet');
     eq(lib.isAdminUid('motasemhamed'), false, 'the old admin username no longer grants access');
     eq(lib.isAdminUid(null), false, 'null denied');
     eq(lib.isAdminUid(''), false, 'empty denied');
     eq(lib.isAdminUid('short'), false, 'malformed uid denied');
     eq(lib.isAdminUid('not-a-uuid'), false, 'non-uuid denied');
     assert(Array.isArray(lib.ADMIN_PI_UIDS) && lib.ADMIN_PI_UIDS.indexOf(OWNER) >= 0, 'ADMIN_PI_UIDS exported with the owner fallback');
+    eq(lib.ADMIN_PI_UIDS.length, IS_STAGING_ADMIN ? 2 : 1, 'default admin list size matches the branch');
     eq(typeof lib.isAdminUsername, 'undefined', 'isAdminUsername export is gone');
     eq(lib.ADMIN_PI_USERNAMES, undefined, 'ADMIN_PI_USERNAMES export is gone');
   });
@@ -151,11 +167,15 @@ async function runLibSection() {
     eq(out, 'true,false,true,false', 'env override: other+owner granted, malformed and username denied');
   });
 
-  await test('(b4) env set to only malformed entries grants nobody (no fallback, no fail-open)', () => {
+  await test('(b4) env set to only malformed entries: junk denied; owner per branch shape', () => {
     const libPath = path.join(SITE, 'api', 'payments', '_lib.js');
     const out = execSync('node -e "const l=require(\'' + libPath + '\'); console.log([l.isAdminUid(\'' + OWNER + '\'),l.isAdminUid(\'junk\')].join(\',\'))"',
       { encoding: 'utf8', env: Object.assign({}, process.env, { ADMIN_PI_UIDS: 'junk, also-junk' }) }).trim();
-    eq(out, 'false,false', 'malformed-only env: owner NOT granted (fallback is off when the var is set), junk denied');
+    // Staging unions env with the owner list (owner survives a bad
+    // env); mainnet env replaces the fallback (owner not granted).
+    eq(out, IS_STAGING_ADMIN ? 'true,false' : 'false,false',
+      IS_STAGING_ADMIN ? 'malformed-only env: owner still granted (staging union), junk denied'
+                       : 'malformed-only env: owner NOT granted (fallback off when var set), junk denied');
   });
 
   await test('(b5) the dead duplicate api/_lib.js is gone (PR #61 F5)', () => {
@@ -333,14 +353,15 @@ async function runFrontendSection() {
   w.lang = 'en';
   await flush();
 
-  await test('(d1) window.STRINGS is 930 keys/language (PR #56 added 4 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys)', async () => {
-    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 930, 'STRINGS key count in ' + lang);
+  await test('(d1) window.STRINGS is 937 keys/language (PR #56 added 4 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys + 7 later keys (2 PR #66 + 4 midpoint + 1 xNoReviews audit))', async () => {
+    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 937, 'STRINGS key count in ' + lang);
   });
 
-  await test('(d2) the live client admin list holds the owner uid only', async () => {
+  await test('(d2) the live client admin list matches the branch (staging 2 uids, mainnet owner only)', async () => {
     assert(Array.isArray(w.ADMIN_PI_UIDS), 'ADMIN_PI_UIDS is an array on window');
-    eq(w.ADMIN_PI_UIDS.length, 1, 'exactly one uid in the client list');
-    eq(w.ADMIN_PI_UIDS[0], OWNER, 'the uid is the owner uid');
+    eq(w.ADMIN_PI_UIDS.length, IS_STAGING_ADMIN ? 2 : 1, 'client list size matches the branch');
+    eq(w.ADMIN_PI_UIDS[0], OWNER, 'the first uid is the owner uid');
+    if (IS_STAGING_ADMIN) eq(w.ADMIN_PI_UIDS[1], STAGING_SECOND, 'the second uid is the staging second admin');
     eq(w.ADMIN_PI_USERNAMES, undefined, 'no ADMIN_PI_USERNAMES global remains');
   });
 }
