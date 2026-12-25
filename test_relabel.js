@@ -17,9 +17,8 @@
 //  (a1) xPendingReview is "Pending review" in all 10 languages (2026-12-25: pending listings are hidden until admin approval, so the label says so)
 //  (a2) xVerifyPending + yInsClaimOpen are UNTOUCHED (no over-relabel:
 //       seller verification and insurance claims really are under review)
-//  (a3) xVerifyHint no longer claims new listings wait for review before
-//       publishing (en+ar old tail gone, new tail present; other 8 new
-//       tail fragments present)
+//  (a3) xVerifyHint says unverified listings stay hidden pending review
+//       until admin approval (2026-12-25 owner decision; all 10 languages)
 //  (a4) xReviewTitle is "Listing review" — the review happens AFTER
 //       listing, not before publication
 //  (b1/b2) the dashboard card pill for a pending listing renders the new
@@ -76,11 +75,16 @@ const OLD_LABEL = {
   en: 'Listed for sale', ar: 'معروض للبيع',
 };
 const NEW_HINT_TAIL = {
-  zh: '之后再由管理员审核', hi: 'बाद में व्यवस्थापक', es: 'el administrador los revisa después',
-  fr: 'puis révisées par l', bn: 'পরে অ্যাডমিন', pt: 'revistos pelo administrador depois',
-  ru: 'проверяются администратором после этого', ur: 'ایڈمن بعد میں',
-  en: 'go live at once and are reviewed by the admin afterwards',
-  ar: 'بتتنشر فورًا وبتتراجع من الإدارة بعد النشر',
+  zh: '保持隐藏、处于待审核状态',
+  hi: 'समीक्षा लंबित रहते हुए छिपी',
+  es: 'permanecen ocultos en revisión pendiente',
+  fr: 'restent masquées en attente de révision',
+  bn: 'পর্যালোচনা মুলতবি অবস্থায় লুকানো',
+  pt: 'ficam ocultos em revisão pendente',
+  ru: 'остаются скрытыми на проверке',
+  ur: 'جائزہ زیر التوا رہتے ہوئے چھپی',
+  en: 'stay hidden pending review and do not appear for sale until the admin approves them',
+  ar: 'بتفضل مخفية قيد المراجعة ولا تظهر للبيع حتى تعتمدها الإدارة',
 };
 
 async function runFrontendSection() {
@@ -250,13 +254,13 @@ async function runFrontendSection() {
   });
 
   // ---- (a3) the verify hint no longer promises review-before-publish -----
-  await test('D8-03 (a3) xVerifyHint says listings go live at once, reviewed after', async () => {
+  await test('D8-03 (a3) xVerifyHint says listings stay hidden pending review until approval', async () => {
     const dom = bootDom(makeServer());
     const w = dom.window;
     await flush();
-    assert(!w.STRINGS.en.xVerifyHint.includes('wait for admin review before going live'), 'en old tail gone');
+    assert(!w.STRINGS.en.xVerifyHint.includes('go live at once'), 'en old tail gone');
     assert(w.STRINGS.en.xVerifyHint.includes(NEW_HINT_TAIL.en), 'en new tail present');
-    assert(!w.STRINGS.ar.xVerifyHint.includes('بتنتظر مراجعة الإدارة قبل النشر'), 'ar old tail gone');
+    assert(!w.STRINGS.ar.xVerifyHint.includes('بتتنشر فورًا'), 'ar old tail gone');
     assert(w.STRINGS.ar.xVerifyHint.includes(NEW_HINT_TAIL.ar), 'ar new tail present');
     for (const lang of ['zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur']) {
       assert(w.STRINGS[lang].xVerifyHint.includes(NEW_HINT_TAIL[lang]), 'new tail present in ' + lang + ': ' + w.STRINGS[lang].xVerifyHint.slice(-60));

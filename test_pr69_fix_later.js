@@ -123,8 +123,8 @@ async function runSourceSection() {
     // second staging admin UID, -39 B). Pin size+sha as a pair.
     const sha = crypto.createHash('sha256').update(buf).digest('hex');
     const builds = {
-      1485878: 'a6f2dde1ff155d84ff69fdc51f7eaeb769293dc6e71716ea680c59231ee5583f', // pi-staging-new lang-buttons 2026-12-25
-      1485839: '7c690bbb53c6da8347a42330ae62a6b4632108d5b4667707b806df35627f7419', // pi-mainnet-new lang-buttons 2026-12-25
+      1486421: 'e79b3fd0f41590f5c69af9b517d6d2076383145c8404b53b8ac4cf1caefaa59d', // pi-staging-new verify-hint 2026-12-25
+      1486382: '7f897aa924adfc3862b4b03cfc0292d8cb8e324eb063621dded1d1d31620bef7', // pi-mainnet-new verify-hint 2026-12-25
     };
     eq(sha, builds[buf.length], 'index.html size+sha256 is the 2026-12-25 build (got ' + buf.length + ' B)');
   });
