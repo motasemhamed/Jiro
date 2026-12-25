@@ -107,6 +107,14 @@ function cleanOpt(v, max) {
   return s === '' ? null : s;
 }
 
+// A corrupt timestamp in one row must not kill the whole feed:
+// new Date(bad).toISOString() throws RangeError, so degrade to null.
+function safeIso(v) {
+  if (!v) return null;
+  const d = new Date(v);
+  return isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 function listingRowToFeed(row, photo, priceSig) {
   return {
     id: String(row.id),
@@ -136,27 +144,35 @@ function listingRowToFeed(row, photo, priceSig) {
     // PR #59: the demo flag travels with the row — the client renders
     // the «عرض تجريبي» badge and disables buying from it.
     isDemo: !!row.is_demo,
-    createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
+    createdAt: safeIso(row.created_at),
     // WAVE 3 (cluster AB, D8-20): serve the boost so other phones see
     // it — the column exists (boosted_until) but was never written or
     // served. The client parses it to a timestamp (serverListingFromRow).
-    boostedUntil: row.boosted_until ? new Date(row.boosted_until).toISOString() : null,
+    boostedUntil: safeIso(row.boosted_until),
     priceSig: priceSig || null,
     priceSellerUid: String(row.seller_uid),
   };
 }
 
+let priceSignWarned = false;
 function computePriceSig(row) {
   // PR #55 (M-5): signing needs PRICE_SIGN_SECRET only (resolved inside
-  // signListingPrice). A missing secret is a configuration failure:
-  // rethrow price_sign_secret_missing so the feed fails loudly (500)
-  // instead of silently serving unsigned listings that can never be
-  // bought. Any other signing error still degrades to null (the
-  // listing is served without a signature, as before).
+  // signListingPrice), with no fallback. Audit fix 2026-12-25: a missing
+  // secret (or any per-row signing failure) must NOT collapse the whole
+  // catalog into an opaque 500 server_error — the old rethrow did exactly
+  // that on jiro-pi-staging. The row is served with priceSig null, which
+  // is honest: the client badges it «price not verified» and blocks
+  // buying/cart checkout until a real signature exists, so no unsigned
+  // price is ever presented as signed. The missing variable is named in
+  // the server log (once per process) and flagged in the feed response
+  // (priceSigningUnavailable) — name only, never a value.
   try {
     return lib.signListingPrice(process.env.PI_API_KEY, 'listing', String(row.id), Number(row.display_price_pi), String(row.seller_uid));
   } catch (err) {
-    if (err && err.code === 'price_sign_secret_missing') throw err;
+    if (err && err.code === 'price_sign_secret_missing' && !priceSignWarned) {
+      priceSignWarned = true;
+      try { console.error('listings: PRICE_SIGN_SECRET is not set — serving catalog unsigned (priceSig null, buying blocked)'); } catch (e) {}
+    }
     return null;
   }
 }
@@ -482,7 +498,11 @@ async function handleGetFeed(req, res, reqId) {
     'ORDER BY l.is_demo ASC, l.created_at DESC, l.title ASC LIMIT 300',
     ['photo']);
   const out = rows.map((r) => listingRowToFeed(r, r.photo, computePriceSig(r)));
-  return res.status(200).json({ ok: true, listings: out, requestId: reqId });
+  const body = { ok: true, listings: out, requestId: reqId };
+  // Audit fix 2026-12-25: name the missing config (never a value) so an
+  // unsigned catalog is diagnosable from the response, not a mystery 500.
+  if (!process.env.PRICE_SIGN_SECRET) body.priceSigningUnavailable = true;
+  return res.status(200).json(body);
 }
 
 /* PR #43: the seller's own listings (any review state) — so a seller
@@ -510,7 +530,11 @@ async function handleGetMine(req, res, reqId) {
     'ORDER BY l.created_at DESC LIMIT 300',
     ['photo', String(me.uid)]);
   const out = rows.map((r) => listingRowToFeed(r, r.photo, computePriceSig(r)));
-  return res.status(200).json({ ok: true, listings: out, requestId: reqId });
+  const body = { ok: true, listings: out, requestId: reqId };
+  // Audit fix 2026-12-25: name the missing config (never a value) so an
+  // unsigned catalog is diagnosable from the response, not a mystery 500.
+  if (!process.env.PRICE_SIGN_SECRET) body.priceSigningUnavailable = true;
+  return res.status(200).json(body);
 }
 
 async function handleGetOne(req, res, reqId) {
@@ -599,7 +623,7 @@ async function handleReviewQueue(req, res, reqId) {
   const out = rows.map((r) => {
     const row = listingRowToFeed(r, r.photo, null);
     row.reviewedByUid = r.reviewed_by_uid || null;
-    row.reviewedAt = r.reviewed_at ? new Date(r.reviewed_at).toISOString() : null;
+    row.reviewedAt = safeIso(r.reviewed_at);
     return row;
   });
   return res.status(200).json({ ok: true, listings: out, reviewEnabled: true, requestId: reqId });
