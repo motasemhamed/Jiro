@@ -24,13 +24,16 @@
 //       listing, not before publication
 //  (b1/b2) the dashboard card pill for a pending listing renders the new
 //       label in ar and in en (and never the old one)
-//  (c1) a pending listing IS visible in the store (gates aligned with the
-//       server): listingVisibleInStore + visibleForFeed + filteredListings
-//       + the home feed render
+//  (c1) PR #43 (option A, superseding option C): a pending listing is
+//       NOT public until the admin approves — listingVisibleInStore +
+//       visibleForFeed + filteredListings + the home feed all hide it.
+//       NOTE: the xPendingReview label still reads "Listed for sale"
+//       (PR #37 wording) although pending is no longer listed — wording
+//       decision for the owner, flagged 2026-12-25.
 //  (c2) an admin-REJECTED listing is still hidden (moderation preserved)
-//  (c3) publishDraft as an unverified seller ends live + visible:
-//       reviewStatus stays "pending" (value kept) and the listing passes
-//       the store gates immediately — no new gate introduced
+//  (c3) publishDraft as an unverified seller ends pending + hidden
+//       (PR #43 option A): reviewStatus "pending", store gates closed
+//       until admin approval.
 'use strict';
 
 const fs = require('fs');
@@ -306,19 +309,19 @@ async function runFrontendSection() {
   });
 
   // ---- (c1) a pending listing is visible in the store ----------------------
-  await test('D8-03 (c1) a pending listing passes the store gates + renders in the feed', async () => {
+  await test('D8-03 (c1) a pending listing is hidden from the store until approved (PR #43 option A)', async () => {
     const dom = bootDom(makeServer());
     const w = dom.window;
     const l = pendingListing(PEND_UUID);
     w.listings = [l];
     await signInAs(dom, SELLER, 'token-seller');
-    eq(w.listingVisibleInStore(l), true, 'listingVisibleInStore(pending) is true');
-    eq(w.visibleForFeed(l), true, 'visibleForFeed(pending) is true');
-    assert(w.filteredListings().some((x) => x.uuid === PEND_UUID), 'filteredListings includes the pending listing');
+    eq(w.listingVisibleInStore(l), false, 'listingVisibleInStore(pending) is false (PR #43)');
+    eq(w.visibleForFeed(l), false, 'visibleForFeed(pending) is false (PR #43)');
+    assert(!w.filteredListings().some((x) => x.uuid === PEND_UUID), 'filteredListings excludes the pending listing');
     w.view = { name: 'home' };
     w.renderView();
     await flush();
-    assert(dom.window.document.body.innerHTML.includes('Montessori Toys'), 'home feed renders the pending listing title');
+    assert(!dom.window.document.body.innerHTML.includes('Montessori Toys'), 'home feed does not render the pending listing title');
     dom.window.close();
   });
 
@@ -336,7 +339,7 @@ async function runFrontendSection() {
   });
 
   // ---- (c3) publish as an unverified seller ends live + visible -----------
-  await test('D8-03 (c3) publishDraft as unverified seller ends live + visible', async () => {
+  await test('D8-03 (c3) publishDraft as unverified seller ends pending + hidden (PR #43)', async () => {
     const dom = bootDom(makeServer());
     const w = dom.window;
     w.listings = [];
@@ -349,10 +352,10 @@ async function runFrontendSection() {
     };
     const nl = w.publishDraft(d);
     assert(nl, 'publishDraft returns the listing');
-    eq(nl.reviewStatus, 'pending', 'internal value kept as "pending" (listed, awaiting admin review)');
-    eq(w.listingVisibleInStore(nl), true, 'just-published pending listing passes the store gate');
-    eq(w.visibleForFeed(nl), true, 'just-published pending listing passes the feed gate');
-    assert(w.filteredListings().some((x) => x.uuid === nl.uuid), 'just-published listing is in filteredListings');
+    eq(nl.reviewStatus, 'pending', 'internal value kept as "pending" (awaiting admin approval, PR #43)');
+    eq(w.listingVisibleInStore(nl), false, 'just-published pending listing is held from the store gate');
+    eq(w.visibleForFeed(nl), false, 'just-published pending listing is held from the feed gate');
+    assert(!w.filteredListings().some((x) => x.uuid === nl.uuid), 'just-published listing is not in filteredListings until approved');
     dom.window.close();
   });
 }

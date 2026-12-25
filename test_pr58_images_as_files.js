@@ -376,7 +376,7 @@ async function runSourceSection() {
       assert(c.indexOf('assets/demo') === -1, 'no demo-file reference in ' + path.relative(SITE, f));
     }
     const migs = fs.readdirSync(path.join(__dirname, 'plan-b', 'migrations'));
-    assert(!migs.some((f) => f.indexOf('014-') === 0), 'no new migration file (013 is the latest — PR #59 adds 012 + 013)');
+    assert(!migs.some((f) => /^0(1[89]|[2-9][0-9])/.test(f)), 'no migration 018+ (017 is the latest, 2026-12-25)');
   });
 }
 
@@ -452,6 +452,9 @@ async function runFrontendSection() {
   });
 
   await test('(b4) the rendered page has zero data:image imgs and file-path imgs', async () => {
+    // PR #66: seed/demo rows hide once a complete feed has arrived;
+    // this is the never-synced catalog, so clear the feed stamp.
+    if (w.syncState) w.syncState.lastCompleteFeedAt = 0;
     w.setView({ name: 'home' });
     w.renderView();
     await flush();
@@ -464,11 +467,11 @@ async function runFrontendSection() {
     eq(bad.length, 0, 'no img anywhere still points at a data: URL');
   });
 
-  await test('(b5) merged i18n is 930 keys/language (PR #59 adds 1 demo key + PR #60 adds 1 welcome-back key)', async () => {
+  await test('(b5) merged i18n is 937 keys/language (PR #59 adds 1 demo key + PR #60 adds 1 welcome-back key + 7 later keys (2 PR #66 + 4 midpoint + 1 xNoReviews audit))', async () => {
     const STRINGS = w.STRINGS;
     eq(Object.keys(STRINGS).length, 10, '10 languages');
     for (const lang of LANGS) {
-      eq(Object.keys(STRINGS[lang] || {}).length, 930, 'i18n keys in ' + lang);
+      eq(Object.keys(STRINGS[lang] || {}).length, 937, 'i18n keys in ' + lang);
     }
   });
 

@@ -68,8 +68,8 @@ async function runSourceSection() {
     assert(seg.indexOf('getListingRecord') >= 0, 'the price loop uses getListingRecord (DB row, else the sign-time KV record)');
     assert(seg.indexOf('dbGetListingRow') < 0 || libJs.indexOf('const row = await getListingRecord') >= 0, 'dbGetListingRow is no longer the price source');
   });
-  await test('(a0-s2) DB3-01/B2-07: exactly one actor gate, and it sits BEFORE the payout INSERT', async () => {
-    eq((releaseJs.match(/invalid_actor/g) || []).length, 1, 'one invalid_actor gate in _release.js');
+  await test('(a0-s2) DB3-01/B2-07: actor gates (2 since PR #70), and the first sits BEFORE the payout INSERT', async () => {
+    eq((releaseJs.match(/invalid_actor/g) || []).length, 2, 'two invalid_actor gates in _release.js (executeDbPayout + atomic partial, PR #70)');
     const gate = releaseJs.indexOf('PR #46 (DB3-01/B2-07)');
     const ins = releaseJs.indexOf('INSERT INTO payouts (order_id');
     assert(gate >= 0 && ins >= 0 && gate < ins, 'the gate (' + gate + ') precedes the INSERT (' + ins + ')');

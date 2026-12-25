@@ -117,12 +117,16 @@ async function runSourceSection() {
       'the advancing path prefers the given runId over resolving by disputeId');
   });
 
-  await test('(a4) index.html is the PR #70 build (atomic partial client call, +5 B)', async () => {
+  await test('(a4) index.html is the 2026-12-25 audit build (size+sha pinned per branch)', async () => {
     const buf = fs.readFileSync(path.join(SITE, 'index.html'));
-    eq(buf.length, 1479794, 'index.html size is the PR #74 build (1,479,154 + 640)');
-    eq(crypto.createHash('sha256').update(buf).digest('hex'),
-      '0ee8a8c0307011b62dde09fed1d8774042e2d7a3edd3a337f064d876dae81acd',
-      'index.html sha256 is the PR #70 build');
+    // 2026-12-25 audit build, per branch (mainnet = staging minus the
+    // second staging admin UID, -39 B). Pin size+sha as a pair.
+    const sha = crypto.createHash('sha256').update(buf).digest('hex');
+    const builds = {
+      1484952: '05cd41703a581278eca324eb06e234a9c27e25c2b789dc8801cfa1bf185701e3', // pi-staging-new 7a94c9b
+      1484913: 'c55127b346b9640045b49a2067749f285c980c7971c1dcf7e859cdafa77cbdc3', // pi-mainnet-new 2ca8bd7
+    };
+    eq(sha, builds[buf.length], 'index.html size+sha256 is the 2026-12-25 build (got ' + buf.length + ' B)');
   });
 
   await test('(a5) invariants: 12 functions, no new api file, no migration, no validation-key', async () => {
@@ -139,12 +143,19 @@ async function runSourceSection() {
     assert(!fs.existsSync(path.join(SITE, 'api', 'disputes.js')), 'api/disputes.js was NOT recreated');
     assert(!fs.existsSync(path.join(SITE, 'api', 'extensions.js')), 'api/extensions.js was NOT recreated');
     assert(!fs.existsSync(path.join(__dirname, 'plan-b', 'migrations', '017-fix-later-bundle.sql')),
-      'no migration 017 was needed (no schema change in PR #69)');
+      'no PR #69 migration file (017-purge-pending-and-base64.sql came later, PR #68/#69 purge)');
     // validation-key.txt IS part of main (PR #59) — the invariant is
     // that PR #69 did not touch it. Never forward its contents.
     const { execSync } = require('child_process');
-    const keyDiff = execSync('git diff --quiet -- validation-key.txt; echo $?', { cwd: SITE }).toString().trim();
-    eq(keyDiff, '0', 'validation-key.txt is untouched by PR #69');
+    if (fs.existsSync(path.join(SITE, '.git'))) {
+      const keyDiff = execSync('git diff --quiet -- validation-key.txt; echo $?', { cwd: SITE }).toString().trim();
+      eq(keyDiff, '0', 'validation-key.txt is untouched by PR #69');
+    } else {
+      // Snapshot without .git: the file is intended in both branches
+      // (128 B, branch-specific); presence+size is the check available.
+      const vk = path.join(SITE, 'validation-key.txt');
+      assert(fs.existsSync(vk) && fs.statSync(vk).size === 128, 'validation-key.txt present (128 B; no .git to diff against)');
+    }
   });
 
   await test('(a6) the admin-seed fix is in the suites (no suite seeds motasemhamed)', async () => {

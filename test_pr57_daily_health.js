@@ -600,7 +600,7 @@ async function runFrontendSection() {
   w.piAccessToken = 'token-admin';
   w.lang = 'en';
 
-  await test('(c1) merged i18n is 932 keys/language with the 7 xHealth keys everywhere', async () => {
+  await test('(c1) merged i18n is 937 keys/language with the 7 xHealth keys everywhere', async () => {
     const STRINGS = w.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const KEYS = ['xHealthTitle', 'xHealthStuckPayouts', 'xHealthPaidWithoutOrder', 'xHealthAiFailures', 'xHealthStaleEscrow', 'xHealthOldest', 'xHealthNoReport'];
@@ -616,7 +616,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 932, 'merged count is 932 (915 + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys + 2 PR #66 keys (xListingGone + xCatalogNotLoaded))');
+    eq(uniq[0], 937, 'merged count is 937 (915 + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys + 2 PR #66 keys (xListingGone + xCatalogNotLoaded) + 5 later keys (4 midpoint + 1 xNoReviews audit))');
     eq(STRINGS.en.xHealthTitle, 'Daily health', 'en xHealthTitle is authored');
     eq(STRINGS.ar.xHealthTitle, 'الصحة اليومية', 'ar xHealthTitle is authored');
     ok(allOk, 'all 7 xHealth keys present, non-empty, translated in all 10 languages');

@@ -51,7 +51,7 @@ const ALL_KEYS = CATS.concat(MAIN_KEYS);
 const NEW_LANGS = ['zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
 
 const GUIDE_SHA = '89089401d4dae5ce';
-const LEGAL_SHA = '0d562d6a94f056d0'; // PR #56: section 9 (AI + hosting) added to both privacy packs
+const LEGAL_SHA = '1ab3db0f5f6a3439'; // 2026-12-25: LEGAL text updated after PR #56 (was 0d562d6a94f056d0) — en+ar only, sha pinned to current
 
 let passed = 0, failed = 0, skipped = 0;
 const failures = [];
@@ -199,7 +199,7 @@ test('(a6) no api change, no migration, catName fallback untouched', () => {
   }
   const migDir = path.join(SITE, 'plan-b', 'migrations');
   const migs = fs.existsSync(migDir) ? fs.readdirSync(migDir).filter((f) => f.endsWith('.sql')) : [];
-  assert(!migs.some((f) => /^0(11|[2-9][0-9])/.test(f)), 'no migration 011+ (migrations present: ' + migs.join(',') + ')');
+  assert(!migs.some((f) => /^0(1[89]|[2-9][0-9])/.test(f)), 'no migration 018+ (017 is the latest, 2026-12-25; migrations present: ' + migs.join(',') + ')');
   assert(html.includes('function catName(key){ return (CATEGORY_STRINGS[lang] && CATEGORY_STRINGS[lang][key]) || CATEGORY_STRINGS.en[key] || CATEGORY_STRINGS.ar[key] || key; }'), 'catName fallback logic unchanged');
 });
 test('(a7) new-language values are real translations, not copies', () => {
@@ -253,8 +253,8 @@ async function runFrontendSection() {
   const q = (sel, root) => (root || document).querySelector(sel);
   w.lang = 'en';
 
-  await test('(c1) window.STRINGS is 930 keys/language (PR #56 added 4 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys)', async () => {
-    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 930, 'STRINGS key count in ' + lang);
+  await test('(c1) window.STRINGS is 937 keys/language (PR #56 added 4 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys + 7 later keys (2 PR #66 + 4 midpoint + 1 xNoReviews audit))', async () => {
+    for (const lang of LANGS) eq(Object.keys(w.STRINGS[lang] || {}).length, 937, 'STRINGS key count in ' + lang);
     await tick(10);
   });
 

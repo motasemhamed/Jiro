@@ -96,19 +96,27 @@ async function runFrontendSection() {
     return function fakeFetch(url, opts) {
       const u = new URL(String(url), 'http://localhost');
       const method = (opts && opts.method) || 'GET';
-      const body = opts && opts.body ? JSON.parse(opts.body) : null;
+      let body = null;
+      try { body = opts && opts.body ? JSON.parse(opts.body) : null; } catch (_) { body = null; }
       const auth = (opts && opts.headers && (opts.headers.Authorization || opts.headers.authorization)) || '';
       const token = auth.replace(/^Bearer /, '');
       server.calls.push({ method, path: u.pathname + u.search, body });
       const okResp = (obj) => Promise.resolve({ ok: true, status: 200, json: async () => obj, text: async () => JSON.stringify(obj) });
       const errResp = (status, code) => Promise.resolve({ ok: false, status, json: async () => ({ ok: false, error: code }), text: async () => JSON.stringify({ ok: false, error: code }) });
       const uid = TOKEN_UID[token] || null;
+      // PR #47/#64: evidence uploads to Blob first (token + PUT).
+      if (String(url).indexOf('data:') === 0) return Promise.resolve({ ok: true, status: 200, blob: async () => ({}), json: async () => ({}), text: async () => '' });
+      if (method === 'PUT' && u.hostname.indexOf('.blob.vercel-storage.com') >= 0) return okResp({ url: String(url) + '/evidence.jpg' });
+      if (method === 'POST' && body && (body.action === 'dispute-upload-token' || body.action === 'verification-upload-token')) {
+        return okResp({ ok: true, token: 'vercel_blob_client_fake', uploadUrl: 'https://store123.private.blob.vercel-storage.com/upload', apiVersion: '13' });
+      }
       if (server.extraRoutes) {
         const r = server.extraRoutes(u, method, body, uid);
         if (r) return r.status >= 400 ? errResp(r.status, r.obj.error || 'error') : okResp(r.obj);
       }
       if (u.pathname === '/api/listings' && method === 'GET') return okResp({ ok: true, listings: server.feedRows() });
       if (u.pathname === '/api/listings' && method === 'POST') {
+        if (body && (body.action === 'review-approve' || body.action === 'review-reject')) return okResp({ ok: true });
         if (body && !body.videoUrl) return errResp(409, 'missing_listing_media');
         server.listings.set(body.uuid, Object.assign({}, body, { status: 'active', sellerUid: uid }));
         return okResp({ ok: true, displayPricePi: Math.round(body.pricePi * 1.02 * 100) / 100, status: 'active' });
@@ -1798,7 +1806,7 @@ async function runFrontendSection() {
       assert(w.STRINGS[lang].zPriceChanged, 'zPriceChanged exists in ' + lang);
     }
     assert(w.STRINGS.ar.zPriceChanged !== w.STRINGS.en.zPriceChanged, 'zPriceChanged is translated to Arabic');
-    eq(Object.keys(w.STRINGS.en).length, 893, 'the key count is 893 after the one Wave 3 key + 4 Wave 5 keys + 1 PR #38 key + 1 PR #39 key');
+    eq(Object.keys(w.STRINGS.en).length, 937, 'the key count is 937 after the one Wave 3 key + 4 Wave 5 keys + 1 PR #38 key + 1 PR #39 key');
     dom.window.close();
   });
 
@@ -1811,11 +1819,11 @@ async function runFrontendSection() {
   const W4_LANGS10 = ['en', 'ar'].concat(W4_LANGS8);
 
   // ---- No new keys in Wave 4 (the Wave 1 key reuse is kept) ---------------
-  await test('D2-00 key count is 893 (Wave 5 adds 4 keys + PR #38 adds 1 + PR #39 adds 1)', async () => {
+  await test('D2-00 key count is 937 (Wave 5 adds 4 keys + PR #38 adds 1 + PR #39 adds 1 + later keys to 937 (2026-12-25))', async () => {
     const server = makeServer();
     const dom = bootDom(server);
     const w = dom.window;
-    for (const l of W4_LANGS10) eq(Object.keys(w.STRINGS[l] || {}).length, 893, 'key count in ' + l);
+    for (const l of W4_LANGS10) eq(Object.keys(w.STRINGS[l] || {}).length, 937, 'key count in ' + l);
     dom.window.close();
   });
 
@@ -2050,7 +2058,7 @@ async function runFrontendSection() {
     q(dom, '[data-admtab="review"]').click();
     await flush();
     assert(q(dom, '[data-admtab="review"]').textContent.indexOf('(1)') >= 0, 'review badge counts the pending listing');
-    assert(q(dom, '[data-rev-ok="201"]'), 'the review queue row renders with an approve control');
+    assert(q(dom, '[data-rev-ok="' + UUID_A + '"]'), 'the review queue row renders with an approve control (keyed by uuid, PR #43)');
     dom.window.close();
   });
 
@@ -2402,12 +2410,12 @@ async function runFrontendSection() {
     const toasts = toastSpy(dom);
     let saves = 0; const origSave = w.saveState; w.saveState = function () { saves++; return origSave.call(w); };
     await openAdminTab(dom, 'review');
-    q(dom, '[data-rev-ok="201"]').click(); await flush();
+    q(dom, '[data-rev-ok="' + UUID_A + '"]').click(); await flush();
     eq(w.listings[0].reviewStatus, 'live', 'approve flips the listing live');
     assert(saves >= 1, 'approve saves immediately');
     const saved = JSON.parse(w.localStorage.getItem('jiro_state_v3'));
     assert(saved.listings.some((l) => l.id === 201 && l.reviewStatus === 'live'), 'the approval is on disk, not just in memory');
-    q(dom, '[data-rev-no="202"]').click(); await flush();
+    q(dom, '[data-rev-no="' + UUID_B + '"]').click(); await flush();
     eq(w.listings[1].reviewStatus, 'rejected', 'reject flips the listing rejected');
     assert(toasts.some((m) => m.indexOf(w.t('xReject')) >= 0 && m.indexOf('Second Item') >= 0), 'reject is toasted with the title');
     dom.window.close();
@@ -2748,31 +2756,47 @@ async function runFrontendSection() {
   // ---- Cluster AG (P1): verification documents -----------------------------
   await test('D4-08 verification requires ID photo + selfie; admin row shows the documents', async () => {
     const server = makeServer();
+    server.extraRoutes = function (u, method, body) {
+      if (u.pathname === '/api/payments/admin' && method === 'POST' && body && body.action === 'verification-submit') return { status: 200, obj: { ok: true } };
+      if (u.pathname === '/api/payments/admin' && method === 'POST' && body && body.action === 'verification-queue') {
+        return { status: 200, obj: { ok: true, verifications: [{ id: 1, username: 'seller1', idName: 'Seller One', idNumberLast4: '7890', idPhotoRef: 'https://store123.private.blob.vercel-storage.com/id.jpg', selfieRef: 'https://store123.private.blob.vercel-storage.com/selfie.jpg', videoRef: '', submittedAt: new Date().toISOString(), status: 'pending' }] } };
+      }
+      return null;
+    };
     const dom = bootDom(server);
     const w = dom.window;
     await signInAs(dom, SELLER, 'token-seller');
     w.setView({ name: 'profile' }); await flush();
-    // no verification video input exists anywhere in the form
-    assert(!q(dom, '#vf-video'), 'no verification video input exists');
+    // PR #64: an OPTIONAL verification video input exists; ID photo +
+    // selfie are the required documents, consent is the first gate.
+    assert(q(dom, '#vf-video'), 'optional verification video input exists (PR #64)');
     const files = qa(dom, '#vf-idphoto, #vf-selfie');
-    eq(files.length, 2, 'exactly two document inputs: ID photo + selfie');
-    // name + number alone are refused
+    eq(files.length, 2, 'exactly two required document inputs: ID photo + selfie');
     typeText(dom, q(dom, '#vf-name'), 'Seller One');
     typeText(dom, q(dom, '#vf-num'), '1234567890');
     q(dom, '#vf-submit').click(); await flush();
-    const err = q(dom, '#vf-err');
+    let err = q(dom, '#vf-err');
+    assert(err && err.style.display === 'block' && err.textContent.indexOf(w.t('xVerifyConsentRequired')) >= 0, 'submit without consent is refused first');
+    checkBox(dom, q(dom, '#vf-consent'), true);
+    q(dom, '#vf-submit').click(); await flush();
+    err = q(dom, '#vf-err');
     assert(err && err.style.display === 'block' && err.textContent.indexOf(w.t('saveError')) >= 0, 'photo-less submit is refused');
     eq(w.verifyQueue.length, 0, 'nothing reaches the queue without documents');
-    // with both photos the request queues, carrying the documents
+    // with both photos the documents upload to Blob and the request is
+    // submitted to the server; the local entry is metadata only.
     setFiles(dom, q(dom, '#vf-idphoto'), [photoFile(dom, 'id.jpg')]);
     setFiles(dom, q(dom, '#vf-selfie'), [photoFile(dom, 'selfie.jpg')]);
     q(dom, '#vf-submit').click();
     await waitFor(dom, () => w.verifyQueue.length === 1, 'verification request queued');
-    assert(w.verifyQueue[0].idPhoto && w.verifyQueue[0].idPhoto.indexOf('data:image') === 0, 'ID photo stored on the queue entry');
-    assert(w.verifyQueue[0].selfie && w.verifyQueue[0].selfie.indexOf('data:image') === 0, 'selfie stored on the queue entry');
-    // the admin row renders both documents
+    assert(w.verifyQueue[0].server === true, 'queue entry is the server-backed fallback');
+    assert(!w.verifyQueue[0].idPhoto && !w.verifyQueue[0].selfie, 'no document data URLs stored on this device (PR #64)');
+    const submit = server.calls.filter((c) => c.body && c.body.action === 'verification-submit')[0];
+    assert(submit && submit.body.consent === true, 'verification-submit carries explicit consent');
+    assert(submit.body.idPhotoRef.indexOf('.blob.vercel-storage.com/') >= 0 && submit.body.selfieRef.indexOf('.blob.vercel-storage.com/') >= 0, 'submit carries Blob refs, not data URLs');
+    // the admin row renders both documents from the server queue
     await openAdminTab(dom, 'verify');
-    const imgs = qa(dom, 'img[src^="data:image"]');
+    await flush();
+    const imgs = qa(dom, 'img[src*=".blob.vercel-storage.com/"]');
     assert(imgs.length >= 2, 'admin sees the ID photo + selfie thumbnails');
     dom.window.close();
   });
