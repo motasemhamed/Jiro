@@ -53,7 +53,11 @@ section('A — source markers: no fallback anywhere in api/');
   ok(paySrc.indexOf('price_sign_secret_missing') >= 0, 'A: payments/_lib.js throws price_sign_secret_missing');
   ok(paySrc.indexOf('const keys = ') === -1, 'A: payments/_lib.js verifyPriceSig has no multi-key loop');
   ok(signSrc.indexOf("err.code === 'price_sign_secret_missing'") >= 0, 'A: sign.js maps the named error to HTTP 500');
-  ok(lstSrc.indexOf("if (err && err.code === 'price_sign_secret_missing') throw err;") >= 0, 'A: listings.js computePriceSig rethrows the named error');
+  // Audit fix 2026-12-25: the feed no longer rethrows (that collapsed the
+  // whole catalog into 500 server_error when the secret was unset on
+  // jiro-pi-staging); it serves priceSig null + priceSigningUnavailable.
+  ok(lstSrc.indexOf("if (err && err.code === 'price_sign_secret_missing') throw err;") === -1, 'A: listings.js computePriceSig does not rethrow the named error');
+  ok(lstSrc.indexOf('priceSigningUnavailable') >= 0, 'A: listings.js flags priceSigningUnavailable when the secret is unset');
   ok(readme.indexOf('PI_API_KEY` is the fallback') === -1, 'A: README no longer says PI_API_KEY is the fallback');
   ok(readme.indexOf('verify accepts either key') === -1, 'A: README no longer says verify accepts either key');
   ok(readme.indexOf('no fallback') >= 0, 'A: README states the no-fallback rule');
