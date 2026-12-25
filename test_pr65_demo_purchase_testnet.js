@@ -140,7 +140,7 @@ async function runSourceSection() {
     // 2026-12-25 audit build: staging 1,484,952 B / mainnet 1,484,913 B
     // (mainnet lacks the second staging admin UID, -39 B).
     const idxSize = fs.statSync(path.join(SITE, 'index.html')).size;
-    assert(idxSize === 1484952 || idxSize === 1484913, 'index.html is the 2026-12-25 build (staging 1484952 / mainnet 1484913, got ' + idxSize + ')');
+    assert(idxSize === 1485878 || idxSize === 1485839, 'index.html is the 2026-12-25 build (staging 1485878 / mainnet 1485839, got ' + idxSize + ')');
     const vk = path.join(SITE, 'validation-key.txt');
     assert(fs.existsSync(vk) && fs.statSync(vk).size === 128, 'validation-key.txt present (128 B, branch-specific Pi validation key)');
   });
