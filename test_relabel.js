@@ -14,7 +14,7 @@
 // untouched ("pending" now means: listed, awaiting admin review).
 //
 // Tests:
-//  (a1) xPendingReview is "Listed for sale" in all 10 languages
+//  (a1) xPendingReview is "Pending review" in all 10 languages (2026-12-25: pending listings are hidden until admin approval, so the label says so)
 //  (a2) xVerifyPending + yInsClaimOpen are UNTOUCHED (no over-relabel:
 //       seller verification and insurance claims really are under review)
 //  (a3) xVerifyHint no longer claims new listings wait for review before
@@ -27,9 +27,9 @@
 //  (c1) PR #43 (option A, superseding option C): a pending listing is
 //       NOT public until the admin approves — listingVisibleInStore +
 //       visibleForFeed + filteredListings + the home feed all hide it.
-//       NOTE: the xPendingReview label still reads "Listed for sale"
-//       (PR #37 wording) although pending is no longer listed — wording
-//       decision for the owner, flagged 2026-12-25.
+//       NOTE: 2026-12-25 the owner ordered the honest label back:
+//       xPendingReview reads "Pending review" again in all 10 languages,
+//       matching the hidden-until-approved behaviour.
 //  (c2) an admin-REJECTED listing is still hidden (moderation preserved)
 //  (c3) publishDraft as an unverified seller ends pending + hidden
 //       (PR #43 option A): reviewStatus "pending", store gates closed
@@ -64,16 +64,16 @@ const PHOTO = 'data:image/jpeg;base64,AAA';
 const VIDEO = 'data:video/mp4;base64,AAA';
 
 const NEW_LABEL = {
-  zh: '已上架出售', hi: 'बिक्री के लिए सूचीबद्ध', es: 'Publicado en venta',
-  fr: 'Mis en vente', bn: 'বিক্রির জন্য তালিকাভুক্ত', pt: 'Anunciado à venda',
-  ru: 'Выставлен на продажу', ur: 'فروخت کے لیے درج',
-  en: 'Listed for sale', ar: 'معروض للبيع',
-};
-const OLD_LABEL = {
   zh: '待审核', hi: 'समीक्षा लंबित', es: 'Revisión pendiente',
   fr: 'En attente de révision', bn: 'পর্যালোচনা মুলতবি', pt: 'Revisão pendente',
   ru: 'На проверке', ur: 'جائزہ زیر التوا',
   en: 'Pending review', ar: 'قيد المراجعة',
+};
+const OLD_LABEL = {
+  zh: '已上架出售', hi: 'बिक्री के लिए सूचीबद्ध', es: 'Publicado en venta',
+  fr: 'Mis en vente', bn: 'বিক্রির জন্য তালিকাভুক্ত', pt: 'Anunciado à venda',
+  ru: 'Выставлен на продажу', ur: 'فروخت کے لیے درج',
+  en: 'Listed for sale', ar: 'معروض للبيع',
 };
 const NEW_HINT_TAIL = {
   zh: '之后再由管理员审核', hi: 'बाद में व्यवस्थापक', es: 'el administrador los revisa después',
@@ -226,7 +226,7 @@ async function runFrontendSection() {
   }
 
   // ---- (a1) the key value is the new label in all 10 languages ----------
-  await test('D8-03 (a1) xPendingReview is "Listed for sale" in all 10 languages', async () => {
+  await test('D8-03 (a1) xPendingReview is "Pending review" in all 10 languages (2026-12-25: pending listings are hidden until admin approval, so the label says so)', async () => {
     const dom = bootDom(makeServer());
     const w = dom.window;
     await flush();
@@ -276,7 +276,7 @@ async function runFrontendSection() {
   });
 
   // ---- (b1) dashboard pill in Arabic --------------------------------------
-  await test('D8-03 (b1) dashboard pill shows "معروض للبيع" for a pending listing (ar)', async () => {
+  await test('D8-03 (b1) dashboard pill shows "قيد المراجعة" for a pending listing (ar)', async () => {
     const dom = bootDom(makeServer());
     const w = dom.window;
     w.listings = [pendingListing(PEND_UUID)];
@@ -286,14 +286,14 @@ async function runFrontendSection() {
     w.renderView();
     await flush();
     const pills = qa(dom, '.pill').map((el) => el.textContent);
-    assert(pills.includes('معروض للبيع'), 'pill shows the new label, got: ' + JSON.stringify(pills));
-    assert(!pills.includes('قيد المراجعة'), 'no pill still says the old label, got: ' + JSON.stringify(pills));
-    assert(dom.window.document.body.innerHTML.includes('معروض للبيع'), 'breakdown line also uses the new label');
+    assert(pills.includes('قيد المراجعة'), 'pill shows the new label, got: ' + JSON.stringify(pills));
+    assert(!pills.includes('معروض للبيع'), 'no pill still says the old label, got: ' + JSON.stringify(pills));
+    assert(dom.window.document.body.innerHTML.includes('قيد المراجعة'), 'breakdown line also uses the new label');
     dom.window.close();
   });
 
   // ---- (b2) dashboard pill in English -------------------------------------
-  await test('D8-03 (b2) dashboard pill shows "Listed for sale" for a pending listing (en)', async () => {
+  await test('D8-03 (b2) dashboard pill shows "Pending review" for a pending listing (en)', async () => {
     const dom = bootDom(makeServer());
     const w = dom.window;
     w.listings = [pendingListing(PEND_UUID)];
@@ -303,8 +303,8 @@ async function runFrontendSection() {
     w.renderView();
     await flush();
     const pills = qa(dom, '.pill').map((el) => el.textContent);
-    assert(pills.includes('Listed for sale'), 'pill shows the new label, got: ' + JSON.stringify(pills));
-    assert(!pills.includes('Pending review'), 'no pill still says the old label, got: ' + JSON.stringify(pills));
+    assert(pills.includes('Pending review'), 'pill shows the new label, got: ' + JSON.stringify(pills));
+    assert(!pills.includes('Listed for sale'), 'no pill still says the old label, got: ' + JSON.stringify(pills));
     dom.window.close();
   });
 
