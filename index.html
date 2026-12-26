@@ -307,13 +307,21 @@ html[dir="rtl"] .switch.on .knob{transform:translateX(-1.1rem)}
 /* ── Product card actions (wishlist / save / cart / compare) ── */
 .lcard{display:flex;flex-direction:column}
 .lcard-main{display:block;width:100%;text-align:start;border:0;padding:0;background:none;color:var(--text);cursor:pointer}
-.card-actions{display:grid;grid-template-columns:1fr 1fr;gap:.45rem;padding:0 .75rem .75rem;margin-top:auto}
-.act-btn{display:inline-flex;align-items:center;justify-content:center;gap:.35rem;border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:.6rem;padding:.45rem .3rem;font-size:.78rem;font-weight:800;min-height:2.15rem}
+.card-actions{display:flex;gap:.35rem;padding:0 .75rem .75rem;margin-top:auto}
+.act-btn{flex:1 1 0;display:inline-flex;align-items:center;justify-content:center;gap:.35rem;border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:.6rem;padding:.4rem .15rem;font-size:.95rem;font-weight:800;min-height:2.15rem;cursor:pointer}
 .act-btn svg{width:1rem;height:1rem;flex:none}
 .act-btn.on{background:var(--accent);border-color:var(--accent);color:#fff}
 .act-btn.cart{background:var(--navy);border-color:var(--navy);color:#fff}
 .prod-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem}
-.prod-actions .act-btn{flex:1 1 9rem;padding:.6rem .5rem;font-size:.875rem}
+.prod-actions .act-btn{flex:1 1 0;padding:.45rem .2rem;font-size:.9rem}
+.compact-top{display:flex;gap:.5rem;align-items:stretch}
+.compact-top select{flex:1;min-width:0}
+.gearbtn{flex:none;width:2.9rem;border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:.75rem;font-size:1.15rem;cursor:pointer}
+.home-filters{margin-top:.75rem}
+.home-filters[hidden]{display:none}
+.pricerow{display:flex;justify-content:space-between;align-items:center;gap:.75rem}
+.pricerow .pr{margin-top:0;white-space:nowrap}
+.commentbox{display:flex;gap:.5rem;padding:0 .75rem .75rem}
 /* ── Cart / compare / simple lists ── */
 .cartrow{display:flex;gap:.75rem;align-items:center;border-radius:1rem;background:var(--surface);padding:.75rem;outline:1px solid var(--border)}
 .cartrow + .cartrow{margin-top:.75rem}
@@ -1005,6 +1013,7 @@ var disputes = []; var nextDisputeId = 1;
 var dispFormState = {}; /* per-order dispute form: {open, reason, ev} — survives the 30s orders re-render so an open form and its typed text are never wiped */
 var messagesByListing = {}; var nextMsgId = 1;
 var homeState = {condition:"used", category:"", gov:"", search:"", imgMatchIds:null, imgNoMatch:false};
+var homeFiltersOpen = false; /* compact UI: the \u2699 filter panel starts folded */
 var prodState = {shipping:APP_SHIPPING_PI, tax:0, phases:[], paying:false, paid:false, payError:"", coupon:null, productId:null};
 var calcState = {price:1, shipping:APP_SHIPPING_PI, tax:0};
 var chatState = {listingId:null, asSeller:false, draft:""}; /* WAVE 5 (D5-03): draft keeps the typed text across re-renders */
@@ -1202,15 +1211,40 @@ function toggleCompare(id){
 function recordHistory(id){ var i=historyIds.indexOf(id); if(i>=0) historyIds.splice(i,1); historyIds.unshift(id); if(historyIds.length>24) historyIds.length=24; }
 function refreshCardActions(root){
   (root||document).querySelectorAll("[data-wish]").forEach(function(b){ var on=wishlistIds.indexOf(Number(b.getAttribute("data-wish")))>=0; b.classList.toggle("on",on); b.setAttribute("aria-pressed",on?"true":"false"); });
-  (root||document).querySelectorAll("[data-save]").forEach(function(b){ var on=savedIds.indexOf(Number(b.getAttribute("data-save")))>=0; b.classList.toggle("on",on); b.setAttribute("aria-pressed",on?"true":"false"); var s=b.querySelector(".albl"); if(s) s.textContent=on?t("savedLbl"):t("saveItem"); });
+  (root||document).querySelectorAll("[data-save]").forEach(function(b){ var on=savedIds.indexOf(Number(b.getAttribute("data-save")))>=0; b.classList.toggle("on",on); b.setAttribute("aria-pressed",on?"true":"false"); var s=b.querySelector(".albl"); if(s) s.textContent=on?t("savedLbl"):t("saveItem"); b.title=on?t("savedLbl"):t("saveItem"); b.setAttribute("aria-label",b.title); });
   (root||document).querySelectorAll("[data-compare]").forEach(function(b){ var on=compareIds.indexOf(Number(b.getAttribute("data-compare")))>=0; b.classList.toggle("on",on); b.setAttribute("aria-pressed",on?"true":"false"); });
-  (root||document).querySelectorAll("[data-cart]").forEach(function(b){ var id=Number(b.getAttribute("data-cart")); var s=b.querySelector(".albl"); if(s) s.textContent=(cartItems[id]?t("inCart")+" ("+cartItems[id]+")":t("addToCart")); });
+  (root||document).querySelectorAll("[data-cart]").forEach(function(b){ var id=Number(b.getAttribute("data-cart")); var s=b.querySelector(".albl"); if(s) s.textContent=(cartItems[id]?t("inCart")+" ("+cartItems[id]+")":t("addToCart")); b.title=(cartItems[id]?t("inCart")+" ("+cartItems[id]+")":t("addToCart")); b.setAttribute("aria-label",b.title); });
 }
 function wireCardActions(root){
   root.querySelectorAll("[data-wish]").forEach(function(b){ b.addEventListener("click", function(){ toggleWishlist(Number(b.getAttribute("data-wish"))); refreshCardActions(root); }); });
   root.querySelectorAll("[data-save]").forEach(function(b){ b.addEventListener("click", function(){ toggleSaved(Number(b.getAttribute("data-save"))); refreshCardActions(root); }); });
   root.querySelectorAll("[data-compare]").forEach(function(b){ b.addEventListener("click", function(){ toggleCompare(Number(b.getAttribute("data-compare"))); refreshCardActions(root); }); });
   root.querySelectorAll("[data-cart]").forEach(function(b){ b.addEventListener("click", function(){ addToCart(Number(b.getAttribute("data-cart"))); refreshCardActions(root); }); });
+  root.querySelectorAll("[data-comment]").forEach(function(b){ b.addEventListener("click", function(){
+    var id=Number(b.getAttribute("data-comment"));
+    var qa=document.querySelector("#qa-q");
+    if(qa){ qa.scrollIntoView(); setTimeout(function(){ qa.focus(); },0); return; } /* product page: jump to the existing question box */
+    var card=b.closest(".lcard")||b.parentNode;
+    var box=card.querySelector(".commentbox");
+    if(box){ box.remove(); return; }
+    box=document.createElement("div"); box.className="commentbox";
+    box.innerHTML="<input class=\"inp\" placeholder=\""+esc(t("xAskQ"))+"\" style=\"flex:1;min-width:0\"/><button type=\"button\" class=\"obtn obtn-sand\">"+esc(t("xAskBtn"))+"</button>";
+    card.appendChild(box);
+    var inp=box.querySelector("input"); inp.focus();
+    box.querySelector("button").addEventListener("click", function(){
+      var q=inp.value.trim(); if(!q) return;
+      if(typeof qaByListing==="undefined") qaByListing={};
+      if(!qaByListing[id]) qaByListing[id]=[];
+      qaByListing[id].push({q:q, asker:(profile?(profile.name||profile.piUsername):""), a:"", at:Date.now()}); /* same product Q&A store as the product page */
+      if(typeof saveState==="function") saveState();
+      toast(t("xQuestionSaved")); box.remove();
+    });
+  }); });
+  root.querySelectorAll("[data-calc]").forEach(function(b){ b.addEventListener("click", function(){
+    var l=listingById(Number(b.getAttribute("data-calc"))); if(!l) return;
+    calcState.price=l.pricePi; calcState.shipping=appShippingFor(l,"shipping"); calcState.tax=appTaxFor(l);
+    setView({name:"calc"}); /* commission + tax calculator, prefilled with this product's price */
+  }); });
 }
 var ICONS = {
 heart:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20.5C7 16.5 3.5 13.3 3.5 9.6A4.6 4.6 0 0 1 8.1 5c1.6 0 3 .8 3.9 2A4.4 4.4 0 0 1 15.9 5a4.6 4.6 0 0 1 4.6 4.6c0 3.7-3.5 6.9-8.5 10.9z"/></svg>',
@@ -1228,11 +1262,14 @@ help:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1
 mail:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></svg>',
 out:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h-8v16h8M10 12h11M17 8l4 4-4 4"/></svg>'};
 function cardActionsHTML(l, cls){
+  /* Compact UI: icon-only action bar — the label lives in title + aria-label. */
   return "<div class=\""+(cls||"card-actions")+"\">"
-    + "<button type=\"button\" class=\"act-btn\" data-wish=\""+l.id+"\" aria-pressed=\"false\">"+ICONS.heart+"<span class=\"albl\">"+esc(t("addToWishlist"))+"</span></button>"
-    + "<button type=\"button\" class=\"act-btn\" data-save=\""+l.id+"\" aria-pressed=\"false\">"+ICONS.bookmark+"<span class=\"albl\">"+esc(t("saveItem"))+"</span></button>"
-    + ((listingIsDemo(l) && !demoBuyAllowed()) ? "<button type=\"button\" class=\"act-btn cart\" disabled title=\""+esc(t("zDemoNotForSale"))+"\">"+ICONS.cart+"<span class=\"albl\">"+esc(t("xDemoProduct"))+"</span></button>" : listingIsMine(l) ? "<button type=\"button\" class=\"act-btn cart\" disabled title=\""+esc(t("zOwnListing"))+"\">"+ICONS.cart+"<span class=\"albl\">"+esc(t("addToCart"))+"</span></button>" : "<button type=\"button\" class=\"act-btn cart\" data-cart=\""+l.id+"\">"+ICONS.cart+"<span class=\"albl\">"+esc(t("addToCart"))+"</span></button>") /* WAVE 5 (D6-08): your own listing's cart button is disabled up front, like the demo one — Pay was already disabled, the cart was not; PR #65: the demo cart lock is Mainnet-only */
-    + "<button type=\"button\" class=\"act-btn\" data-compare=\""+l.id+"\" aria-pressed=\"false\">"+ICONS.compare+"<span class=\"albl\">"+esc(t("compareBtn"))+"</span></button>"
+    + "<button type=\"button\" class=\"act-btn\" data-wish=\""+l.id+"\" aria-pressed=\"false\" title=\""+esc(t("addToWishlist"))+"\" aria-label=\""+esc(t("addToWishlist"))+"\">"+ICONS.heart+"</button>"
+    + "<button type=\"button\" class=\"act-btn\" data-save=\""+l.id+"\" aria-pressed=\"false\" title=\""+esc(t("saveItem"))+"\" aria-label=\""+esc(t("saveItem"))+"\">"+ICONS.bookmark+"</button>"
+    + ((listingIsDemo(l) && !demoBuyAllowed()) ? "<button type=\"button\" class=\"act-btn cart\" disabled title=\""+esc(t("zDemoNotForSale"))+"\" aria-label=\""+esc(t("xDemoProduct"))+"\">"+ICONS.cart+"</button>" : listingIsMine(l) ? "<button type=\"button\" class=\"act-btn cart\" disabled title=\""+esc(t("zOwnListing"))+"\" aria-label=\""+esc(t("addToCart"))+"\">"+ICONS.cart+"</button>" : "<button type=\"button\" class=\"act-btn cart\" data-cart=\""+l.id+"\" title=\""+esc(t("addToCart"))+"\" aria-label=\""+esc(t("addToCart"))+"\">"+ICONS.cart+"</button>") /* WAVE 5 (D6-08): your own listing's cart button is disabled up front, like the demo one — Pay was already disabled, the cart was not; PR #65: the demo cart lock is Mainnet-only */
+    + "<button type=\"button\" class=\"act-btn\" data-compare=\""+l.id+"\" aria-pressed=\"false\" title=\""+esc(t("compareBtn"))+"\" aria-label=\""+esc(t("compareBtn"))+"\">"+ICONS.compare+"</button>"
+    + "<button type=\"button\" class=\"act-btn\" data-comment=\""+l.id+"\" title=\""+esc(t("xQaTitle"))+"\" aria-label=\""+esc(t("xQaTitle"))+"\">\uD83D\uDCAC</button>"
+    + "<button type=\"button\" class=\"act-btn\" data-calc=\""+l.id+"\" title=\""+esc(t("calcTitle"))+"\" aria-label=\""+esc(t("calcTitle"))+"\">\uD83E\uDDEE</button>"
     + "</div>";
 }
 /* ================= AUTO-DISAPPEARING SIDEBAR ================= */
@@ -2671,8 +2708,7 @@ function listingCardHTML(l){
     + (img ? "<img src=\""+esc(img)+"\" alt=\""+esc(l.title)+"\"/>" : "<div class=\"noimg\">"+esc(catName(l.category))+"</div>")
     + "<div class=\"bd\"><p class=\"tt\">"+esc(l.title)+"</p>"
     + ((badges||listingIsDemo(l)) ? "<div class=\"badgerow\">"+(listingIsDemo(l) ? "<span class=\"pill\" style=\"background:var(--sand);color:var(--navy)\">"+esc(t("xDemoProduct"))+"</span>" : "")+badges+"</div>" : "")
-    + "<p class=\"pr\">"+priceLine+"</p>"
-    + "<p class=\"mt\">"+esc(t(l.condition))+" · "+esc(l.governorate)+(l.discountPct ? " · <b style=\"color:var(--danger)\">−"+Number(l.discountPct)+"%</b>" : "")+"</p>"
+    + "<div class=\"pricerow\"><p class=\"mt\">"+esc(t(l.condition))+" · "+esc(l.governorate)+(l.discountPct ? " · <b style=\"color:var(--danger)\">−"+Number(l.discountPct)+"%</b>" : "")+"</p><p class=\"pr\">"+priceLine+"</p></div>"
     + "<p class=\"mt\">"+esc(t("seller"))+": "+esc(l.sellerName)+" "+verifiedBadgeHTML(l.sellerUid||l.priceSellerUid)+"</p></div></button>"
     + cardActionsHTML(l)
     + "</div>";
@@ -2683,13 +2719,20 @@ function renderHome(m){
   var picked=list.filter(function(l){ return profile.interests.indexOf(l.category)>=0; });
   var rest=list.filter(function(l){ return profile.interests.indexOf(l.category)<0; });
   var h = appSettings.announcement ? "<p style=\"border-radius:.75rem;background:var(--navy);color:#fff;padding:.6rem .8rem;font-weight:700;font-size:.9rem;margin-bottom:.9rem\">"+esc(t("admAnnouncementLbl"))+": "+esc(appSettings.announcement)+"</p>" : "";
-  h += "<div class=\"seg\" role=\"tablist\" aria-label=\""+esc(t("condition"))+"\">"
-    + ["used","new"].map(function(c){ return "<button type=\"button\" role=\"tab\" aria-selected=\""+(homeState.condition===c)+"\" data-cond=\""+c+"\" class=\""+(homeState.condition===c?"on":"")+"\">"+esc(t(c))+"</button>"; }).join("") + "</div>";
-  h += "<div class=\"filterrow\"><label class=\"sr-only\" for=\"home-search\">"+esc(t("search"))+"</label>"
+  h += "<div class=\"compact-top\"><label class=\"sr-only\" for=\"home-cat\">"+esc(t("fCategory"))+"</label>"
+    + "<select id=\"home-cat\" class=\"inp\"><option value=\"\""+(homeState.category===""?" selected":"")+">"+esc(t("allCategories"))+"</option>"
+    + MAIN_CATS.map(function(mc){ return "<optgroup label=\""+esc(catName(mc.key))+"\"><option value=\""+mc.key+"\""+(homeState.category===mc.key?" selected":"")+">"+esc(catName(mc.key))+"</option>"
+      + mc.subs.map(function(c){ return "<option value=\""+c+"\""+(homeState.category===c?" selected":"")+">— "+esc(catName(c))+"</option>"; }).join("") + "</optgroup>"; }).join("")
+    + "</select>"
+    + "<button type=\"button\" class=\"gearbtn\" id=\"home-gear\" aria-expanded=\""+homeFiltersOpen+"\" aria-controls=\"home-filters\" title=\""+esc(t("search"))+"\" aria-label=\""+esc(t("search"))+"\">\u2699</button></div>";
+  h += "<div class=\"home-filters\" id=\"home-filters\""+(homeFiltersOpen?"":" hidden")+">"
+    + "<div class=\"seg\" role=\"tablist\" aria-label=\""+esc(t("condition"))+"\">"
+    + ["used","new"].map(function(c){ return "<button type=\"button\" role=\"tab\" aria-selected=\""+(homeState.condition===c)+"\" data-cond=\""+c+"\" class=\""+(homeState.condition===c?"on":"")+"\">"+esc(t(c))+"</button>"; }).join("") + "</div>"
+    + "<div class=\"filterrow\"><label class=\"sr-only\" for=\"home-search\">"+esc(t("search"))+"</label>"
     + "<input id=\"home-search\" class=\"inp\" placeholder=\""+esc(t("search"))+"\" value=\""+esc(homeState.search)+"\"/>"
     + "<label class=\"sr-only\" for=\"home-gov\">"+esc(t("governorate"))+"</label>"
     + "<select id=\"home-gov\" class=\"inp\"><option value=\"\">"+esc(t("governorate"))+": "+esc(t("xAllGov"))+"</option>"
-    + homeGovOptions(homeState.gov) + "</select></div>";
+    + homeGovOptions(homeState.gov) + "</select></div></div>";
   if(homeState.category!=="") h += "<div class=\"catrow\"><span class=\"chip on\">"+esc(catLabel(homeState.category))+"</span><button type=\"button\" class=\"chip\" id=\"home-cat-clear\">"+esc(t("clearBtn"))+"</button></div>";
   if(homeState.gov) h += '<div class="catrow"><span class="chip on">'+esc(t("governorate"))+': '+esc(homeState.gov)+'</span><button type="button" class="chip" id="home-gov-clear">'+esc(t("clearBtn"))+'</button></div>';
   if(priceRangeState.min!=="" || priceRangeState.max!=="") h += "<div class=\"catrow\"><span class=\"chip on\">"+esc(t("priceRangeActive"))+": "+esc(priceRangeState.min||"0")+" – "+esc(priceRangeState.max||"∞")+" π"+"</span><button type=\"button\" class=\"chip\" id=\"home-price-clear\">"+esc(t("clearBtn"))+"</button></div>";
@@ -2704,6 +2747,10 @@ function renderHome(m){
   wireCardActions(m); refreshCardActions(m);
   var pc=m.querySelector("#home-price-clear"); if(pc) pc.addEventListener("click", function(){ priceRangeState={min:"",max:""}; renderSidebar(); renderHome(m); });
   m.querySelectorAll("[data-cond]").forEach(function(b){ b.addEventListener("click", function(){ homeState.condition=b.getAttribute("data-cond"); renderHome(m); }); });
+  var gear=m.querySelector("#home-gear");
+  if(gear) gear.addEventListener("click", function(){ homeFiltersOpen=!homeFiltersOpen; var fp=m.querySelector("#home-filters"); if(fp) fp.hidden=!homeFiltersOpen; gear.setAttribute("aria-expanded",String(homeFiltersOpen)); });
+  var catSel=m.querySelector("#home-cat");
+  if(catSel) catSel.addEventListener("change", function(){ homeState.category=this.value||""; if(typeof clearImgMode==="function") clearImgMode(); renderSidebar(); renderHome(m); });
   var cc=m.querySelector("#home-cat-clear"); if(cc) cc.addEventListener("click", function(){ homeState.category=""; renderSidebar(); renderHome(m); });
   var gc=m.querySelector("#home-gov-clear"); if(gc) gc.addEventListener("click", function(){ homeState.gov=""; renderHome(m); });
   var rs=m.querySelector("#home-retry-sync"); if(rs) rs.addEventListener("click", function(){ rs.disabled=true; fetchServerListings().then(function(){ renderHome(m); }); }); /* PR #66: retry the feed pull, then re-render — a recovered network shows the catalog at once */
@@ -2742,7 +2789,7 @@ function renderProduct(m, id){
     + (l.diagnosticUrl ? "<p>🩺 "+esc(t("xViewDiagnostic"))+"</p><img src=\""+esc(l.diagnosticUrl)+"\" alt=\""+esc(t("hasDiagnostic"))+"\" style=\"width:100%;border-radius:.75rem;margin-top:.5rem\"/>" : l.hasDiagnostic ? "<p>🩺 "+esc(t("hasDiagnostic"))+(l.diagnosticNote ? " — "+esc(l.diagnosticNote) : "")+" ("+esc(t("xMediaNotAttached"))+")</p>" : "")
     + "</div></div><div>"
     + "<h1 class=\"ptitle\">"+esc(l.title)+"</h1>"
-    + "<p class=\"pmeta\">"+esc(catName(l.category))+" · "+esc(t(l.condition))+" · "+esc(t("seller"))+": "+esc(l.sellerName)+" · "+esc(t("location"))+": "+(l.city ? esc(l.city)+", " : "")+esc(l.governorate)+"</p>"
+    + "<div class=\"pricerow\"><p class=\"pmeta\">"+esc(catName(l.category))+" · "+esc(t(l.condition))+" · "+esc(t("seller"))+": "+esc(l.sellerName)+" · "+esc(t("location"))+": "+(l.city ? esc(l.city)+", " : "")+esc(l.governorate)+"</p><p class=\"pr\" style=\"font-size:1.15rem;font-weight:900;color:var(--accent)\">"+fmt(round2(displayPriceOf(l)))+" π</p></div>"
     + "<div style=\"margin-top:.45rem;display:flex;gap:.5rem;flex-wrap:wrap;align-items:center\">"+verifiedBadgeHTML(l.sellerUid||l.priceSellerUid)+"<button type=\"button\" class=\"obtn obtn-sand\" id=\"p-shop\">🏪 "+esc(t("xVisitShop"))+"</button></div>"
     + (_rrate==null ? "<p class=\"sub\" id=\"p-trustline\" style=\"margin-top:.35rem\">"+esc(t("zNoHistory"))+"</p>" : "<p class=\"sub\" id=\"p-trustline\" style=\"margin-top:.35rem\">"+esc(t("xSeriousness"))+": <b>"+_rrate+"%</b> · "+_rst.deals+" "+esc(t("admDeals"))+(_rtier?" · "+esc(t(_rtier.key)):"")+"</p>")
     + "<div class=\"pricebox\"><div class=\"prow\"><span class=\"k\">"+esc(t("sellerPrice"))+"</span><span>"+fmt(l.pricePi)+" π"+"</span></div>"
@@ -7182,13 +7229,14 @@ function productExtrasHTML(l){
     + "<label><input type=\"radio\" name=\"del-method\" value=\"shipping\""+(prodState.method!=="pickup"?" checked":"")+"/>"+esc(t("xShipMethod"))+"</label>"
     + "<label><input type=\"radio\" name=\"del-method\" value=\"pickup\""+(prodState.method==="pickup"?" checked":"")+"/>"+esc(t("xPickupMethod"))+"</label></div>"
     + (prodState.method==="pickup" ? "<p class=\"hint\" style=\"margin-top:.4rem\">"+esc(t("xPickupHint"))+"</p>" : "")
-    + "<h3 class=\"subh\">"+esc(t("xShipCalc"))+"</h3><p class=\"hint\">"+esc(t("xShipCalcHint"))+"</p>"
+    + "<button type=\"button\" class=\"obtn obtn-sand\" id=\"sc-toggle\" aria-expanded=\"false\" aria-controls=\"sc-body\" style=\"margin-top:.8rem\">"+esc(t("xShipCalc"))+" ▾</button>"
+    + "<div id=\"sc-body\" hidden><p class=\"hint\" style=\"margin-top:.4rem\">"+esc(t("xShipCalcHint"))+"</p>"
     + "<div class=\"co-grid\">"
     + "<div><label class=\"fl\" for=\"sc-w\">"+esc(t("xWeight"))+"</label><input id=\"sc-w\" class=\"inp\" type=\"text\" inputmode=\"decimal\" min=\"0\" step=\"0.1\" value=\"1\"/></div>"
     + "<div><label class=\"fl\" for=\"sc-l\">"+esc(t("xLength"))+"</label><input id=\"sc-l\" class=\"inp\" type=\"text\" inputmode=\"decimal\" min=\"0\" value=\"30\"/></div>"
     + "<div><label class=\"fl\" for=\"sc-wd\">"+esc(t("xWidth"))+"</label><input id=\"sc-wd\" class=\"inp\" type=\"text\" inputmode=\"decimal\" min=\"0\" value=\"20\"/></div>"
     + "<div><label class=\"fl\" for=\"sc-h\">"+esc(t("xHeight"))+"</label><input id=\"sc-h\" class=\"inp\" type=\"text\" inputmode=\"decimal\" min=\"0\" value=\"10\"/></div></div>"
-    + "<button type=\"button\" class=\"obtn obtn-sand\" id=\"sc-calc\" style=\"margin-top:.6rem\">"+esc(t("xCalcShipBtn"))+"</button>"
+    + "<button type=\"button\" class=\"obtn obtn-sand\" id=\"sc-calc\" style=\"margin-top:.6rem\">"+esc(t("xCalcShipBtn"))+"</button></div>"
     + "<label class=\"checkline\" style=\"margin-top:.8rem\"><input type=\"checkbox\" id=\"co-insurance\""+(prodState.insurance?" checked":"")+"/>"+esc(t("xInsurance"))+"</label>"
     + "<p class=\"hint\">"+esc(t("xInsuranceNote"))+"</p>"
     + "</section>";
@@ -7317,6 +7365,8 @@ function wireProductExtras(m, l){
     prodState.shipping=appShippingFor(l, r.value); /* app rule — never buyer-set */
     renderProduct(m, l.id);
   }); });
+  var scT=m.querySelector("#sc-toggle");
+  if(scT) scT.addEventListener("click", function(){ var sb=m.querySelector("#sc-body"); if(sb){ sb.hidden=!sb.hidden; scT.setAttribute("aria-expanded",String(!sb.hidden)); } });
   var sc=m.querySelector("#sc-calc");
   if(sc) sc.addEventListener("click", function(){
     var w=Number(m.querySelector("#sc-w").value)||0, L=Number(m.querySelector("#sc-l").value)||0, W=Number(m.querySelector("#sc-wd").value)||0, H=Number(m.querySelector("#sc-h").value)||0;
@@ -7950,7 +8000,7 @@ var _renderHome = renderHome;
 var renderHome = function(m){
   _renderHome(m);
   runAlertChecks();
-  var panel="<section class=\"checkout\" style=\"margin-bottom:1rem\" aria-label=\""+esc(t("xSavedSearches"))+"\"><h2 style=\"font-size:1rem\">🔔 "+esc(t("xSavedSearches"))+"</h2>"
+  var panel="<section class=\"checkout\" style=\"margin-top:1rem\" aria-label=\""+esc(t("xSavedSearches"))+"\"><h2 style=\"font-size:1rem\">🔔 "+esc(t("xSavedSearches"))+"</h2>"
     + "<p class=\"hint\" style=\"margin-top:.3rem\">"+esc(t("xCurrentSearch"))+": <b>"+esc(homeState.search||catName(homeState.category||"")||"—")+"</b> · "+esc(t(homeState.condition))+(homeState.gov ? " · "+esc(homeState.gov) : "")+"</p>"
     + "<div style=\"display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.55rem\">"
     + "<button type=\"button\" class=\"obtn obtn-sand\" id=\"ss-save\">"+esc(t("xSaveSearch"))+"</button>"
@@ -7963,7 +8013,7 @@ var renderHome = function(m){
           + "<button type=\"button\" class=\"mini-btn warn\" data-ss-del=\""+s.id+"\" aria-label=\""+esc(t("removeBtn"))+"\">×</button></div>";
       }).join("")+"</div>" : "<p class=\"hint\" style=\"margin-top:.5rem\">"+esc(t("xNoSavedSearches"))+"</p>")
     + "</section>";
-  m.insertAdjacentHTML("afterbegin", panel);
+  var _hf=m.querySelector("#home-filters"); if(_hf) _hf.insertAdjacentHTML("beforeend", panel); else m.insertAdjacentHTML("afterbegin", panel);
   var sv=m.querySelector("#ss-save");
   if(sv) sv.addEventListener("click", function(){
     savedSearches.unshift({id:nextSearchId++, q:homeState.search, category:homeState.category, condition:homeState.condition, gov:homeState.gov, at:Date.now()});
@@ -7995,7 +8045,7 @@ var renderHome = function(m){
     var leaveImgMode=function(e){
       if(!homeState.imgMatchIds && !homeState.imgNoMatch) return;
       var tg=e.target;
-      if(tg && tg.closest && (tg.closest("[data-cond]") || tg.id==="home-cat-clear" || tg.id==="home-gov-clear" || tg.id==="home-price-clear" || tg.id==="home-search" || tg.id==="home-gov")) clearImgMode();
+      if(tg && tg.closest && (tg.closest("[data-cond]") || tg.id==="home-cat-clear" || tg.id==="home-gov-clear" || tg.id==="home-price-clear" || tg.id==="home-search" || tg.id==="home-gov" || tg.id==="home-cat")) clearImgMode();
     };
     m.addEventListener("click", leaveImgMode, true);
     m.addEventListener("input", leaveImgMode, true);
