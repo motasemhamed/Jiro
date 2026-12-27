@@ -492,10 +492,10 @@ async function handleGetFeed(req, res, reqId) {
     // (PR #59: the old clause did NOT exempt them — a video-less demo
     // row older than 30 days would have vanished).
     "AND NOT (NOT l.has_video AND NOT l.is_demo AND l.created_at < now() - interval '30 days') " +
-    // PR #59: real listings first, demo rows after; 300 covers the 270
-    // demo products plus the real store (the old LIMIT 50 would have
+    // PR #59: real listings first, demo rows after; 600 covers the 478
+    // catalog products plus the real store (the old LIMIT 50 would have
     // cut most demo rows out of the feed entirely).
-    'ORDER BY l.is_demo ASC, l.created_at DESC, l.title ASC LIMIT 300',
+    'ORDER BY l.is_demo ASC, l.created_at DESC, l.title ASC LIMIT 600',
     ['photo']);
   const out = rows.map((r) => listingRowToFeed(r, r.photo, computePriceSig(r)));
   const body = { ok: true, listings: out, requestId: reqId };
@@ -524,10 +524,10 @@ async function handleGetMine(req, res, reqId) {
     '(SELECT m.storage_ref FROM listing_media m WHERE m.listing_id = l.id AND m.kind = $1 ORDER BY m.created_at ASC LIMIT 1) AS photo ' +
     'FROM listings l LEFT JOIN users u ON u.pi_uid = l.seller_uid ' +
     "WHERE l.seller_uid = $2 AND l.status = 'active' AND l.legacy_stub = FALSE " +
-    // PR #59: the owner has 271 rows (1 real + 270 demo) — the old
+    // PR #59: the owner has 478+ rows — the old
     // LIMIT 50 would have hidden most of their own listings, and the
     // old is_demo filter hid every demo row from its own seller.
-    'ORDER BY l.created_at DESC LIMIT 300',
+    'ORDER BY l.created_at DESC LIMIT 600',
     ['photo', String(me.uid)]);
   const out = rows.map((r) => listingRowToFeed(r, r.photo, computePriceSig(r)));
   const body = { ok: true, listings: out, requestId: reqId };
