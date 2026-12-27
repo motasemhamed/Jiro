@@ -1669,7 +1669,7 @@ function attachSellerVideoFile(file, onProgress, done, opts){
     readFile();
   });
 }
-function allListings(){ return listings.concat(typeof serverListings!=="undefined" ? serverListings : []); } /* Phase 2: local listings + server feed */
+function allListings(){ var server=(typeof serverListings!=="undefined" ? serverListings : []); var hasServerDemo=server.some(function(l){ return l && l.demo; }); var local=hasServerDemo ? listings.filter(function(l){ return !(l && l.demo && l.id>=1 && l.id<=42); }) : listings; return local.concat(server); } /* Server demo catalog replaces the 42-item local seed; never show both. */
 function sortedListings(){ return allListings().slice().sort(function(a,b){ return (b.createdAt||0)-(a.createdAt||0) || b.id-a.id; }); }
 
 /* ================= PI SDK + PI PAYMENTS (Pi payment docs flow) =================
