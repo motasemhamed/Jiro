@@ -190,6 +190,113 @@ function isEvidenceRef(ref, orderId) {
   if (ref.indexOf('data:') === 0) return true; // legacy base64
   return isBlobUrl(ref, orderId);
 }
+// Stage proof photos (2026-12-27): shipped/received photos live in the
+// existing private Blob store; their refs live in the existing
+// user_state table (collection orderStagePhotos, key = server order id,
+// one row per party). No new endpoint, table or paid storage. Both
+// parties' rows merge on read; the dispute detail carries them too.
+const STAGE_PHOTO_STAGES = ['shipped', 'received'];
+const STAGE_PHOTO_MAX_PER_STAGE = 6;
+function isStagePhotoRef(ref, orderId, stage) {
+  if (typeof ref !== 'string' || ref.length > BLOB_MAX_URL_CHARS) return false;
+  let u; try { u = new URL(ref); } catch (_) { return false; }
+  return u.protocol === 'https:' && u.hostname.endsWith('.blob.vercel-storage.com') &&
+    u.pathname.indexOf('/stage-photos/' + orderId + '/' + stage + '-photo') === 0;
+}
+async function stagePhotosForOrders(orderIds) {
+  const byOrder = {};
+  if (!orderIds.length) return byOrder;
+  let rows = [];
+  try {
+    rows = await db.query(
+      "SELECT user_uid, item_key, payload FROM user_state WHERE collection = 'orderStagePhotos' AND item_key = ANY($1::text[])",
+      [orderIds]);
+  } catch (_) { return byOrder; }
+  for (const row of rows || []) {
+    const list = row.payload && Array.isArray(row.payload.photos) ? row.payload.photos : [];
+    for (const ph of list) {
+      if (!ph || STAGE_PHOTO_STAGES.indexOf(ph.stage) < 0 || !isStagePhotoRef(ph.ref, row.item_key, ph.stage)) continue;
+      const proxied = lib.blobMediaProxyUrl(ph.ref);
+      if (!proxied) continue;
+      (byOrder[row.item_key] = byOrder[row.item_key] || []).push(
+        { stage: ph.stage, ref: proxied, by: String(row.user_uid), at: ph.at || null });
+    }
+  }
+  for (const k of Object.keys(byOrder)) {
+    byOrder[k].sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')));
+    byOrder[k] = byOrder[k].slice(0, STAGE_PHOTO_MAX_PER_STAGE * 2);
+  }
+  return byOrder;
+}
+async function stagePhotoOrder(req, res, reqId, stage) {
+  const accessToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!accessToken) { lib.genericError(res, 401, 'missing_access_token', reqId); return null; }
+  const body = req.body || {};
+  const orderId = typeof body.orderId === 'string' ? body.orderId.trim() : '';
+  if (!lib.isValidPiUid(orderId) || STAGE_PHOTO_STAGES.indexOf(stage) < 0) {
+    lib.genericError(res, 400, 'bad_stage_photo', reqId); return null;
+  }
+  const me = await lib.piGetMe(accessToken);
+  if (!me) { lib.genericError(res, 401, 'invalid_access_token', reqId); return null; }
+  const order = await db.queryOne(
+    'SELECT id, server_order_id, buyer_uid, seller_uid, status, network FROM orders WHERE server_order_id = $1', [orderId]);
+  if (!order) { lib.genericError(res, 404, 'order_not_found', reqId); return null; }
+  if (order.network !== db.network()) { lib.genericError(res, 422, 'wrong_network', reqId); return null; }
+  const isAdmin = lib.isAdminUid(me.uid);
+  const allowed = isAdmin || (stage === 'shipped' ? order.seller_uid === me.uid : order.buyer_uid === me.uid);
+  if (!allowed) { lib.genericError(res, 403, 'not_a_party', reqId); return null; }
+  if (['escrow_paid', 'shipped', 'delivered', 'dispute_open'].indexOf(order.status) < 0) {
+    lib.genericError(res, 409, 'stage_photo_closed', reqId); return null;
+  }
+  return { me, order, orderId };
+}
+async function handleStagePhotoToken(req, res, reqId) {
+  const stage = typeof (req.body || {}).stage === 'string' ? req.body.stage.trim() : '';
+  const contentType = typeof (req.body || {}).contentType === 'string' ? req.body.contentType.trim().toLowerCase() : '';
+  if (contentType !== 'image/jpeg') return lib.genericError(res, 400, 'bad_content_type', reqId);
+  const ctx = await stagePhotoOrder(req, res, reqId, stage);
+  if (!ctx) return;
+  const rwToken = process.env.BLOB_READ_WRITE_TOKEN || '';
+  if (!rwToken) return lib.genericError(res, 500, 'blob_not_configured', reqId);
+  const pathname = 'stage-photos/' + ctx.orderId + '/' + stage + '-photo.jpg';
+  let token;
+  try {
+    token = await generateClientTokenFromReadWriteToken({
+      token: rwToken, pathname: pathname, allowedContentTypes: ['image/jpeg'],
+      maximumSizeInBytes: BLOB_MAX_BYTES.photo,
+      validUntil: Date.now() + BLOB_TOKEN_TTL_MS, addRandomSuffix: true,
+    });
+  } catch (err) {
+    try { console.error('blob token error [' + reqId + ']:', String((err && err.message) || err)); } catch (e) {}
+    return lib.genericError(res, 500, 'blob_token_failed', reqId);
+  }
+  return res.status(200).json({ ok: true, token: token, pathname: pathname,
+    uploadUrl: BLOB_API_URL + '/?pathname=' + encodeURIComponent(pathname),
+    apiVersion: BLOB_API_VERSION,
+    expiresAt: new Date(Date.now() + BLOB_TOKEN_TTL_MS).toISOString(), requestId: reqId });
+}
+async function handleStagePhotoSave(req, res, reqId) {
+  const stage = typeof (req.body || {}).stage === 'string' ? req.body.stage.trim() : '';
+  const ref = typeof (req.body || {}).ref === 'string' ? req.body.ref.trim() : '';
+  const ctx = await stagePhotoOrder(req, res, reqId, stage);
+  if (!ctx) return;
+  if (!isStagePhotoRef(ref, ctx.orderId, stage)) return lib.genericError(res, 400, 'bad_stage_photo_ref', reqId);
+  const existing = await db.queryOne(
+    "SELECT payload FROM user_state WHERE user_uid = $1 AND collection = 'orderStagePhotos' AND item_key = $2",
+    [String(ctx.me.uid), ctx.orderId]);
+  const photos = existing && existing.payload && Array.isArray(existing.payload.photos)
+    ? existing.payload.photos.filter((x) => x && STAGE_PHOTO_STAGES.indexOf(x.stage) >= 0 && isStagePhotoRef(x.ref, ctx.orderId, x.stage)) : [];
+  if (photos.some((x) => x.ref === ref)) return res.status(200).json({ ok: true, duplicate: true, requestId: reqId });
+  if (photos.filter((x) => x.stage === stage).length >= STAGE_PHOTO_MAX_PER_STAGE) {
+    return lib.genericError(res, 409, 'stage_photo_limit', reqId);
+  }
+  photos.push({ stage: stage, ref: ref, at: new Date().toISOString() });
+  await db.query(
+    'INSERT INTO user_state (user_uid, collection, item_key, payload, updated_at) VALUES ($1, $2, $3, $4::jsonb, now()) ' +
+    'ON CONFLICT (user_uid, collection, item_key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = now()',
+    [String(ctx.me.uid), 'orderStagePhotos', ctx.orderId, JSON.stringify({ photos: photos })]);
+  return res.status(200).json({ ok: true, stage: stage, count: photos.filter((x) => x.stage === stage).length, requestId: reqId });
+}
 
 // F11 extension requests (moved verbatim from api/extensions.js).
 const DAY_MS = 24 * 3600 * 1000;
@@ -350,6 +457,8 @@ async function handleGet(req, res, reqId) {
     'ORDER BY o.created_at DESC LIMIT 50',
     [String(me.uid)]);
   const out = rows.map(mapOrderRow);
+  const stagePhotos = await stagePhotosForOrders(out.map((o) => o.serverOrderId));
+  for (const o of out) o.stagePhotos = stagePhotos[o.serverOrderId] || [];
   return res.status(200).json({ ok: true, orders: out, requestId: reqId });
 }
 
@@ -462,6 +571,12 @@ async function handlePost(req, res, reqId) {
   }
   if (action === 'dispute-upload-token') {
     return await handleDisputeUploadToken(req, res, reqId);
+  }
+  if (action === 'stage-photo-token') {
+    return await handleStagePhotoToken(req, res, reqId);
+  }
+  if (action === 'stage-photo-save') {
+    return await handleStagePhotoSave(req, res, reqId);
   }
   if (action === 'extension-request' || action === 'extension-decide' ||
       action === 'extension-escalate' || action === 'extension-support-decide') {
@@ -1244,11 +1359,10 @@ async function handleDisputeDetail(req, res, reqId, me) {
   // (no Blob token to sign with) renders as no image, never as a bare
   // private URL.
   const evProxied = (ev || []).map((e) => Object.assign({}, e, { storage_ref: lib.blobMediaProxyUrl(e.storage_ref) }));
-  return res.status(200).json({
-    ok: true,
-    dispute: mapDisputeRow(row, evProxied, isAdmin, true),
-    requestId: reqId,
-  });
+  const dispute = mapDisputeRow(row, evProxied, isAdmin, true);
+  const stagePhotos = await stagePhotosForOrders([String(row.server_order_id)]);
+  dispute.stagePhotos = stagePhotos[String(row.server_order_id)] || [];
+  return res.status(200).json({ ok: true, dispute: dispute, requestId: reqId });
 }
 
 async function handleExtensionPost(req, res, reqId) {
