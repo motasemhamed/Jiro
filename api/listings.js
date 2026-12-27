@@ -115,6 +115,64 @@ function safeIso(v) {
   return isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+
+/* Catalog images fix 2026-12-27: demo catalog photos are external
+   store CDN URLs, but the app CSP img-src is 'self' data: blob-storage
+   only, so Pi Browser blocked every catalog photo (alt text shown).
+   Serve external photos same-origin through this file (no new
+   endpoint): feed rows rewrite an external photo ref to
+   /api/listings?action=img&id=<uuid>&n=<photo index>, and the img
+   action streams the bytes. The upstream URL comes ONLY from the
+   listing_media row in the DB (never from the request), https only,
+   image content-type only, size-capped. */
+function isExternalPhotoRef(ref) {
+  return typeof ref === 'string' && /^https:\/\//i.test(ref) && !lib.isBlobHostUrl(ref);
+}
+function proxiedPhotoRef(listingId, ref, n) {
+  if (!isExternalPhotoRef(ref)) return ref || null;
+  return '/api/listings?action=img&id=' + encodeURIComponent(String(listingId)) + '&n=' + (n || 0);
+}
+const imgBuckets = new Map();
+function imgRateLimited(req) {
+  const ip = String((req.headers && (req.headers['x-real-ip'] || req.headers['x-forwarded-for'])) || 'unknown').split(',').pop().trim();
+  const now = Date.now();
+  const b = imgBuckets.get(ip);
+  if (!b || b.resetAt <= now) { imgBuckets.set(ip, { count: 1, resetAt: now + 60000 }); return false; }
+  b.count += 1;
+  return b.count > 600;
+}
+async function handleImageProxy(req, res, reqId) {
+  const q = req.query || {};
+  const id = typeof q.id === 'string' ? q.id.trim() : '';
+  const n = Math.min(20, Math.max(0, parseInt(q.n, 10) || 0));
+  if (!isUuid(id)) return lib.genericError(res, 400, 'bad_listing_id', reqId);
+  if (imgRateLimited(req)) return lib.genericError(res, 429, 'rate_limited', reqId);
+  const row = await db.queryOne(
+    "SELECT m.storage_ref AS ref FROM listing_media m JOIN listings l ON l.id = m.listing_id " +
+    "WHERE m.listing_id = $1 AND m.kind = 'photo' AND l.status = 'active' " +
+    'ORDER BY m.created_at ASC LIMIT 1 OFFSET $2', [id, n]);
+  const ref = row && row.ref;
+  if (!isExternalPhotoRef(ref)) return lib.genericError(res, 404, 'image_not_found', reqId);
+  let host = '';
+  try { host = new URL(ref).hostname.toLowerCase(); } catch (_) {}
+  if (!host || host === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.endsWith('.local') || host.endsWith('.internal')) {
+    return lib.genericError(res, 404, 'image_not_found', reqId);
+  }
+  const upstream = await fetch(ref, { redirect: 'follow', signal: AbortSignal.timeout(10000) });
+  const type = String(upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (!upstream.ok || type.indexOf('image/') !== 0) {
+    return lib.genericError(res, 502, 'image_upstream_failed', reqId);
+  }
+  const buf = Buffer.from(await upstream.arrayBuffer());
+  if (!buf.length || buf.length > 8 * 1024 * 1024) {
+    return lib.genericError(res, 502, 'image_upstream_failed', reqId);
+  }
+  res.setHeader('Content-Type', type);
+  res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=31536000, immutable');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.status(200).send(buf);
+}
+
 function listingRowToFeed(row, photo, priceSig) {
   return {
     id: String(row.id),
@@ -134,7 +192,7 @@ function listingRowToFeed(row, photo, priceSig) {
     hasDiagnostic: !!row.has_diagnostic,
     country: row.country || null,
     city: row.city || null,
-    photo: photo || null,
+    photo: proxiedPhotoRef(row.id, photo, 0),
     photoCount: row.photo_count != null ? Number(row.photo_count) : 0,
     status: row.status,
     // PR #43: the review state travels with the row (null when the
@@ -559,7 +617,7 @@ async function handleGetOne(req, res, reqId) {
     [id]);
   const firstPhoto = (media.filter((m) => m.kind === 'photo')[0] || {}).storage_ref || null;
   const out = listingRowToFeed(row, firstPhoto, computePriceSig(row));
-  out.media = media.map((m) => ({ kind: m.kind, ref: m.storage_ref }));
+  let _pn = 0; out.media = media.map((m) => ({ kind: m.kind, ref: m.kind === 'photo' ? proxiedPhotoRef(row.id, m.storage_ref, _pn++) : m.storage_ref }));
   return res.status(200).json({ ok: true, listing: out, requestId: reqId });
 }
 
@@ -605,7 +663,7 @@ async function handleReviewQueue(req, res, reqId) {
       [q.id.trim()]);
     const firstPhoto = (media.filter((m) => m.kind === 'photo')[0] || {}).storage_ref || null;
     const out = listingRowToFeed(one, firstPhoto, computePriceSig(one));
-    out.media = media.map((m) => ({ kind: m.kind, ref: m.storage_ref }));
+    let _pn = 0; out.media = media.map((m) => ({ kind: m.kind, ref: m.kind === 'photo' ? proxiedPhotoRef(one.id, m.storage_ref, _pn++) : m.storage_ref }));
     return res.status(200).json({ ok: true, listing: out, requestId: reqId });
   }
   if (!(await reviewEnabled())) {
@@ -634,6 +692,13 @@ module.exports = async (req, res) => {
   const reqId = lib.newRequestId();
   if (!lib.dbEnabled()) {
     return lib.genericError(res, 500, 'server_not_configured', reqId);
+  }
+  // Catalog image proxy: bypasses the 30/min listings bucket (one
+  // page load asks for many photos; CDN caches them after first hit)
+  // and carries its own 600/min/IP cap inside handleImageProxy.
+  if (req.method === 'GET' && req.query && req.query.action === 'img') {
+    try { return await handleImageProxy(req, res, reqId); }
+    catch (err) { return lib.genericError(res, 502, 'image_upstream_failed', reqId); }
   }
   // F5: rate limiting (per endpoint + client IP; 429 + Retry-After).
   if (await lib.checkRateLimit(req, res, 'listings')) return;
