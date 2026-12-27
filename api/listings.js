@@ -158,7 +158,7 @@ async function handleImageProxy(req, res, reqId) {
   if (!host || host === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.endsWith('.local') || host.endsWith('.internal')) {
     return lib.genericError(res, 404, 'image_not_found', reqId);
   }
-  const upstream = await fetch(ref, { redirect: 'follow', signal: AbortSignal.timeout(10000) });
+  const upstream = await fetch(ref, { redirect: 'follow', signal: AbortSignal.timeout(10000), headers: { 'User-Agent': 'Mozilla/5.0 (compatible; JiroCatalog/1.0)', Accept: 'image/*' } });
   const type = String(upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
   if (!upstream.ok || type.indexOf('image/') !== 0) {
     return lib.genericError(res, 502, 'image_upstream_failed', reqId);
