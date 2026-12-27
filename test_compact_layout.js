@@ -125,9 +125,10 @@ const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles:
   click(q('[data-comment="1"]'));
   await tick(30);
   ok(window.__scrolled === 'qa-q', '5c product comment icon jumps to the question box'); // jsdom never moves activeElement; scroll target is the proof, focus() runs for real browsers
+  click(q('[data-action-panel-btn="buy"]')); await tick(20);
   const scBody = q('#sc-body'), scToggle = q('#sc-toggle');
   ok(scToggle && scBody && scBody.hidden === true && q('input[name="del-method"]') && q('#co-insurance') && q('.break .total'),
-    '6b shipping calculator folded; delivery method, insurance, totals visible');
+    '6b buy panel opens delivery method, insurance, totals; shipping calculator folded');
   click(scToggle);
   ok(scBody.hidden === false && q('#sc-calc', scBody), '6c shipping calculator opens behind its button');
 
