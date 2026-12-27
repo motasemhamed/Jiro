@@ -52,19 +52,32 @@ const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles:
   window.renderView();
   await tick(50);
 
-  // 1: category dropdown
-  const cat = q('#home-cat');
-  ok(cat && cat.querySelector('option[value=""]') && cat.querySelector('optgroup option[value="electronics_main"]') && cat.querySelector('option[value="phones"]'),
-    '1a category dropdown has all + main + sub categories');
-  cat.value = 'phones';
-  cat.dispatchEvent(new window.Event('change', { bubbles: true }));
+  // 1: category menu — tidy rows, no duplicated group titles, no dashes
+  const cat = q('#home-cat'), menu = q('#home-cat-menu');
+  const rows = qa('[data-cat]', menu);
+  const values = rows.map((b) => b.getAttribute('data-cat'));
+  ok(cat && menu && menu.hidden === true && rows.length === 28 && new Set(values).size === 28
+    && qa('.catrowbtn.main', menu).length === 7 && qa('.catrowbtn.sub', menu).length === 21
+    && !menu.querySelector('optgroup') && !menu.textContent.includes('—'),
+    '1a category menu: all + 6 main + 21 sub, each once, no group titles or dashes');
+  ok(html.includes('.catmenu{') && html.includes('max-height:min(55vh,24rem)') && html.includes('overflow-y:auto')
+    && html.includes('.catrowbtn.main{font-weight:800') && html.includes('.catrowbtn.sub{padding-inline-start:1.9rem}'),
+    '1b menu is height-capped and scrollable; main bold, sub indented by spacing');
+  click(cat);
+  ok(menu.hidden === false && cat.getAttribute('aria-expanded') === 'true', '1c category button opens the menu');
+  click(q('[data-cat="phones"]', menu));
   await tick(50);
   ok(window.homeState.category === 'phones' && qa('.lcard').length === 1 && document.body.textContent.includes('Phone A'),
-    '1b choosing a category applies the filter at once');
-  const cat2 = q('#home-cat'); cat2.value = '';
-  cat2.dispatchEvent(new window.Event('change', { bubbles: true }));
+    '1d choosing a subcategory applies the filter at once');
+  click(q('#home-cat'));
+  click(q('[data-cat="electronics_main"]', q('#home-cat-menu')));
   await tick(50);
-  ok(qa('.lcard').length === 2, '1c all categories shows everything');
+  ok(window.homeState.category === 'electronics_main' && qa('.lcard').length === 1,
+    '1e choosing a main category applies the filter at once');
+  click(q('#home-cat'));
+  click(q('[data-cat=""]', q('#home-cat-menu')));
+  await tick(50);
+  ok(window.homeState.category === '' && qa('.lcard').length === 2, '1f all categories shows everything');
 
   // 2: gear panel grouping
   const gear = q('#home-gear'), panel = q('#home-filters');

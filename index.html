@@ -314,8 +314,7 @@ html[dir="rtl"] .switch.on .knob{transform:translateX(-1.1rem)}
 .act-btn.cart{background:var(--navy);border-color:var(--navy);color:#fff}
 .prod-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem}
 .prod-actions .act-btn{flex:1 1 0;padding:.45rem .2rem;font-size:.9rem}
-.compact-top{display:flex;gap:.5rem;align-items:stretch}
-.compact-top select{flex:1;min-width:0}
+.compact-top{display:flex;gap:.5rem;align-items:stretch} .catwrap{position:relative;flex:1;min-width:0} .catbtn{height:100%;display:flex;align-items:center;justify-content:space-between;gap:.5rem;text-align:start;cursor:pointer;font:inherit} .catbtn span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .catmenu{position:absolute;z-index:60;top:calc(100% + .35rem);inset-inline:0;max-height:min(55vh,24rem);overflow-y:auto;background:var(--surface);border:1px solid var(--border);border-radius:.9rem;box-shadow:0 .8rem 2rem rgba(0,0,0,.28);padding:.35rem} .catmenu[hidden]{display:none} .catrowbtn{display:flex;align-items:center;width:100%;padding:.62rem .7rem;border:0;background:transparent;color:var(--text);border-radius:.6rem;text-align:start;font:inherit;line-height:1.35;cursor:pointer} .catrowbtn.main{font-weight:800;background:var(--sand);margin-top:.4rem} .catrowbtn.main:first-of-type{margin-top:0} .catrowbtn.sub{padding-inline-start:1.9rem} .catrowbtn.sel{outline:2px solid var(--accent);outline-offset:-2px} .catrowbtn .tick{margin-inline-start:auto;padding-inline-start:.6rem;color:var(--accent);font-weight:800}
 .gearbtn{flex:none;width:2.9rem;border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:.75rem;font-size:1.15rem;cursor:pointer}
 .home-filters{margin-top:.75rem}
 .home-filters[hidden]{display:none}
@@ -2719,11 +2718,14 @@ function renderHome(m){
   var picked=list.filter(function(l){ return profile.interests.indexOf(l.category)>=0; });
   var rest=list.filter(function(l){ return profile.interests.indexOf(l.category)<0; });
   var h = appSettings.announcement ? "<p style=\"border-radius:.75rem;background:var(--navy);color:#fff;padding:.6rem .8rem;font-weight:700;font-size:.9rem;margin-bottom:.9rem\">"+esc(t("admAnnouncementLbl"))+": "+esc(appSettings.announcement)+"</p>" : "";
-  h += "<div class=\"compact-top\"><label class=\"sr-only\" for=\"home-cat\">"+esc(t("fCategory"))+"</label>"
-    + "<select id=\"home-cat\" class=\"inp\"><option value=\"\""+(homeState.category===""?" selected":"")+">"+esc(t("allCategories"))+"</option>"
-    + MAIN_CATS.map(function(mc){ return "<optgroup label=\""+esc(catName(mc.key))+"\"><option value=\""+mc.key+"\""+(homeState.category===mc.key?" selected":"")+">"+esc(catName(mc.key))+"</option>"
-      + mc.subs.map(function(c){ return "<option value=\""+c+"\""+(homeState.category===c?" selected":"")+">— "+esc(catName(c))+"</option>"; }).join("") + "</optgroup>"; }).join("")
-    + "</select>"
+  var catTick=function(v){ return homeState.category===v ? "<span class=\"tick\" aria-hidden=\"true\">\u2713</span>" : ""; };
+  h += "<div class=\"compact-top\"><div class=\"catwrap\">"
+    + "<button type=\"button\" id=\"home-cat\" class=\"inp catbtn\" aria-haspopup=\"listbox\" aria-expanded=\"false\" aria-controls=\"home-cat-menu\" aria-label=\""+esc(t("fCategory"))+"\"><span>"+esc(homeState.category?catName(homeState.category):t("allCategories"))+"</span><span aria-hidden=\"true\">\u25be</span></button>"
+    + "<div id=\"home-cat-menu\" class=\"catmenu\" role=\"listbox\" aria-label=\""+esc(t("fCategory"))+"\" hidden>"
+    + "<button type=\"button\" class=\"catrowbtn main"+(homeState.category===""?" sel":"")+"\" data-cat=\"\" role=\"option\" aria-selected=\""+(homeState.category==="")+"\">"+esc(t("allCategories"))+catTick("")+"</button>"
+    + MAIN_CATS.map(function(mc){ return "<button type=\"button\" class=\"catrowbtn main"+(homeState.category===mc.key?" sel":"")+"\" data-cat=\""+mc.key+"\" role=\"option\" aria-selected=\""+(homeState.category===mc.key)+"\">"+esc(catName(mc.key))+catTick(mc.key)+"</button>"
+      + mc.subs.map(function(c){ return "<button type=\"button\" class=\"catrowbtn sub"+(homeState.category===c?" sel":"")+"\" data-cat=\""+c+"\" role=\"option\" aria-selected=\""+(homeState.category===c)+"\">"+esc(catName(c))+catTick(c)+"</button>"; }).join(""); }).join("")
+    + "</div></div>"
     + "<button type=\"button\" class=\"gearbtn\" id=\"home-gear\" aria-expanded=\""+homeFiltersOpen+"\" aria-controls=\"home-filters\" title=\""+esc(t("search"))+"\" aria-label=\""+esc(t("search"))+"\">\u2699</button></div>";
   h += "<div class=\"home-filters\" id=\"home-filters\""+(homeFiltersOpen?"":" hidden")+">"
     + "<div class=\"seg\" role=\"tablist\" aria-label=\""+esc(t("condition"))+"\">"
@@ -2749,8 +2751,11 @@ function renderHome(m){
   m.querySelectorAll("[data-cond]").forEach(function(b){ b.addEventListener("click", function(){ homeState.condition=b.getAttribute("data-cond"); renderHome(m); }); });
   var gear=m.querySelector("#home-gear");
   if(gear) gear.addEventListener("click", function(){ homeFiltersOpen=!homeFiltersOpen; var fp=m.querySelector("#home-filters"); if(fp) fp.hidden=!homeFiltersOpen; gear.setAttribute("aria-expanded",String(homeFiltersOpen)); });
-  var catSel=m.querySelector("#home-cat");
-  if(catSel) catSel.addEventListener("change", function(){ homeState.category=this.value||""; if(typeof clearImgMode==="function") clearImgMode(); renderSidebar(); renderHome(m); });
+  var catBtn=m.querySelector("#home-cat"), catMenu=m.querySelector("#home-cat-menu");
+  if(catBtn&&catMenu){ catBtn.addEventListener("click", function(){ var open=catMenu.hidden; catMenu.hidden=!open; catBtn.setAttribute("aria-expanded",String(open)); var sel=catMenu.querySelector(".sel"); if(open&&sel) sel.scrollIntoView({block:"nearest"}); });
+    catMenu.addEventListener("click", function(e){ var b=e.target.closest?e.target.closest("[data-cat]"):null; if(!b) return; homeState.category=b.getAttribute("data-cat")||""; if(typeof clearImgMode==="function") clearImgMode(); renderSidebar(); renderHome(m); });
+    m.addEventListener("click", function(e){ if(!catMenu.hidden&&!(e.target.closest&&e.target.closest(".catwrap"))){ catMenu.hidden=true; catBtn.setAttribute("aria-expanded","false"); } });
+    m.addEventListener("keydown", function(e){ if(e.key==="Escape"&&!catMenu.hidden){ catMenu.hidden=true; catBtn.setAttribute("aria-expanded","false"); catBtn.focus(); } }); }
   var cc=m.querySelector("#home-cat-clear"); if(cc) cc.addEventListener("click", function(){ homeState.category=""; renderSidebar(); renderHome(m); });
   var gc=m.querySelector("#home-gov-clear"); if(gc) gc.addEventListener("click", function(){ homeState.gov=""; renderHome(m); });
   var rs=m.querySelector("#home-retry-sync"); if(rs) rs.addEventListener("click", function(){ rs.disabled=true; fetchServerListings().then(function(){ renderHome(m); }); }); /* PR #66: retry the feed pull, then re-render — a recovered network shows the catalog at once */
@@ -8045,7 +8050,7 @@ var renderHome = function(m){
     var leaveImgMode=function(e){
       if(!homeState.imgMatchIds && !homeState.imgNoMatch) return;
       var tg=e.target;
-      if(tg && tg.closest && (tg.closest("[data-cond]") || tg.id==="home-cat-clear" || tg.id==="home-gov-clear" || tg.id==="home-price-clear" || tg.id==="home-search" || tg.id==="home-gov" || tg.id==="home-cat")) clearImgMode();
+      if(tg && tg.closest && (tg.closest("[data-cond]") || tg.id==="home-cat-clear" || tg.id==="home-gov-clear" || tg.id==="home-price-clear" || tg.id==="home-search" || tg.id==="home-gov" || tg.closest&&tg.closest("[data-cat]"))) clearImgMode();
     };
     m.addEventListener("click", leaveImgMode, true);
     m.addEventListener("input", leaveImgMode, true);
