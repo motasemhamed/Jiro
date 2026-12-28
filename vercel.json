@@ -39,7 +39,7 @@
   "schedules": {
     "jiro-auto-release": {
       "path": "/api/cron/auto-release",
-      "schedule": "*/15 * * * *",
+      "schedule": "0 */12 * * *",
       "timezone": "Africa/Cairo"
     }
   }
