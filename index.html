@@ -1733,24 +1733,40 @@ function piInit(){
     return Promise.resolve(window.Pi.init({version:"2.0", sandbox:PI_SANDBOX})).then(function(){ piInitialised=true; return true; }).catch(function(){ return false; });
   }catch(e){ return Promise.resolve(false); }
 }
-/* Pi Ads: one interstitial at a natural break (after a listing is
-   published), at most once per 6 hours on this device. Any failure —
-   outside Pi Browser, ad_network unsupported, no fill — is swallowed
-   and the app continues normally. No rewarded ads (no reward system). */
+/* Pi Ads: official formats are interstitial, rewarded and banner.
+   Banner is portal-controlled Loading Banner Ads only (not Pi SDK), so
+   no in-app banner slot is invented here. No rewarded ads (no reward
+   system). This interstitial runs at one natural break (after a listing
+   is published), at most once per 6 hours on this device, using Pi's
+   advanced isAdReady/requestAd/showAd flow. The cap starts only after
+   AD_CLOSED; unsupported/no-fill failures are swallowed. */
+var jiroAdInFlight=false;
 function maybeShowInterstitialAd(){
   try{
-    if(!piAvailable() || !window.Pi.Ads || typeof window.Pi.Ads.showAd!=="function") return;
+    if(jiroAdInFlight || !piAvailable() || !window.Pi.Ads || typeof window.Pi.Ads.showAd!=="function") return;
     var last=0; try{ last=+localStorage.getItem("jiro_last_ad_at")||0; }catch(e){}
     if(Date.now()-last < 6*60*60*1000) return;
+    jiroAdInFlight=true;
     piInit().then(function(ok){
-      if(!ok || typeof window.Pi.nativeFeaturesList!=="function") return;
+      if(!ok || typeof window.Pi.nativeFeaturesList!=="function") return null;
       return window.Pi.nativeFeaturesList();
     }).then(function(features){
-      if(!features || features.indexOf("ad_network")<0) return;
-      try{ localStorage.setItem("jiro_last_ad_at", String(Date.now())); }catch(e){}
-      return window.Pi.Ads.showAd("interstitial");
-    }).catch(function(){});
-  }catch(e){}
+      if(!features || features.indexOf("ad_network")<0) return null;
+      var show=function(){ return window.Pi.Ads.showAd("interstitial"); };
+      if(typeof window.Pi.Ads.isAdReady!=="function") return show();
+      return window.Pi.Ads.isAdReady("interstitial").then(function(ready){
+        if(ready && ready.ready===true) return show();
+        if(typeof window.Pi.Ads.requestAd!=="function") return null;
+        return window.Pi.Ads.requestAd("interstitial").then(function(req){
+          return req && req.result==="AD_LOADED" ? show() : null;
+        });
+      });
+    }).then(function(res){
+      if(res && res.result==="AD_CLOSED"){
+        try{ localStorage.setItem("jiro_last_ad_at", String(Date.now())); }catch(e){}
+      }
+    }).catch(function(){}).then(function(){ jiroAdInFlight=false; });
+  }catch(e){ jiroAdInFlight=false; }
 }
 /* POST JSON to the Jiro payment backend with the Pi accessToken as the
    Bearer token (docs pattern). A 25s cap keeps a dead backend from
