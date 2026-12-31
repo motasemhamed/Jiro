@@ -107,6 +107,72 @@ function cleanOpt(v, max) {
   return s === '' ? null : s;
 }
 
+// A corrupt timestamp in one row must not kill the whole feed:
+// new Date(bad).toISOString() throws RangeError, so degrade to null.
+function safeIso(v) {
+  if (!v) return null;
+  const d = new Date(v);
+  return isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+
+/* Catalog images fix 2026-12-27: demo catalog photos are external
+   store CDN URLs, but the app CSP img-src is 'self' data: blob-storage
+   only, so Pi Browser blocked every catalog photo (alt text shown).
+   Serve external photos same-origin through this file (no new
+   endpoint): feed rows rewrite an external photo ref to
+   /api/listings?action=img&id=<uuid>&n=<photo index>, and the img
+   action streams the bytes. The upstream URL comes ONLY from the
+   listing_media row in the DB (never from the request), https only,
+   image content-type only, size-capped. */
+function isExternalPhotoRef(ref) {
+  return typeof ref === 'string' && /^https:\/\//i.test(ref) && !lib.isBlobHostUrl(ref);
+}
+function proxiedPhotoRef(listingId, ref, n) {
+  if (!isExternalPhotoRef(ref)) return ref || null;
+  return '/api/listings?action=img&id=' + encodeURIComponent(String(listingId)) + '&n=' + (n || 0);
+}
+const imgBuckets = new Map();
+function imgRateLimited(req) {
+  const ip = String((req.headers && (req.headers['x-real-ip'] || req.headers['x-forwarded-for'])) || 'unknown').split(',').pop().trim();
+  const now = Date.now();
+  const b = imgBuckets.get(ip);
+  if (!b || b.resetAt <= now) { imgBuckets.set(ip, { count: 1, resetAt: now + 60000 }); return false; }
+  b.count += 1;
+  return b.count > 600;
+}
+async function handleImageProxy(req, res, reqId) {
+  const q = req.query || {};
+  const id = typeof q.id === 'string' ? q.id.trim() : '';
+  const n = Math.min(20, Math.max(0, parseInt(q.n, 10) || 0));
+  if (!isUuid(id)) return lib.genericError(res, 400, 'bad_listing_id', reqId);
+  if (imgRateLimited(req)) return lib.genericError(res, 429, 'rate_limited', reqId);
+  const row = await db.queryOne(
+    "SELECT m.storage_ref AS ref FROM listing_media m JOIN listings l ON l.id = m.listing_id " +
+    "WHERE m.listing_id = $1 AND m.kind = 'photo' AND l.status = 'active' " +
+    'ORDER BY m.created_at ASC LIMIT 1 OFFSET $2', [id, n]);
+  const ref = row && row.ref;
+  if (!isExternalPhotoRef(ref)) return lib.genericError(res, 404, 'image_not_found', reqId);
+  let host = '';
+  try { host = new URL(ref).hostname.toLowerCase(); } catch (_) {}
+  if (!host || host === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.endsWith('.local') || host.endsWith('.internal')) {
+    return lib.genericError(res, 404, 'image_not_found', reqId);
+  }
+  const upstream = await fetch(ref, { redirect: 'follow', signal: AbortSignal.timeout(10000) });
+  const type = String(upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (!upstream.ok || type.indexOf('image/') !== 0) {
+    return lib.genericError(res, 502, 'image_upstream_failed', reqId);
+  }
+  const buf = Buffer.from(await upstream.arrayBuffer());
+  if (!buf.length || buf.length > 8 * 1024 * 1024) {
+    return lib.genericError(res, 502, 'image_upstream_failed', reqId);
+  }
+  res.setHeader('Content-Type', type);
+  res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=31536000, immutable');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.status(200).send(buf);
+}
+
 function listingRowToFeed(row, photo, priceSig) {
   return {
     id: String(row.id),
@@ -126,7 +192,7 @@ function listingRowToFeed(row, photo, priceSig) {
     hasDiagnostic: !!row.has_diagnostic,
     country: row.country || null,
     city: row.city || null,
-    photo: photo || null,
+    photo: proxiedPhotoRef(row.id, photo, 0),
     photoCount: row.photo_count != null ? Number(row.photo_count) : 0,
     status: row.status,
     // PR #43: the review state travels with the row (null when the
@@ -136,27 +202,35 @@ function listingRowToFeed(row, photo, priceSig) {
     // PR #59: the demo flag travels with the row — the client renders
     // the «عرض تجريبي» badge and disables buying from it.
     isDemo: !!row.is_demo,
-    createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
+    createdAt: safeIso(row.created_at),
     // WAVE 3 (cluster AB, D8-20): serve the boost so other phones see
     // it — the column exists (boosted_until) but was never written or
     // served. The client parses it to a timestamp (serverListingFromRow).
-    boostedUntil: row.boosted_until ? new Date(row.boosted_until).toISOString() : null,
+    boostedUntil: safeIso(row.boosted_until),
     priceSig: priceSig || null,
     priceSellerUid: String(row.seller_uid),
   };
 }
 
+let priceSignWarned = false;
 function computePriceSig(row) {
   // PR #55 (M-5): signing needs PRICE_SIGN_SECRET only (resolved inside
-  // signListingPrice). A missing secret is a configuration failure:
-  // rethrow price_sign_secret_missing so the feed fails loudly (500)
-  // instead of silently serving unsigned listings that can never be
-  // bought. Any other signing error still degrades to null (the
-  // listing is served without a signature, as before).
+  // signListingPrice), with no fallback. Audit fix 2026-12-25: a missing
+  // secret (or any per-row signing failure) must NOT collapse the whole
+  // catalog into an opaque 500 server_error — the old rethrow did exactly
+  // that on jiro-pi-staging. The row is served with priceSig null, which
+  // is honest: the client badges it «price not verified» and blocks
+  // buying/cart checkout until a real signature exists, so no unsigned
+  // price is ever presented as signed. The missing variable is named in
+  // the server log (once per process) and flagged in the feed response
+  // (priceSigningUnavailable) — name only, never a value.
   try {
     return lib.signListingPrice(process.env.PI_API_KEY, 'listing', String(row.id), Number(row.display_price_pi), String(row.seller_uid));
   } catch (err) {
-    if (err && err.code === 'price_sign_secret_missing') throw err;
+    if (err && err.code === 'price_sign_secret_missing' && !priceSignWarned) {
+      priceSignWarned = true;
+      try { console.error('listings: PRICE_SIGN_SECRET is not set — serving catalog unsigned (priceSig null, buying blocked)'); } catch (e) {}
+    }
     return null;
   }
 }
@@ -476,13 +550,17 @@ async function handleGetFeed(req, res, reqId) {
     // (PR #59: the old clause did NOT exempt them — a video-less demo
     // row older than 30 days would have vanished).
     "AND NOT (NOT l.has_video AND NOT l.is_demo AND l.created_at < now() - interval '30 days') " +
-    // PR #59: real listings first, demo rows after; 300 covers the 270
-    // demo products plus the real store (the old LIMIT 50 would have
+    // PR #59: real listings first, demo rows after; 600 covers the 478
+    // catalog products plus the real store (the old LIMIT 50 would have
     // cut most demo rows out of the feed entirely).
-    'ORDER BY l.is_demo ASC, l.created_at DESC, l.title ASC LIMIT 300',
+    'ORDER BY l.is_demo ASC, l.created_at DESC, l.title ASC LIMIT 600',
     ['photo']);
   const out = rows.map((r) => listingRowToFeed(r, r.photo, computePriceSig(r)));
-  return res.status(200).json({ ok: true, listings: out, requestId: reqId });
+  const body = { ok: true, listings: out, requestId: reqId };
+  // Audit fix 2026-12-25: name the missing config (never a value) so an
+  // unsigned catalog is diagnosable from the response, not a mystery 500.
+  if (!process.env.PRICE_SIGN_SECRET) body.priceSigningUnavailable = true;
+  return res.status(200).json(body);
 }
 
 /* PR #43: the seller's own listings (any review state) — so a seller
@@ -504,13 +582,17 @@ async function handleGetMine(req, res, reqId) {
     '(SELECT m.storage_ref FROM listing_media m WHERE m.listing_id = l.id AND m.kind = $1 ORDER BY m.created_at ASC LIMIT 1) AS photo ' +
     'FROM listings l LEFT JOIN users u ON u.pi_uid = l.seller_uid ' +
     "WHERE l.seller_uid = $2 AND l.status = 'active' AND l.legacy_stub = FALSE " +
-    // PR #59: the owner has 271 rows (1 real + 270 demo) — the old
+    // PR #59: the owner has 478+ rows — the old
     // LIMIT 50 would have hidden most of their own listings, and the
     // old is_demo filter hid every demo row from its own seller.
-    'ORDER BY l.created_at DESC LIMIT 300',
+    'ORDER BY l.created_at DESC LIMIT 600',
     ['photo', String(me.uid)]);
   const out = rows.map((r) => listingRowToFeed(r, r.photo, computePriceSig(r)));
-  return res.status(200).json({ ok: true, listings: out, requestId: reqId });
+  const body = { ok: true, listings: out, requestId: reqId };
+  // Audit fix 2026-12-25: name the missing config (never a value) so an
+  // unsigned catalog is diagnosable from the response, not a mystery 500.
+  if (!process.env.PRICE_SIGN_SECRET) body.priceSigningUnavailable = true;
+  return res.status(200).json(body);
 }
 
 async function handleGetOne(req, res, reqId) {
@@ -535,7 +617,7 @@ async function handleGetOne(req, res, reqId) {
     [id]);
   const firstPhoto = (media.filter((m) => m.kind === 'photo')[0] || {}).storage_ref || null;
   const out = listingRowToFeed(row, firstPhoto, computePriceSig(row));
-  out.media = media.map((m) => ({ kind: m.kind, ref: m.storage_ref }));
+  let _pn = 0; out.media = media.map((m) => ({ kind: m.kind, ref: m.kind === 'photo' ? proxiedPhotoRef(row.id, m.storage_ref, _pn++) : m.storage_ref }));
   return res.status(200).json({ ok: true, listing: out, requestId: reqId });
 }
 
@@ -581,7 +663,7 @@ async function handleReviewQueue(req, res, reqId) {
       [q.id.trim()]);
     const firstPhoto = (media.filter((m) => m.kind === 'photo')[0] || {}).storage_ref || null;
     const out = listingRowToFeed(one, firstPhoto, computePriceSig(one));
-    out.media = media.map((m) => ({ kind: m.kind, ref: m.storage_ref }));
+    let _pn = 0; out.media = media.map((m) => ({ kind: m.kind, ref: m.kind === 'photo' ? proxiedPhotoRef(one.id, m.storage_ref, _pn++) : m.storage_ref }));
     return res.status(200).json({ ok: true, listing: out, requestId: reqId });
   }
   if (!(await reviewEnabled())) {
@@ -599,7 +681,7 @@ async function handleReviewQueue(req, res, reqId) {
   const out = rows.map((r) => {
     const row = listingRowToFeed(r, r.photo, null);
     row.reviewedByUid = r.reviewed_by_uid || null;
-    row.reviewedAt = r.reviewed_at ? new Date(r.reviewed_at).toISOString() : null;
+    row.reviewedAt = safeIso(r.reviewed_at);
     return row;
   });
   return res.status(200).json({ ok: true, listings: out, reviewEnabled: true, requestId: reqId });
@@ -610,6 +692,13 @@ module.exports = async (req, res) => {
   const reqId = lib.newRequestId();
   if (!lib.dbEnabled()) {
     return lib.genericError(res, 500, 'server_not_configured', reqId);
+  }
+  // Catalog image proxy: bypasses the 30/min listings bucket (one
+  // page load asks for many photos; CDN caches them after first hit)
+  // and carries its own 600/min/IP cap inside handleImageProxy.
+  if (req.method === 'GET' && req.query && req.query.action === 'img') {
+    try { return await handleImageProxy(req, res, reqId); }
+    catch (err) { return lib.genericError(res, 502, 'image_upstream_failed', reqId); }
   }
   // F5: rate limiting (per endpoint + client IP; 429 + Retry-After).
   if (await lib.checkRateLimit(req, res, 'listings')) return;

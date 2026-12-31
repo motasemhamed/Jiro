@@ -706,7 +706,7 @@ async function runClientSection() {
     }
   });
 
-  await test('(d4) window.STRINGS is 930 keys/language with both new keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key', async () => {
+  await test('(d4) window.STRINGS is 937 keys/language with both new keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key', async () => {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const counts = {};
@@ -719,7 +719,7 @@ async function runClientSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 930, 'merged count is 930 (904 + 2 PR #47 keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys)');
+    eq(uniq[0], 937, 'merged count is 937 (904 + 2 PR #47 keys + 1 PR #48 key + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys + 7 later keys (2 PR #66 + 4 midpoint + 1 xNoReviews audit))');
   });
 }
 

@@ -1,0 +1,10 @@
+const fs=require('fs'),assert=require('assert');
+const html=fs.readFileSync(process.argv[2]||'index.html','utf8');
+const m=html.match(/function allListings\(\)\{[^\n]+\}/);assert(m,'allListings exists');
+let listings=[{id:1,demo:true,title:'seed'},{id:99,demo:false,title:'mine'}];
+let serverListings=[{id:-1,demo:true,title:'server'}];
+eval(m[0]);
+assert.deepStrictEqual(allListings().map(x=>x.title),['mine','server']);
+serverListings=[];
+assert.deepStrictEqual(allListings().map(x=>x.title),['seed','mine']);
+console.log('catalog dedupe: 2/2');

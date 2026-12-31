@@ -51,7 +51,7 @@
 'use strict';
 
 const fs = require('fs');
-const SITE = '/home/hatch/workspace/your_files/jiro-payment-deploy/jiro-site';
+const SITE = __dirname + '/jiro-site'; // 2026-12-25: was a hardcoded stale deploy path — test the code this suite ships with
 const HTML_PATH = SITE + '/index.html';
 
 let passed = 0, failed = 0, skipped = 0;
@@ -464,6 +464,9 @@ async function runFrontendSection() {
       status, trackingStage: stage, serverOrderId: serverId || null,
       buyerName: 'Buyer One', buyerUid: BUYER, sellerUid: SELLER, method: 'shipping',
       deliveredAt: status === 'delivered' ? NOW - D : null, releaseAt: status === 'delivered' ? NOW + 4 * D : null,
+      // PR #49 (H7): deliver is refused without carrier + tracking recorded.
+      trackingCarrier: status === 'shipped' ? 'Aramex' : null,
+      trackingNumber: status === 'shipped' ? 'TRK-' + id : null,
     };
   }
   window.orders = [

@@ -124,12 +124,16 @@ async function runSourceSection() {
     assert(html.indexOf('وبتتحذف بعد 30 يوم من القرار') >= 0, 'ar consent still promises deletion 30 days after the decision');
   });
 
-  await test('(a8) index.html is the PR #70 build (atomic partial client call, +5 B)', async () => {
+  await test('(a8) index.html is the 2026-12-25 audit build (size+sha pinned per branch)', async () => {
     const buf = fs.readFileSync(path.join(SITE, 'index.html'));
-    eq(buf.length, 1479794, 'index.html size is the PR #74 build (1,479,154 + 640)');
-    eq(crypto.createHash('sha256').update(buf).digest('hex'),
-      '0ee8a8c0307011b62dde09fed1d8774042e2d7a3edd3a337f064d876dae81acd',
-      'index.html sha256 is the PR #70 build');
+    // 2026-12-25 audit build, per branch (mainnet = staging minus the
+    // second staging admin UID, -39 B). Pin size+sha as a pair.
+    const sha = crypto.createHash('sha256').update(buf).digest('hex');
+    const builds = {
+      1486421: 'e79b3fd0f41590f5c69af9b517d6d2076383145c8404b53b8ac4cf1caefaa59d', // pi-staging-new verify-hint 2026-12-25
+      1486382: '7f897aa924adfc3862b4b03cfc0292d8cb8e324eb063621dded1d1d31620bef7', // pi-mainnet-new verify-hint 2026-12-25
+    };
+    eq(sha, builds[buf.length], 'index.html size+sha256 is the 2026-12-25 build (got ' + buf.length + ' B)');
   });
 
   await test('(a9) node --check passes on the changed server files', async () => {

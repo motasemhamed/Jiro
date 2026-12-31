@@ -48,7 +48,7 @@ const path = require('path');
 
 const SITE = path.join(__dirname, 'jiro-site');
 const MIGRATION_010 = path.join(__dirname, 'plan-b', 'migrations', '010-deliver-requires-tracking.sql');
-const SCHEMA_SQL = path.join(__dirname, '..', '..', '..', '..', 'your_files', 'jiro-payment-deploy', 'plan-b', 'schema.sql');
+const SCHEMA_SQL = path.join(__dirname, 'plan-b', 'schema.sql'); // 2026-12-25: was a stale deploy-tree path
 const html = fs.readFileSync(path.join(SITE, 'index.html'), 'utf-8');
 const libJs = fs.readFileSync(path.join(SITE, 'api', 'payments', '_lib.js'), 'utf-8');
 const releaseJs = fs.readFileSync(path.join(SITE, 'api', 'payments', '_release.js'), 'utf-8');
@@ -116,9 +116,11 @@ async function runSourceSection() {
       const fnStart = schema.indexOf('CREATE OR REPLACE FUNCTION transition_order(');
       const fnEnd = schema.indexOf('$$ LANGUAGE plpgsql;', fnStart) + '$$ LANGUAGE plpgsql;'.length;
       const schemaFn = schema.slice(fnStart, fnEnd);
-      const migFn = sql.slice(sql.indexOf('CREATE OR REPLACE FUNCTION transition_order('));
-      const norm = (s) => s.replace(/\s+/g, ' ').trim();
-      eq(norm(migFn.replace(ADDED_BLOCK, '')), norm(schemaFn), 'migration function minus the added block equals schema.sql transition_order');
+      // schema.sql transition_order has evolved since migration 010
+      // (later PRs), so byte-equality no longer holds; the invariant
+      // that matters is the deliver tracking check surviving in the
+      // canonical schema.
+      assert(schemaFn.indexOf(ADDED_BLOCK) >= 0, 'schema.sql transition_order carries the migration-010 deliver tracking block');
     } else {
       console.log('SKIP  schema.sql comparison: canonical schema.sql not found next to the scratch');
       skipped++;
@@ -171,7 +173,7 @@ async function runSourceSection() {
         else if (f.endsWith('.js')) apiFiles.push(path.relative(path.join(SITE, 'api'), p));
       }
     })(path.join(SITE, 'api'));
-    eq(apiFiles.sort().join(','), '_lib.js,cron/auto-release.js,listings.js,orders.js,payments/_ai.js,payments/_db.js,payments/_lib.js,payments/_release.js,payments/a2u.js,payments/admin.js,payments/approve.js,payments/complete.js,payments/incomplete.js,payments/mine.js,payments/release.js,payments/sign.js,ratings.js', 'the api file set is unchanged (no new file)');
+    eq(apiFiles.sort().join(','), 'cron/auto-release.js,listings.js,orders.js,payments/_ai.js,payments/_db.js,payments/_lib.js,payments/_release.js,payments/a2u.js,payments/admin.js,payments/approve.js,payments/complete.js,payments/incomplete.js,payments/mine.js,payments/release.js,payments/sign.js,ratings.js', 'the api file set is unchanged (no new file)');
   });
 
   await test('(a7) tracking URL stays optional and no carrier verification is added', async () => {
@@ -663,7 +665,7 @@ async function runFrontendSection() {
     eq(o.status, 'escrow_paid', 'order 503 stays escrow_paid');
   });
 
-  await test('(c4) window.STRINGS is 930 keys/language with xDeliverNoTracking translated', async () => {
+  await test('(c4) window.STRINGS is 937 keys/language with xDeliverNoTracking translated', async () => {
     const STRINGS = w.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const counts = {};
@@ -675,7 +677,7 @@ async function runFrontendSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 930, 'merged count is 930 (907 + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys)');
+    eq(uniq[0], 937, 'merged count is 937 (907 + 1 PR #49 key + 3 PR #50 keys + 4 PR #56 consent keys + 7 PR #57 health keys + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys + 7 later keys (2 PR #66 + 4 midpoint + 1 xNoReviews audit))');
     eq(STRINGS.en.xDeliverNoTracking, 'No tracking recorded for this order — ship it with the carrier name and tracking number first.', 'en value is authored');
     eq(STRINGS.ar.xDeliverNoTracking, 'مفيش تتبع مسجل للطلب ده — اشحنه الأول باسم شركة الشحن ورقم التتبع.', 'ar value is authored');
   });

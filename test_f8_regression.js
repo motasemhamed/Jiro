@@ -4,7 +4,7 @@ const fs = require('fs');
 const vm = require('vm');
 const Module = require('module');
 const { execSync } = require('child_process');
-const SITE = '/home/hatch/workspace/your_files/jiro-payment-deploy/jiro-site';
+const SITE = __dirname + '/jiro-site'; // 2026-12-25: was a hardcoded stale deploy path — test the code this suite ships with
 const LIB_PATH = SITE + '/api/payments/_lib.js';
 const html = fs.readFileSync(SITE + '/index.html', 'utf-8');
 let pass = 0, fail = 0;
@@ -16,6 +16,8 @@ function ok(cond, label, extra) {
 // ---------- env (before requiring lib) ----------
 process.env.PI_API_KEY = 'test-api-key';
 process.env.APP_WALLET_SEED = 'S-TEST-SEED-NOT-REAL';
+process.env.APP_NETWORK = 'testnet';
+process.env.ADMIN_PI_UIDS = '00000000-0000-0000-0000-000000000000'; // PR #54: admin gate is uid-based — allowlist the fixture admin uid // PR #73: APP_NETWORK is required (no default) — pin the suite to testnet
 process.env.KV_REST_API_URL = 'https://fake-kv.upstash.io';
 process.env.KV_REST_API_TOKEN = 'test-kv-token';
 
@@ -83,6 +85,7 @@ class FakePi {
     return 'txid-' + id;
   }
   async completePayment(id, txid) { return { status: { transaction_verified: true, developer_completed: true } }; }
+  async getPayment(id) { return { identifier: id, network: 'Pi Testnet', transaction: null, status: { developer_approved: true, transaction_verified: false, developer_completed: false, cancelled: false, user_cancelled: false } }; }
   async getIncompleteServerPayments() { return FakePi.incompleteList || []; }
 }
 FakePi.created = []; FakePi.n = 0; FakePi.failCreate = null; FakePi.failSubmit = null; FakePi.incompleteList = [];
@@ -93,6 +96,11 @@ Module._load = function (request, parent, isMain) {
 };
 
 const lib = require(LIB_PATH);
+// PR #61/#72: the stepped A2U create enforces the daily cap from the
+// payouts ledger and FAILS CLOSED without a DB (500 a2u_cap_check_failed,
+// covered by test_f4/test_f9 + the DB suites). This suite is DB-free and
+// exercises the stepped flow itself, so stub only the cap check.
+lib.checkA2UDailyCap = async () => ({ ok: true, total: 0, cap: 100 });
 const MEMO = 'Jiro A2U test payout';
 function fakeRes() {
   let code = null, body = null; const headers = {};
@@ -259,7 +267,13 @@ async function backendTests() {
   await a2uH(req('tok-admin', { step: 'status', uid: U1, amount: 1, memo: MEMO }), res);
   ok(res.code === 200 && res.body.state === 'done' && res.body.payout && res.body.payout.paymentId === pid1,
     'steps: status after done reports the payout', res.body);
-  ok(JSON.stringify(payout1) === JSON.stringify(res.body.payout), 'steps: replayed payout is identical', null);
+  // PR #61: without a DB the complete response carries auditFailed:true
+  // (no ledger/audit table); the stored replay is the same payout minus
+  // that flag. Compare the payout itself, and pin the flag explicitly.
+  ok(payout1.auditFailed === true, 'steps: DB-free complete flags auditFailed (no ledger)', payout1);
+  const replayCmp = Object.assign({}, res.body.payout); delete replayCmp.auditFailed;
+  const firstCmp = Object.assign({}, payout1); delete firstCmp.auditFailed;
+  ok(JSON.stringify(firstCmp) === JSON.stringify(replayCmp), 'steps: replayed payout is identical (minus auditFailed)', null);
 
   // ---------- 5. Auth + validation + request ids ----------
   res = fakeRes();

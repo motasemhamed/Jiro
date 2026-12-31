@@ -133,9 +133,21 @@ ok(metaM && metaM[1] === CSP, 'CSP: meta content is exactly the current policy (
 ok(html.indexOf('<meta http-equiv="Content-Security-Policy"') < html.indexOf('sdk.minepi.com/pi-sdk.js'), 'CSP: meta tag comes before the Pi SDK script tag');
 ok(html.indexOf('<meta http-equiv="Content-Security-Policy"') < html.indexOf('<style>'), 'CSP: meta tag comes before the inline <style>');
 const vercel = JSON.parse(fs.readFileSync(SITE + '/vercel.json', 'utf-8'));
-ok(Array.isArray(vercel.headers) && vercel.headers.length === 1 && vercel.headers[0].source === '/(.*)', 'CSP: vercel.json has one header rule for /(.*)');
-const hdr = vercel.headers[0].headers;
-ok(hdr.length === 1 && hdr[0].key === 'Content-Security-Policy' && hdr[0].value === CSP, 'CSP: vercel.json header value is exactly the current policy (PR #61: header == meta)');
+// PR #69: cache headers for the document — 3 rules: / and /index.html
+// (Cache-Control no-cache + CSP), /(.*) (CSP). Every CSP header value
+// must still equal the meta policy exactly.
+ok(Array.isArray(vercel.headers) && vercel.headers.length === 3 &&
+  vercel.headers.map((r) => r.source).join(',') === '/,/index.html,/(.*)',
+  'CSP: vercel.json has header rules for /, /index.html, /(.*) (PR #69)');
+for (const rule of vercel.headers) {
+  const csp = rule.headers.filter((h) => h.key === 'Content-Security-Policy');
+  ok(csp.length === 1 && csp[0].value === CSP, 'CSP: vercel.json ' + rule.source + ' header value is exactly the current policy (header == meta)');
+}
+for (const src of ['/', '/index.html']) {
+  const rule = vercel.headers.filter((r) => r.source === src)[0];
+  const cc = rule && rule.headers.filter((h) => h.key === 'Cache-Control')[0];
+  ok(!!cc && cc.value === 'no-cache, must-revalidate', 'CSP: ' + src + ' sends Cache-Control no-cache (PR #69)');
+}
 ok(CSP.indexOf("'unsafe-inline'") >= 0 && (CSP.match(/'unsafe-inline'/g) || []).length === 2, 'CSP: unsafe-inline in script-src and style-src only');
 ok(CSP.indexOf("'unsafe-eval'") === -1, 'CSP: no unsafe-eval (page has no eval/new Function)');
 for (const tok of ['https://sdk.minepi.com', 'https://fonts.googleapis.com', 'https://fonts.gstatic.com', 'https://api.bigdatacloud.net', 'https://*.minepi.com', 'https://socialchain.app', 'https://*.public.blob.vercel-storage.com', 'https://*.private.blob.vercel-storage.com', 'https://vercel.com', 'data:', 'blob:']) {
@@ -156,8 +168,8 @@ ok(html.indexOf('<iframe') === -1 && html.indexOf('<object') === -1, 'CSP: no if
 
 // ---------- 5. package.json + lockfile ----------
 const pkg = JSON.parse(fs.readFileSync(SITE + '/package.json', 'utf-8'));
-ok(pkg.engines && pkg.engines.node === '>=18', 'pkg: engines node >=18', pkg.engines);
-ok(JSON.stringify(pkg.dependencies) === JSON.stringify({ 'pi-backend': '0.1.3' }), 'pkg: dependencies unchanged (pi-backend 0.1.3 only)', pkg.dependencies);
+ok(pkg.engines && pkg.engines.node === '>=19', 'pkg: engines node >=19 (@neondatabase/serverless needs >=19)', pkg.engines);
+ok(JSON.stringify(pkg.dependencies) === JSON.stringify({ '@neondatabase/serverless': '^1.2.2', '@vercel/blob': '2.9.0', 'pi-backend': '0.1.3' }), 'pkg: dependencies are exactly neon + blob + pi-backend 0.1.3', pkg.dependencies);
 ok(fs.existsSync(SITE + '/package-lock.json'), 'pkg: package-lock.json exists');
 const lock = JSON.parse(fs.readFileSync(SITE + '/package-lock.json', 'utf-8'));
 ok(typeof lock.lockfileVersion === 'number', 'pkg: lockfile has lockfileVersion', lock.lockfileVersion);
@@ -202,7 +214,7 @@ const i18nCodeFull = i18nCode.replace('\nmodule.exports = {STRINGS};', '')
 fs.writeFileSync('/tmp/i18n_f5_eval.js', i18nCodeFull);
 const STRINGS = require('/tmp/i18n_f5_eval.js').STRINGS;
 const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
-for (const l of LANGS) ok(Object.keys(STRINGS[l]).length === 861, 'i18n: STRINGS.' + l + ' has 861 keys (final runtime)', Object.keys(STRINGS[l]).length);
+for (const l of LANGS) ok(Object.keys(STRINGS[l]).length === 937, 'i18n: STRINGS.' + l + ' has 937 keys (final runtime)', Object.keys(STRINGS[l]).length);
 const enKeys = Object.keys(STRINGS.en).sort();
 for (const l of LANGS) ok(JSON.stringify(Object.keys(STRINGS[l]).sort()) === JSON.stringify(enKeys), 'i18n: STRINGS.' + l + ' key set identical to EN');
 for (const l of LANGS) {

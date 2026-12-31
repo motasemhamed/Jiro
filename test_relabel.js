@@ -14,23 +14,25 @@
 // untouched ("pending" now means: listed, awaiting admin review).
 //
 // Tests:
-//  (a1) xPendingReview is "Listed for sale" in all 10 languages
+//  (a1) xPendingReview is "Pending review" in all 10 languages (2026-12-25: pending listings are hidden until admin approval, so the label says so)
 //  (a2) xVerifyPending + yInsClaimOpen are UNTOUCHED (no over-relabel:
 //       seller verification and insurance claims really are under review)
-//  (a3) xVerifyHint no longer claims new listings wait for review before
-//       publishing (en+ar old tail gone, new tail present; other 8 new
-//       tail fragments present)
+//  (a3) xVerifyHint says unverified listings stay hidden pending review
+//       until admin approval (2026-12-25 owner decision; all 10 languages)
 //  (a4) xReviewTitle is "Listing review" — the review happens AFTER
 //       listing, not before publication
 //  (b1/b2) the dashboard card pill for a pending listing renders the new
 //       label in ar and in en (and never the old one)
-//  (c1) a pending listing IS visible in the store (gates aligned with the
-//       server): listingVisibleInStore + visibleForFeed + filteredListings
-//       + the home feed render
+//  (c1) PR #43 (option A, superseding option C): a pending listing is
+//       NOT public until the admin approves — listingVisibleInStore +
+//       visibleForFeed + filteredListings + the home feed all hide it.
+//       NOTE: 2026-12-25 the owner ordered the honest label back:
+//       xPendingReview reads "Pending review" again in all 10 languages,
+//       matching the hidden-until-approved behaviour.
 //  (c2) an admin-REJECTED listing is still hidden (moderation preserved)
-//  (c3) publishDraft as an unverified seller ends live + visible:
-//       reviewStatus stays "pending" (value kept) and the listing passes
-//       the store gates immediately — no new gate introduced
+//  (c3) publishDraft as an unverified seller ends pending + hidden
+//       (PR #43 option A): reviewStatus "pending", store gates closed
+//       until admin approval.
 'use strict';
 
 const fs = require('fs');
@@ -61,23 +63,28 @@ const PHOTO = 'data:image/jpeg;base64,AAA';
 const VIDEO = 'data:video/mp4;base64,AAA';
 
 const NEW_LABEL = {
-  zh: '已上架出售', hi: 'बिक्री के लिए सूचीबद्ध', es: 'Publicado en venta',
-  fr: 'Mis en vente', bn: 'বিক্রির জন্য তালিকাভুক্ত', pt: 'Anunciado à venda',
-  ru: 'Выставлен на продажу', ur: 'فروخت کے لیے درج',
-  en: 'Listed for sale', ar: 'معروض للبيع',
-};
-const OLD_LABEL = {
   zh: '待审核', hi: 'समीक्षा लंबित', es: 'Revisión pendiente',
   fr: 'En attente de révision', bn: 'পর্যালোচনা মুলতবি', pt: 'Revisão pendente',
   ru: 'На проверке', ur: 'جائزہ زیر التوا',
   en: 'Pending review', ar: 'قيد المراجعة',
 };
+const OLD_LABEL = {
+  zh: '已上架出售', hi: 'बिक्री के लिए सूचीबद्ध', es: 'Publicado en venta',
+  fr: 'Mis en vente', bn: 'বিক্রির জন্য তালিকাভুক্ত', pt: 'Anunciado à venda',
+  ru: 'Выставлен на продажу', ur: 'فروخت کے لیے درج',
+  en: 'Listed for sale', ar: 'معروض للبيع',
+};
 const NEW_HINT_TAIL = {
-  zh: '之后再由管理员审核', hi: 'बाद में व्यवस्थापक', es: 'el administrador los revisa después',
-  fr: 'puis révisées par l', bn: 'পরে অ্যাডমিন', pt: 'revistos pelo administrador depois',
-  ru: 'проверяются администратором после этого', ur: 'ایڈمن بعد میں',
-  en: 'go live at once and are reviewed by the admin afterwards',
-  ar: 'بتتنشر فورًا وبتتراجع من الإدارة بعد النشر',
+  zh: '保持隐藏、处于待审核状态',
+  hi: 'समीक्षा लंबित रहते हुए छिपी',
+  es: 'permanecen ocultos en revisión pendiente',
+  fr: 'restent masquées en attente de révision',
+  bn: 'পর্যালোচনা মুলতবি অবস্থায় লুকানো',
+  pt: 'ficam ocultos em revisão pendente',
+  ru: 'остаются скрытыми на проверке',
+  ur: 'جائزہ زیر التوا رہتے ہوئے چھپی',
+  en: 'stay hidden pending review and do not appear for sale until the admin approves them',
+  ar: 'بتفضل مخفية قيد المراجعة ولا تظهر للبيع حتى تعتمدها الإدارة',
 };
 
 async function runFrontendSection() {
@@ -223,7 +230,7 @@ async function runFrontendSection() {
   }
 
   // ---- (a1) the key value is the new label in all 10 languages ----------
-  await test('D8-03 (a1) xPendingReview is "Listed for sale" in all 10 languages', async () => {
+  await test('D8-03 (a1) xPendingReview is "Pending review" in all 10 languages (2026-12-25: pending listings are hidden until admin approval, so the label says so)', async () => {
     const dom = bootDom(makeServer());
     const w = dom.window;
     await flush();
@@ -247,13 +254,13 @@ async function runFrontendSection() {
   });
 
   // ---- (a3) the verify hint no longer promises review-before-publish -----
-  await test('D8-03 (a3) xVerifyHint says listings go live at once, reviewed after', async () => {
+  await test('D8-03 (a3) xVerifyHint says listings stay hidden pending review until approval', async () => {
     const dom = bootDom(makeServer());
     const w = dom.window;
     await flush();
-    assert(!w.STRINGS.en.xVerifyHint.includes('wait for admin review before going live'), 'en old tail gone');
+    assert(!w.STRINGS.en.xVerifyHint.includes('go live at once'), 'en old tail gone');
     assert(w.STRINGS.en.xVerifyHint.includes(NEW_HINT_TAIL.en), 'en new tail present');
-    assert(!w.STRINGS.ar.xVerifyHint.includes('بتنتظر مراجعة الإدارة قبل النشر'), 'ar old tail gone');
+    assert(!w.STRINGS.ar.xVerifyHint.includes('بتتنشر فورًا'), 'ar old tail gone');
     assert(w.STRINGS.ar.xVerifyHint.includes(NEW_HINT_TAIL.ar), 'ar new tail present');
     for (const lang of ['zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur']) {
       assert(w.STRINGS[lang].xVerifyHint.includes(NEW_HINT_TAIL[lang]), 'new tail present in ' + lang + ': ' + w.STRINGS[lang].xVerifyHint.slice(-60));
@@ -273,7 +280,7 @@ async function runFrontendSection() {
   });
 
   // ---- (b1) dashboard pill in Arabic --------------------------------------
-  await test('D8-03 (b1) dashboard pill shows "معروض للبيع" for a pending listing (ar)', async () => {
+  await test('D8-03 (b1) dashboard pill shows "قيد المراجعة" for a pending listing (ar)', async () => {
     const dom = bootDom(makeServer());
     const w = dom.window;
     w.listings = [pendingListing(PEND_UUID)];
@@ -283,14 +290,14 @@ async function runFrontendSection() {
     w.renderView();
     await flush();
     const pills = qa(dom, '.pill').map((el) => el.textContent);
-    assert(pills.includes('معروض للبيع'), 'pill shows the new label, got: ' + JSON.stringify(pills));
-    assert(!pills.includes('قيد المراجعة'), 'no pill still says the old label, got: ' + JSON.stringify(pills));
-    assert(dom.window.document.body.innerHTML.includes('معروض للبيع'), 'breakdown line also uses the new label');
+    assert(pills.includes('قيد المراجعة'), 'pill shows the new label, got: ' + JSON.stringify(pills));
+    assert(!pills.includes('معروض للبيع'), 'no pill still says the old label, got: ' + JSON.stringify(pills));
+    assert(dom.window.document.body.innerHTML.includes('قيد المراجعة'), 'breakdown line also uses the new label');
     dom.window.close();
   });
 
   // ---- (b2) dashboard pill in English -------------------------------------
-  await test('D8-03 (b2) dashboard pill shows "Listed for sale" for a pending listing (en)', async () => {
+  await test('D8-03 (b2) dashboard pill shows "Pending review" for a pending listing (en)', async () => {
     const dom = bootDom(makeServer());
     const w = dom.window;
     w.listings = [pendingListing(PEND_UUID)];
@@ -300,25 +307,25 @@ async function runFrontendSection() {
     w.renderView();
     await flush();
     const pills = qa(dom, '.pill').map((el) => el.textContent);
-    assert(pills.includes('Listed for sale'), 'pill shows the new label, got: ' + JSON.stringify(pills));
-    assert(!pills.includes('Pending review'), 'no pill still says the old label, got: ' + JSON.stringify(pills));
+    assert(pills.includes('Pending review'), 'pill shows the new label, got: ' + JSON.stringify(pills));
+    assert(!pills.includes('Listed for sale'), 'no pill still says the old label, got: ' + JSON.stringify(pills));
     dom.window.close();
   });
 
   // ---- (c1) a pending listing is visible in the store ----------------------
-  await test('D8-03 (c1) a pending listing passes the store gates + renders in the feed', async () => {
+  await test('D8-03 (c1) a pending listing is hidden from the store until approved (PR #43 option A)', async () => {
     const dom = bootDom(makeServer());
     const w = dom.window;
     const l = pendingListing(PEND_UUID);
     w.listings = [l];
     await signInAs(dom, SELLER, 'token-seller');
-    eq(w.listingVisibleInStore(l), true, 'listingVisibleInStore(pending) is true');
-    eq(w.visibleForFeed(l), true, 'visibleForFeed(pending) is true');
-    assert(w.filteredListings().some((x) => x.uuid === PEND_UUID), 'filteredListings includes the pending listing');
+    eq(w.listingVisibleInStore(l), false, 'listingVisibleInStore(pending) is false (PR #43)');
+    eq(w.visibleForFeed(l), false, 'visibleForFeed(pending) is false (PR #43)');
+    assert(!w.filteredListings().some((x) => x.uuid === PEND_UUID), 'filteredListings excludes the pending listing');
     w.view = { name: 'home' };
     w.renderView();
     await flush();
-    assert(dom.window.document.body.innerHTML.includes('Montessori Toys'), 'home feed renders the pending listing title');
+    assert(!dom.window.document.body.innerHTML.includes('Montessori Toys'), 'home feed does not render the pending listing title');
     dom.window.close();
   });
 
@@ -336,7 +343,7 @@ async function runFrontendSection() {
   });
 
   // ---- (c3) publish as an unverified seller ends live + visible -----------
-  await test('D8-03 (c3) publishDraft as unverified seller ends live + visible', async () => {
+  await test('D8-03 (c3) publishDraft as unverified seller ends pending + hidden (PR #43)', async () => {
     const dom = bootDom(makeServer());
     const w = dom.window;
     w.listings = [];
@@ -349,10 +356,10 @@ async function runFrontendSection() {
     };
     const nl = w.publishDraft(d);
     assert(nl, 'publishDraft returns the listing');
-    eq(nl.reviewStatus, 'pending', 'internal value kept as "pending" (listed, awaiting admin review)');
-    eq(w.listingVisibleInStore(nl), true, 'just-published pending listing passes the store gate');
-    eq(w.visibleForFeed(nl), true, 'just-published pending listing passes the feed gate');
-    assert(w.filteredListings().some((x) => x.uuid === nl.uuid), 'just-published listing is in filteredListings');
+    eq(nl.reviewStatus, 'pending', 'internal value kept as "pending" (awaiting admin approval, PR #43)');
+    eq(w.listingVisibleInStore(nl), false, 'just-published pending listing is held from the store gate');
+    eq(w.visibleForFeed(nl), false, 'just-published pending listing is held from the feed gate');
+    assert(!w.filteredListings().some((x) => x.uuid === nl.uuid), 'just-published listing is not in filteredListings until approved');
     dom.window.close();
   });
 }

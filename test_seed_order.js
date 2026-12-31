@@ -80,8 +80,8 @@
 'use strict';
 
 const fs = require('fs');
-const SITE = process.env.TEST_SITE || '/home/hatch/workspace/your_files/jiro-payment-deploy/jiro-site';
-const DEPLOY = '/home/hatch/workspace/your_files/jiro-payment-deploy';
+const SITE = process.env.TEST_SITE || (__dirname + '/jiro-site'); // 2026-12-25: was a hardcoded stale deploy path
+const DEPLOY = __dirname; // 2026-12-25: plan-b ships beside this suite
 const HTML_PATH = SITE + '/index.html';
 const MIGRATION_PATH = DEPLOY + '/plan-b/migrations/001-test-order-exclusions.sql';
 const SCHEMA_PATH = DEPLOY + '/plan-b/schema.sql';
@@ -654,7 +654,7 @@ async function runFrontendSection() {
   window.piAccessToken = 'token-admin';
   window.lang = 'en';
 
-  await test('UI: i18n — 930 keys per language, identical sets, 5 seed keys everywhere', async () => {
+  await test('UI: i18n — 937 keys per language, identical sets, 5 seed keys everywhere', async () => {
     const langs = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const sets = {};
     for (const l of langs) {
@@ -664,7 +664,7 @@ async function runFrontendSection() {
       // i18n change was PR #57, +7 health keys; the live count is 923 —
       // verified by the pr48/pr49/pr50/pr54 suites. The per-key breakdown is
       // not re-derived.
-      eq(keys.length, 930, 'key count ' + l + ' (live count as of PR #57 + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys)');
+      eq(keys.length, 937, 'key count ' + l + ' (live count as of PR #57 + 1 PR #59 demo key + 1 PR #60 welcome-back key + 1 PR #61 A2U key + 5 PR #64 verification keys + 7 later keys (2 PR #66 + 4 midpoint + 1 xNoReviews audit))');
     }
     const base = sets.en.slice().sort().join('|');
     for (const l of langs) {

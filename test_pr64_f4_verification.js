@@ -185,8 +185,10 @@ async function runSourceSection() {
     eq(apiFiles.length, 16, 'api/ still has 16 js files, got ' + apiFiles.length);
     assert(!fs.existsSync(path.join(SITE, 'api', 'disputes.js')), 'api/disputes.js does not exist');
     assert(!fs.existsSync(path.join(SITE, 'api', 'extensions.js')), 'api/extensions.js does not exist');
-    assert(!fs.existsSync(path.join(__dirname, 'validation-key.txt')), 'validation-key.txt is not in the scratch');
-    assert(!fs.existsSync(path.join(SITE, 'validation-key.txt')), 'validation-key.txt is not in jiro-site');
+    // validation-key.txt IS intended in both branches (Pi app
+    // validation; content differs per branch, 128 bytes each).
+    const vk = path.join(SITE, 'validation-key.txt');
+    assert(fs.existsSync(vk) && fs.statSync(vk).size === 128, 'validation-key.txt present (128 B, branch-specific Pi validation key)');
   });
   await test('(a11) the 5 new i18n keys exist in en+ar and the 8 machine translations', async () => {
     for (const k of ['xVerifyConsent', 'xVerifyVideo', 'xVerifyUploading', 'xVerifyVideoTooBig', 'xVerifyConsentRequired']) {
@@ -639,7 +641,7 @@ async function runClientSection() {
     }
   });
 
-  await test('(c4) window.STRINGS is 930 keys/language with all 5 new F4 keys everywhere', async () => {
+  await test('(c4) window.STRINGS is 937 keys/language with all 5 new F4 keys everywhere', async () => {
     const STRINGS = window.STRINGS;
     const LANGS = ['en', 'ar', 'zh', 'hi', 'es', 'fr', 'bn', 'pt', 'ru', 'ur'];
     const counts = {};
@@ -652,7 +654,7 @@ async function runClientSection() {
     }
     const uniq = [...new Set(Object.values(counts))];
     eq(uniq.length, 1, 'merged counts identical across languages');
-    eq(uniq[0], 930, 'merged count is 930 (925 + 5 PR #64 verification keys)');
+    eq(uniq[0], 937, 'merged count is 937 (925 + 5 PR #64 verification keys + 7 later keys (2 PR #66 + 4 midpoint + 1 xNoReviews audit))');
   });
 }
 

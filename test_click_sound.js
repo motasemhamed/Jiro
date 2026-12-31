@@ -1,0 +1,45 @@
+'use strict';
+const fs=require('fs'),path=require('path'),crypto=require('crypto');
+let JSDOM; try{JSDOM=require('jsdom').JSDOM}catch(e){JSDOM=require('/home/hatch/workspace/jiro-app-pr70/node_modules/jsdom').JSDOM}
+const branch=process.argv[2]||'staging';
+const html=fs.readFileSync(path.join(__dirname,'index.html'),'utf8');
+let pass=0,fail=0; const ok=(c,n)=>{c?pass++:fail++;console.log((c?'ok - ':'FAIL - ')+n)};
+const m=html.match(/JIRO_CLICK_B64 = "([A-Za-z0-9+/=]+)"/);
+ok(!!m,'embedded click sound present');
+const wav=Buffer.from(m[1],'base64');
+ok(crypto.createHash('sha256').update(wav).digest('hex')==='ddbd73faff78d3451a9a01ae2a31f9842756f862f0ce666f418ac9f6bab979de','embedded sound byte-identical to chosen sample 5');
+ok(html.includes('250')&&html.includes('volume = 0.6'),'throttle 250ms and 60% volume');
+ok((html.match(/switchHTML\("clickSound"/g)||[]).length>=3,'mute switch in preferences panel, sidebar settings, settings page and preferences page');
+const dom=new JSDOM(html,{url:'https://jiro0294.pinet.com/',runScripts:'dangerously',pretendToBeVisual:true,beforeParse(w){
+ w.matchMedia=w.matchMedia||(()=>({matches:false,addListener(){},removeListener(){},addEventListener(){},removeEventListener(){}}));
+ w.Pi={init:async()=>({}),authenticate:async()=>{throw new Error('no Pi')},createPayment:()=>{throw new Error('no Pi')}};
+ w.fetch=async()=>({ok:true,status:200,json:async()=>({ok:true,listings:[],orders:[]}),text:async()=>'{}'});
+ w.Element.prototype.scrollIntoView=function(){};
+ w.__plays=0;
+ w.Audio=function(src){this.src=src;this.volume=1;this.currentTime=0;this.play=()=>{w.__plays++;return Promise.resolve()}};
+}});
+const {window}=dom,{document}=window,tick=ms=>new Promise(r=>setTimeout(r,ms||0));
+(async()=>{
+ await tick(300);
+ ok(typeof window.playJiroClick==='function','playJiroClick defined');
+ const b=document.createElement('button');b.textContent='x';document.body.appendChild(b);
+ const click=el=>el.dispatchEvent(new window.MouseEvent('click',{bubbles:true,cancelable:true}));
+ click(b); click(b); click(b);
+ ok(window.__plays===1,'rapid clicks throttled to one sound');
+ await tick(300); click(b);
+ ok(window.__plays===2,'click after 250ms plays again');
+ window.settingsState.clickSound=false; await tick(300); click(b);
+ ok(window.__plays===2,'muted in preferences: no sound');
+ window.settingsState.clickSound=true;
+ window.profile={name:'Tester',piUsername:'tester',role:'buyer',interests:[],country:'Egypt',governorate:'Cairo'};
+ window.view={name:'preferences'}; window.renderView(); await tick(50);
+ const sw=document.querySelector('[data-set="clickSound"]');
+ ok(!!sw && sw.getAttribute('aria-checked')==='true','preferences page shows click switch on');
+ click(sw); await tick(50);
+ ok(window.settingsState.clickSound===false,'toggling switch mutes');
+ const sw2=document.querySelector('[data-set="clickSound"]');
+ const before=window.__plays; click(sw2); await tick(50);
+ ok(window.settingsState.clickSound===true && window.__plays===before+1,'toggling back on previews once');
+ console.log(branch+': '+pass+' pass / '+fail+' fail');
+ process.exit(fail?1:0);
+})();
