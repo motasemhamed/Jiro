@@ -174,7 +174,7 @@ function computePriceSig(row) {
    approve against, and silently flipping a local flag would be the
    old local-only bug. */
 async function handleReviewAction(req, res, reqId, me, approve) {
-  if (!lib.isAdminUid(me.uid)) {
+  if (!lib.isAdminUser(me)) {
     return lib.genericError(res, 403, 'admin_only', reqId);
   }
   if (!(await reviewEnabled())) {
@@ -350,7 +350,7 @@ async function handlePost(req, res, reqId) {
     // seller price, so total + pricePi > 200 is the same test. The admin
     // is exempt, like at sign time; the seller is me.uid (the 403 above
     // already proved sellerUid === me.uid).
-    if (!lib.isAdminUid(me.uid) && !(await lib.isVerifiedSeller(me.uid))) {
+    if (!lib.isAdminUser(me) && !(await lib.isVerifiedSeller(me.uid))) {
       const total = await lib.sellerTotalSales(me.uid);
       if (lib.round2(total + pricePi) > 200) {
         return lib.genericError(res, 422, 'cap_exceeded', reqId);
@@ -558,7 +558,7 @@ async function handleReviewQueue(req, res, reqId) {
   if (!me) {
     return lib.genericError(res, 401, 'invalid_access_token', reqId);
   }
-  if (!lib.isAdminUid(me.uid)) {
+  if (!lib.isAdminUser(me)) {
     return lib.genericError(res, 403, 'admin_only', reqId);
   }
   const q = req.query || {};

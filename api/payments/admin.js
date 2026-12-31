@@ -119,7 +119,7 @@ module.exports = async (req, res) => {
     // active staff row carrying the 'users' permission. The staff table
     // is empty today, so only the owner authorizes — no behaviour change
     // for the owner.
-    const isOwner = lib.isAdminUid(me.uid);
+    const isOwner = lib.isAdminUser(me);
     const isStaff = !isOwner && lib.dbEnabled() && (await lib.hasStaffPermission(me.uid, 'users'));
     // PR #64 (F4): the three user actions are own-uid only (enforced
     // per-action below); every other action on this endpoint stays
