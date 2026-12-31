@@ -91,7 +91,7 @@ function isValidPiUid(u) { return typeof u === 'string' && UUID_RE.test(u.trim()
 // entry is ignored — never granted, never fails open. The frontend keeps
 // its own copy as the UI gate only — this server list is authoritative for
 // every money-moving admin check.
-const OWNER_PI_UID = 'ffa50fa0-0cff-4e81-8914-d1a2bb8dc6d8';
+const OWNER_PI_UID = ''; /* owner's Pi uid in THIS (mainnet) app is not yet recorded (Pi uids differ per app; the old-app uid was removed 2026-12-31). Set it here + index.html, or via env ADMIN_PI_UIDS, to enable the sole admin. */
 const ADMIN_PI_UIDS = (process.env.ADMIN_PI_UIDS || OWNER_PI_UID).split(',').map(function (s) { return s.trim().toLowerCase(); }).filter(function (s) { return isValidPiUid(s); });
 function isAdminUid(uid) {
   if (!uid) return false;
