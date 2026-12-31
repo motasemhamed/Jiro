@@ -97,6 +97,19 @@ function isAdminUid(uid) {
   if (!uid) return false;
   return ADMIN_PI_UIDS.indexOf(String(uid).trim().toLowerCase()) >= 0;
 }
+// Sole-owner bootstrap (2026-12-31): a Pi uid differs per app, so the
+// owner's uid in a newly migrated app is unknown until he signs in there.
+// The owner is therefore also recognised by his Pi username, but ONLY as
+// returned by Pi itself from piGetMe() (/v2/me with the caller's access
+// token) — never from any client-supplied field. That verified identity
+// carries his real per-app uid with it, so he is the sole admin in every
+// app (old, staging, mainnet) with no uid to record or paste anywhere.
+const OWNER_PI_USERNAME = 'motasemhamed';
+function isAdminUser(me) {
+  if (!me) return false;
+  if (isAdminUid(me.uid)) return true;
+  return String(me.username || '').trim().toLowerCase() === OWNER_PI_USERNAME;
+}
 
 // PR #74 (H-03, v8 audit): private Blob media — signed proxy URLs.
 // Verification documents and dispute evidence upload PRIVATE now
@@ -2267,6 +2280,8 @@ module.exports = {
   genericError,
   newRequestId,
   isAdminUid,
+  isAdminUser,
+  OWNER_PI_USERNAME,
   incompletePaymentMeta,
   matchIncompletePayment,
   incompletePaymentKey,

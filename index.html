@@ -2253,8 +2253,8 @@ function applyLang(code){
    There is no username & password sign-in and no separate registration —
    Pi.authenticate returns the Pi username and that is the account in this
    static build (no server verification here; that lives in jiro-2). The
-   admin room additionally requires the Pi username to be one of the
-   app's admin Pi usernames. */
+   admin room additionally requires the Pi account to be the app
+   owner's (uid list or owner username). */
 var obRole = "buyer"; /* first screen entry role: buyer | seller | admin */
 /* PR #60: the app opens on the role-choice screen on EVERY launch.
    _restoredSession is set by loadState() for a B9-validated restored
@@ -2283,6 +2283,7 @@ function prefillChoiceFromProfile(){
   if(wb){ wb.textContent=t("xWelcomeBackChoice"); wb.style.display="block"; }
 }
 var ADMIN_PI_UIDS = []; /* owner Mainnet-app Pi uid not yet recorded: no admin until it is set here and in _lib.js (2026-12-31) */ /* Pi uids allowed into the admin room (the app owner's Pi account). PR #54 (H-6): UI gate only — the server list (env ADMIN_PI_UIDS, _lib.js) is authoritative for admin money actions. */
+var OWNER_PI_USERNAME = "motasemhamed"; /* sole admin: Pi uid differs per app, so the owner is also recognised by his Pi username as returned by Pi sign-in (UI gate only; the server re-verifies it via /v2/me) */
 function renderObRoleUI(){
   document.querySelectorAll("#obRoles .rolecard").forEach(function(b){
     var on = b.getAttribute("data-role")===obRole;
@@ -2568,7 +2569,7 @@ document.getElementById("obForm").addEventListener("submit", function(e){
     /* PR #60 (F7): the admin room needs a fresh Pi sign-in in this launch —
        a piAuth restored from storage is forgeable and never opens it. */
     if(!_piAuthFresh){ err.textContent=t("zPiSignInFirst"); err.style.display="block"; return; }
-    if(ADMIN_PI_UIDS.indexOf(String(piAuth.uid).toLowerCase())<0){ err.textContent=t("zAdminPiOnly"); err.style.display="block"; return; }
+    if(ADMIN_PI_UIDS.indexOf(String(piAuth.uid).toLowerCase())<0 && String(piAuth.username||"").trim().toLowerCase()!==OWNER_PI_USERNAME){ err.textContent=t("zAdminPiOnly"); err.style.display="block"; return; }
     profile = {name:piAuth.username, piUsername:piAuth.username, role:"admin", language:lang, country:"", governorate:"", interests:[], authMethod:"pi"};
     clearObDraft();
     enterApp("admin");
