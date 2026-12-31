@@ -214,7 +214,7 @@ module.exports = async (req, res) => {
     if (!me) {
       return lib.genericError(res, 401, 'invalid_access_token', reqId);
     }
-    isAdmin = lib.isAdminUid(me.uid);
+    isAdmin = lib.isAdminUser(me);
 
     // 2) Authorisation + amount binding + recipient resolution (F4).
     // A refund always goes back to the original payer: the
