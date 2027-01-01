@@ -93,6 +93,65 @@ async function reviewEnabled() {
   return reviewColsKnown;
 }
 
+
+/* Catalog transfer 2027-01-01: the classified 251-product catalog was
+   applied to the Staging database only (27 Dec), so the old hackathon
+   app still served the pre-cleanup demo rows (category *_main) and a
+   subcategory filter such as Electronics showed "No listings match
+   yet". Code sync alone never moved the goods. On the first feed
+   after deploy, import the same 251 demo products into THIS
+   database (upsert by id, embedded catalog251.json) and hide every
+   other demo row (status='removed', never deleted, real listings
+   untouched). Idempotent: once all 251 are active demo rows this is
+   one count query per process, then a cached no-op. A failure never
+   breaks the feed — the old catalog is served and the next feed
+   retries. */
+const CATALOG251 = require('./catalog251.json');
+const CATALOG_SELLER_UID = 'ffa50fa0-0cff-4e81-8914-d1a2bb8dc6d8';
+let catalog251Done = false;
+async function ensureCatalog251() {
+  if (catalog251Done) return;
+  const ids = CATALOG251.map((i) => i.id);
+  const row = await db.queryOne(
+    "SELECT count(*)::int AS n FROM listings WHERE id = ANY($1::uuid[]) AND is_demo = TRUE AND status = 'active'",
+    [ids]);
+  if (row && Number(row.n) >= CATALOG251.length) { catalog251Done = true; return; }
+  const reviewOn = await reviewEnabled();
+  await lib.dbUpsertUser(CATALOG_SELLER_UID, 'motasemhamed');
+  await db.withTx(async (tx) => {
+    const cols = ['id','seller_uid','title','description','category','subcategory','brand','condition',
+      'price_pi','display_price_pi','defects','grade','has_video','has_diagnostic','country','city',
+      'status','is_demo','legacy_stub','network','photo_count'];
+    if (reviewOn) cols.push('review_status');
+    const vals = [];
+    const params = [];
+    CATALOG251.forEach((i, r) => {
+      const price = lib.round2(Number(i.price));
+      const rowVals = [i.id, CATALOG_SELLER_UID, i.title, i.description, i.category, null, i.brand,
+        i.condition === 'new' ? 'new' : 'used', price, lib.round2(price * 1.02), i.defects, i.grade,
+        false, false, 'Egypt', i.city, 'active', true, false, db.network(), 1];
+      if (reviewOn) rowVals.push('approved');
+      vals.push('(' + rowVals.map((_, c) => '$' + (r * cols.length + c + 1)).join(',') + ')');
+      params.push.apply(params, rowVals);
+    });
+    const sets = cols.filter((c) => c !== 'id')
+      .map((c) => c + ' = EXCLUDED.' + c).join(', ');
+    await tx.query(
+      'INSERT INTO listings (' + cols.join(',') + ') VALUES ' + vals.join(',') +
+      ' ON CONFLICT (id) DO UPDATE SET ' + sets + ', updated_at = now()', params);
+    await tx.query(
+      "DELETE FROM listing_media WHERE kind = 'photo' AND listing_id = ANY($1::uuid[])", [ids]);
+    await tx.query(
+      'INSERT INTO listing_media (id, listing_id, kind, storage_ref, uploaded_by_uid) VALUES ' +
+      CATALOG251.map((i, r) => '(gen_random_uuid(),$' + (r * 3 + 1) + ",'photo',$" + (r * 3 + 3) + ',$' + (r * 3 + 2) + ')').join(','),
+      CATALOG251.flatMap((i) => [i.id, CATALOG_SELLER_UID, i.image]));
+    await tx.query(
+      "UPDATE listings SET status = 'removed', updated_at = now() " +
+      "WHERE is_demo = TRUE AND status = 'active' AND NOT (id = ANY($1::uuid[]))", [ids]);
+  });
+  catalog251Done = true;
+}
+
 function isUuid(v) {
   return typeof v === 'string' && UUID_RE.test(v.trim());
 }
@@ -535,6 +594,11 @@ async function handlePost(req, res, reqId) {
 }
 
 async function handleGetFeed(req, res, reqId) {
+  // Catalog transfer 2027-01-01: import the 251 classified demo
+  // products into this database once (see ensureCatalog251). A
+  // failure serves the existing catalog and retries next feed.
+  try { await ensureCatalog251(); }
+  catch (err) { try { console.error('catalog251 import failed:', String((err && err.message) || err)); } catch (e) {} }
   // PR #43: the public feed serves APPROVED listings only (once the
   // migration is applied). Without it, the old query runs unchanged.
   const reviewOn = await reviewEnabled();
