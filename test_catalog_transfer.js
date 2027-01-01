@@ -1,0 +1,14 @@
+const fs=require('fs'),assert=require('assert');
+const cat=JSON.parse(fs.readFileSync(__dirname+'/api/catalog251.json','utf8'));
+assert.strictEqual(cat.length,251);
+assert.strictEqual(new Set(cat.map(i=>i.id)).size,251);
+assert.strictEqual(new Set(cat.map(i=>i.title)).size,251);
+assert.strictEqual(new Set(cat.map(i=>i.image)).size,251);
+assert(cat.every(i=>i.price>0&&i.price<=98&&i.category&&!i.category.endsWith('_main')));
+assert.strictEqual(cat.filter(i=>i.category==='electronics').length,12);
+assert(cat.some(i=>i.category==='electronics'&&i.condition==='used'));
+const src=fs.readFileSync(__dirname+'/api/listings.js','utf8');
+assert(src.includes('ensureCatalog251'));
+assert(!/DELETE FROM listings/.test(src),'no listing deletion');
+assert(src.includes("status = 'removed'"),'old demo hidden, not deleted');
+console.log('catalog transfer: 9/9');
